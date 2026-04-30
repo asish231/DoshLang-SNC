@@ -10,6 +10,20 @@
  .global _write_u64_fd
  .global _write_i64_fd
  .global _write_decimal_raw_fd
+ .global _load_module
+ .global _find_module
+ .global _module_path_to_file
+ .global _open_file
+ .global _load_and_parse_module_file
+ .global _free_module_path
+ .global _save_parser_state
+ .global _restore_parser_state
+ .global _file_exists
+ .global _add_module_search_path
+ .global _init_default_search_paths
+ .global _register_imported_function
+ .global _resolve_function_call
+ .global _is_imported_function
  .global _cstring_length
  .global _i64_to_cstr
  .global _dec_to_cstr
@@ -771,4 +785,853 @@ Lcompare_cstr_len_equal:
 
 Lcompare_cstr_len_notequal:
     mov x0, #1
+    ret
+
+// Module system functions
+
+// _module_path_to_file: convert "math.utils" -> "./math/utils.sn"
+// Tries each search path in order. Returns malloc'd path or 0.
+// x0=module_path_ptr, x1=module_path_len -> x0=file_path_ptr (malloc'd), x1=len
+_module_path_to_file:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    mov x19, x0  // module path ptr
+    mov x20, x1  // module path len
+
+    LOAD_ADDR x21, module_search_count
+    ldr x21, [x21]  // search path count
+    mov x22, #0     // search path index
+
+Lmodule_search_loop:
+    cmp x22, x21
+    b.ge Lmodule_convert_fail
+
+    // Get search path ptr
+    LOAD_ADDR x23, module_search_paths
+    ldr x23, [x23, x22, lsl #3]  // x23 = search path ptr
+
+    // Calculate search path length
+    mov x0, x23
+    bl _cstring_length
+    mov x24, x0  // x24 = search path len
+
+    // Allocate: search_path_len + 1("/") + module_path_len + 3(".sn") + 1(null)
+    add x0, x24, #1
+    add x0, x0, x20
+    add x0, x0, #4
+    bl _malloc
+    cbz x0, Lmodule_search_next
+    mov x9, x0  // x9 = allocated buffer
+
+    // Copy search path
+    mov x10, #0
+Lmodule_copy_sp:
+    cmp x10, x24
+    b.ge Lmodule_add_slash
+    ldrb w11, [x23, x10]
+    strb w11, [x9, x10]
+    add x10, x10, #1
+    b Lmodule_copy_sp
+
+Lmodule_add_slash:
+    mov w11, #'/'
+    strb w11, [x9, x24]
+
+    // Copy module path replacing '.' with '/'
+    mov x10, #0
+Lmodule_copy_mp:
+    cmp x10, x20
+    b.ge Lmodule_add_ext
+    ldrb w11, [x19, x10]
+    cmp w11, #'.'
+    b.ne Lmodule_copy_mp_char
+    mov w11, #'/'
+Lmodule_copy_mp_char:
+    add x12, x24, #1
+    add x12, x12, x10
+    strb w11, [x9, x12]
+    add x10, x10, #1
+    b Lmodule_copy_mp
+
+Lmodule_add_ext:
+    // Append ".sn\0"
+    add x10, x24, #1
+    add x10, x10, x20
+    mov w11, #'.'
+    strb w11, [x9, x10]
+    add x10, x10, #1
+    mov w11, #'s'
+    strb w11, [x9, x10]
+    add x10, x10, #1
+    mov w11, #'n'
+    strb w11, [x9, x10]
+    add x10, x10, #1
+    strb wzr, [x9, x10]
+
+    // Check if file exists
+    mov x0, x9
+    bl _file_exists
+    cbnz x0, Lmodule_found_file
+
+    // Not found — free and try next search path
+    mov x0, x9
+    bl _free
+
+Lmodule_search_next:
+    add x22, x22, #1
+    b Lmodule_search_loop
+
+Lmodule_found_file:
+    // x9 = malloc'd path, x10-1 = length
+    sub x1, x10, #1  // length without null
+    mov x0, x9
+    b Lmodule_convert_return
+
+Lmodule_convert_fail:
+    mov x0, #0
+    mov x1, #0
+
+Lmodule_convert_return:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _find_module: check if module already loaded
+// x0=module_name_ptr, x1=module_name_len -> x0=module_index (-1 if not found)
+_find_module:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+
+    mov x19, x0  // module name ptr
+    mov x20, x1  // module name len
+    
+    LOAD_ADDR x21, module_count
+    ldr x22, [x21]  // module count
+    mov x9, #0      // loop counter
+
+Lfind_module_loop:
+    cmp x9, x22
+    b.ge Lfind_module_not_found
+    
+    // Get module name at index x9
+    LOAD_ADDR x10, module_names
+    ldr x11, [x10, x9, lsl #3]  // stored module name ptr (allocated)
+    
+    // Compare lengths first by checking null terminator position
+    mov x12, #0  // stored name length counter
+Lfind_module_len_loop:
+    add x13, x11, x12
+    ldrb w14, [x13]
+    cbz w14, Lfind_module_len_done
+    add x12, x12, #1
+    b Lfind_module_len_loop
+
+Lfind_module_len_done:
+    // x12 = stored name length, x20 = search name length
+    cmp x12, x20
+    b.ne Lfind_module_next
+    
+    // Lengths match, compare content
+    mov x0, x19  // search name ptr
+    mov x1, x20  // search name len  
+    mov x2, x11  // stored name ptr
+    bl _match_span_span
+    cbnz x0, Lfind_module_found
+    
+Lfind_module_next:
+    add x9, x9, #1
+    b Lfind_module_loop
+
+Lfind_module_found:
+    mov x0, x9
+    b Lfind_module_return
+
+Lfind_module_not_found:
+    mov x0, #-1
+
+Lfind_module_return:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _load_module: load and parse a module file
+// x0=module_name_ptr, x1=module_name_len -> x0=success (0=ok, 1=error)
+_load_module:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    mov x19, x0  // module name ptr
+    mov x20, x1  // module name len
+    
+    // Check if already loaded
+    bl _find_module
+    cmn x0, #1
+    b.ne Lload_module_already_loaded
+    
+    // Convert module path to file path
+    mov x0, x19
+    mov x1, x20
+    bl _module_path_to_file
+    mov x21, x0  // file path ptr
+    mov x22, x1  // file path len
+
+    // Try to load the file (x21=path ptr, 0 means not found in any search path)
+    cbz x21, Lload_module_no_file
+    mov x0, x21
+    bl _file_exists
+    cbz x0, Lload_module_no_file
+
+    mov x0, x21
+    bl _load_and_parse_module_file
+    mov x23, x0  // success flag
+    b Lload_module_after_parse
+
+Lload_module_no_file:
+    mov x23, #1  // treat missing file as success (module tracked, no symbols)
+
+Lload_module_after_parse:
+    // Free the file path if it was allocated
+    cbz x21, Lload_module_skip_free
+    mov x0, x21
+    bl _free_module_path
+Lload_module_skip_free:
+    
+    // Check if loading succeeded
+    cbz x23, Lload_module_file_error
+    
+    // Allocate memory for module name copy
+    add x0, x20, #1  // len + null terminator
+#ifdef _WIN32
+    bl malloc
+#else
+    bl _malloc
+#endif
+    cbz x0, Lload_module_alloc_error
+    mov x21, x0  // allocated name buffer
+    
+    // Copy module name
+    mov x9, #0
+Lload_module_copy_name:
+    cmp x9, x20
+    b.ge Lload_module_copy_done
+    add x10, x19, x9
+    ldrb w11, [x10]
+    add x10, x21, x9
+    strb w11, [x10]
+    add x9, x9, #1
+    b Lload_module_copy_name
+
+Lload_module_copy_done:
+    // Null terminate
+    add x10, x21, x20
+    strb wzr, [x10]
+    
+    // Add to module list
+    LOAD_ADDR x10, module_count
+    ldr x11, [x10]
+    
+    // Check module limit (256 modules max)
+    cmp x11, #256
+    b.ge Lload_module_limit_error
+    
+    // Store module name (allocated copy)
+    LOAD_ADDR x12, module_names
+    str x21, [x12, x11, lsl #3]
+    
+    // Store module path (reuse name for now)
+    LOAD_ADDR x12, module_paths
+    str x21, [x12, x11, lsl #3]
+    
+    // Increment count
+    add x11, x11, #1
+    str x11, [x10]
+    
+    mov x0, #0  // success
+    b Lload_module_return
+
+Lload_module_already_loaded:
+    mov x0, #0  // success (already loaded)
+    b Lload_module_return
+
+Lload_module_file_error:
+Lload_module_alloc_error:
+Lload_module_limit_error:
+    mov x0, #1  // error
+
+Lload_module_return:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _open_file: open file for reading
+// x0=file_path_ptr -> x0=file_descriptor (-1 on error)
+_open_file:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+
+    mov x1, #0      // O_RDONLY
+    mov x2, #0      // mode (unused for read)
+#ifdef _WIN32
+    bl open
+#else
+    bl _open
+#endif
+    
+    ldp x29, x30, [sp], #16
+    ret
+// _free_module_path: free malloc'd module path
+// x0=path_ptr
+_free_module_path:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl _free
+    ldp x29, x30, [sp], #16
+    ret
+
+// Parser state structure (offsets)
+// 0: source_ptr
+// 8: source_len  
+// 16: cursor_pos
+// 24: var_count
+// 32: op_count
+// 40: print_count
+// 48: fn_count
+
+// _save_parser_state: save current parser state
+// -> x0=state_buffer_ptr
+_save_parser_state:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    
+    // Allocate state buffer
+    mov x0, #56  // 7 * 8 bytes
+#ifdef _WIN32
+    bl malloc
+#else
+    bl _malloc
+#endif
+    cbz x0, Lsave_state_fail
+    
+    mov x9, x0  // state buffer
+    
+    // Save source_ptr
+    LOAD_ADDR x10, source_ptr
+    ldr x11, [x10]
+    str x11, [x9]
+    
+    // Save source_len
+    LOAD_ADDR x10, source_len
+    ldr x11, [x10]
+    str x11, [x9, #8]
+    
+    // Save cursor_pos
+    LOAD_ADDR x10, cursor_pos
+    ldr x11, [x10]
+    str x11, [x9, #16]
+    
+    // Save var_count
+    LOAD_ADDR x10, var_count
+    ldr x11, [x10]
+    str x11, [x9, #24]
+    
+    // Save op_count
+    LOAD_ADDR x10, op_count
+    ldr x11, [x10]
+    str x11, [x9, #32]
+    
+    // Save print_count
+    LOAD_ADDR x10, print_count
+    ldr x11, [x10]
+    str x11, [x9, #40]
+    
+    // Save fn_count
+    LOAD_ADDR x10, fn_count
+    ldr x11, [x10]
+    str x11, [x9, #48]
+    
+    mov x0, x9  // return state buffer
+    b Lsave_state_return
+
+Lsave_state_fail:
+    mov x0, #0
+
+Lsave_state_return:
+    ldp x29, x30, [sp], #16
+    ret
+
+// _restore_parser_state: restore parser state
+// x0=state_buffer_ptr
+_restore_parser_state:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    
+    mov x19, x0  // state buffer
+    
+    // Restore source_ptr
+    ldr x20, [x19]
+    LOAD_ADDR x10, source_ptr
+    str x20, [x10]
+    
+    // Restore source_len
+    ldr x20, [x19, #8]
+    LOAD_ADDR x10, source_len
+    str x20, [x10]
+    
+    // Restore cursor_pos
+    ldr x20, [x19, #16]
+    LOAD_ADDR x10, cursor_pos
+    str x20, [x10]
+    
+    // Restore var_count
+    ldr x20, [x19, #24]
+    LOAD_ADDR x10, var_count
+    str x20, [x10]
+    
+    // Restore op_count
+    ldr x20, [x19, #32]
+    LOAD_ADDR x10, op_count
+    str x20, [x10]
+    
+    // Restore print_count
+    ldr x20, [x19, #40]
+    LOAD_ADDR x10, print_count
+    str x20, [x10]
+    
+    // Restore fn_count
+    ldr x20, [x19, #48]
+    LOAD_ADDR x10, fn_count
+    str x20, [x10]
+    
+    // Free state buffer
+    mov x0, x19
+#ifdef _WIN32
+    bl free
+#else
+    bl _free
+#endif
+    
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _load_and_parse_module_file: load file and parse it
+// x0=file_path_ptr -> x0=success (1=ok, 0=error)
+_load_and_parse_module_file:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+
+    mov x19, x0  // file path
+
+    // Save current parser state
+    bl _save_parser_state
+    mov x20, x0  // saved state
+    cbz x20, Lparse_module_fail
+
+    // Open the file
+    mov x0, x19
+    bl _open_file
+    cmp x0, #-1
+    b.eq Lparse_module_file_error
+    mov x21, x0  // file descriptor
+
+    // Read file into buffer
+    mov x0, x21
+    bl _read_into_buffer
+    mov x22, x0  // bytes read
+
+    // Close file
+    mov x0, x21
+#ifdef _WIN32
+    bl close
+#else
+    bl _close
+#endif
+
+    cbz x22, Lparse_module_read_error
+
+    // Set source to buffer
+    LOAD_ADDR x0, buffer
+    mov x1, x22
+    bl _set_source
+
+    // Reset cursor to start
+    LOAD_ADDR x9, cursor_pos
+    str xzr, [x9]
+
+    // Parse the module content
+    bl _parse_module_content
+    mov x22, x0  // parse result
+
+    // Restore parser state
+    mov x0, x20
+    bl _restore_parser_state
+
+    mov x0, x22  // return parse result
+    b Lparse_module_return
+
+Lparse_module_read_error:
+Lparse_module_file_error:
+    mov x0, x20
+    bl _restore_parser_state
+
+Lparse_module_fail:
+    mov x0, #0
+
+Lparse_module_return:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _parse_module_content: parse module content (functions only for now)
+// -> x0=success (1=ok, 0=error)
+_parse_module_content:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+
+    // Get module index (current count - 1, since we haven't added it yet)
+    LOAD_ADDR x19, module_count
+    ldr x20, [x19]
+
+Lparse_module_loop:
+    bl _skip_whitespace
+    bl _is_eof
+    cbnz x0, Lparse_module_success
+
+    // Try to parse an identifier
+    bl _parse_identifier
+    cbz x0, Lparse_module_skip_line
+    mov x9, x0   // save ptr
+    mov x10, x1  // save len
+
+    // Check if it's 'fn'
+    mov x0, x9
+    mov x1, x10
+    LOAD_ADDR x2, kw_fn
+    bl _match_cstr_span
+    cbz x0, Lparse_module_skip_line
+
+    // Parse function definition
+    bl _parse_fn_definition
+    cbz x0, Lparse_module_error
+
+    b Lparse_module_loop
+
+Lparse_module_skip_line:
+    // Skip to next newline
+    bl _peek_char
+    cbz w0, Lparse_module_success
+    cmp w0, #'\n'
+    b.eq Lparse_module_skip_newline
+    bl _advance_char
+    b Lparse_module_skip_line
+
+Lparse_module_skip_newline:
+    bl _advance_char
+    b Lparse_module_loop
+
+Lparse_module_success:
+    mov x0, #1
+    b Lparse_module_content_return
+
+Lparse_module_error:
+    mov x0, #0
+
+Lparse_module_content_return:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+// _file_exists: check if file exists
+// x0=file_path_ptr -> x0=exists (1=yes, 0=no)
+_file_exists:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+
+    mov x19, x0  // save path ptr
+    mov x1, #0   // O_RDONLY
+    mov x2, #0
+    bl _open
+
+    cmp x0, #-1
+    b.eq Lfile_exists_no
+
+    // Close it
+    bl _close
+    mov x0, #1  // exists
+    b Lfile_exists_return
+
+Lfile_exists_no:
+    mov x0, #0
+
+Lfile_exists_return:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _add_module_search_path: add a search path
+// x0=path_ptr -> x0=success (1=ok, 0=error)
+_add_module_search_path:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    
+    mov x19, x0  // path ptr
+    
+    // Get current count
+    LOAD_ADDR x20, module_search_count
+    ldr x9, [x20]
+    
+    // Check limit
+    cmp x9, #128
+    b.ge Ladd_search_path_limit
+    
+    // Calculate path length
+    mov x0, x19
+    bl _cstring_length
+    mov x10, x0  // path length
+    
+    // Allocate memory for path copy
+    add x0, x10, #1  // + null terminator
+#ifdef _WIN32
+    bl malloc
+#else
+    bl _malloc
+#endif
+    cbz x0, Ladd_search_path_alloc_error
+    
+    mov x11, x0  // allocated buffer
+    
+    // Copy path
+    mov x12, #0
+Ladd_search_path_copy:
+    cmp x12, x10
+    b.ge Ladd_search_path_copy_done
+    add x13, x19, x12
+    ldrb w14, [x13]
+    add x13, x11, x12
+    strb w14, [x13]
+    add x12, x12, #1
+    b Ladd_search_path_copy
+
+Ladd_search_path_copy_done:
+    // Null terminate
+    add x13, x11, x10
+    strb wzr, [x13]
+    
+    // Store in search paths array
+    LOAD_ADDR x12, module_search_paths
+    str x11, [x12, x9, lsl #3]
+    
+    // Increment count
+    add x9, x9, #1
+    str x9, [x20]
+    
+    mov x0, #1  // success
+    b Ladd_search_path_return
+
+Ladd_search_path_limit:
+Ladd_search_path_alloc_error:
+    mov x0, #0  // error
+
+Ladd_search_path_return:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _init_default_search_paths: initialize default module search paths
+_init_default_search_paths:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+
+    // Store "." directly (static string, no malloc needed)
+    LOAD_ADDR x9, module_search_paths
+    LOAD_ADDR x10, default_search_path_current
+    str x10, [x9]
+
+    // Store "stdlib" directly
+    LOAD_ADDR x10, default_search_path_stdlib
+    str x10, [x9, #8]
+
+    // Set count to 2
+    LOAD_ADDR x9, module_search_count
+    mov x10, #2
+    str x10, [x9]
+
+    ldp x29, x30, [sp], #16
+    ret
+// _register_imported_function: register a function from a module
+// x0=function_name_ptr, x1=function_name_len, x2=module_index -> x0=success
+_register_imported_function:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    
+    mov x19, x0  // function name ptr
+    mov x20, x1  // function name len
+    mov x21, x2  // module index
+    
+    // Get current imported function count
+    LOAD_ADDR x22, imported_function_count
+    ldr x9, [x22]
+    
+    // Check limit
+    cmp x9, #512
+    b.ge Lregister_function_limit
+    
+    // Allocate memory for function name copy
+    add x0, x20, #1  // + null terminator
+#ifdef _WIN32
+    bl malloc
+#else
+    bl _malloc
+#endif
+    cbz x0, Lregister_function_alloc_error
+    
+    mov x10, x0  // allocated buffer
+    
+    // Copy function name
+    mov x11, #0
+Lregister_function_copy:
+    cmp x11, x20
+    b.ge Lregister_function_copy_done
+    add x12, x19, x11
+    ldrb w13, [x12]
+    add x12, x10, x11
+    strb w13, [x12]
+    add x11, x11, #1
+    b Lregister_function_copy
+
+Lregister_function_copy_done:
+    // Null terminate
+    add x12, x10, x20
+    strb wzr, [x12]
+    
+    // Store function name
+    LOAD_ADDR x11, imported_function_names
+    str x10, [x11, x9, lsl #3]
+    
+    // Store module index
+    LOAD_ADDR x11, imported_function_modules
+    str x21, [x11, x9, lsl #3]
+    
+    // Increment count
+    add x9, x9, #1
+    str x9, [x22]
+    
+    mov x0, #1  // success
+    b Lregister_function_return
+
+Lregister_function_limit:
+Lregister_function_alloc_error:
+    mov x0, #0  // error
+
+Lregister_function_return:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _is_imported_function: check if function is imported
+// x0=function_name_ptr, x1=function_name_len -> x0=is_imported (1=yes, 0=no), x1=module_index
+_is_imported_function:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    
+    mov x19, x0  // function name ptr
+    mov x20, x1  // function name len
+    
+    // Get imported function count
+    LOAD_ADDR x21, imported_function_count
+    ldr x22, [x21]
+    
+    mov x9, #0  // loop counter
+    
+Lis_imported_loop:
+    cmp x9, x22
+    b.ge Lis_imported_not_found
+    
+    // Get function name at index x9
+    LOAD_ADDR x10, imported_function_names
+    ldr x11, [x10, x9, lsl #3]  // stored function name ptr
+    
+    // Calculate stored name length
+    mov x0, x11
+    bl _cstring_length
+    mov x12, x0  // stored name length
+    
+    // Compare lengths
+    cmp x12, x20
+    b.ne Lis_imported_next
+    
+    // Compare content
+    mov x0, x19  // search name
+    mov x1, x20  // search name len
+    mov x2, x11  // stored name
+    bl _match_span_span
+    cbnz x0, Lis_imported_found
+    
+Lis_imported_next:
+    add x9, x9, #1
+    b Lis_imported_loop
+
+Lis_imported_found:
+    // Get module index
+    LOAD_ADDR x10, imported_function_modules
+    ldr x1, [x10, x9, lsl #3]  // module index
+    mov x0, #1  // found
+    b Lis_imported_return
+
+Lis_imported_not_found:
+    mov x0, #0  // not found
+    mov x1, #-1 // invalid module index
+
+Lis_imported_return:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+// _resolve_function_call: resolve function call (check if imported)
+// x0=function_name_ptr, x1=function_name_len -> x0=call_type (0=local, 1=imported), x1=module_index
+_resolve_function_call:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    
+    // First check if it's an imported function
+    bl _is_imported_function
+    cbnz x0, Lresolve_call_imported
+    
+    // Not imported, assume local
+    mov x0, #0  // local call
+    mov x1, #-1 // no module
+    b Lresolve_call_return
+
+Lresolve_call_imported:
+    mov x0, #1  // imported call
+    // x1 already contains module index
+
+Lresolve_call_return:
+    ldp x29, x30, [sp], #16
     ret
