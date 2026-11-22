@@ -30,6 +30,7 @@ packages/dist/
 
 # Scratch & internal research
 /tmp/
+project/
 SELF_HOSTING_GAP_ANALYSIS.md
 SWARM_RABBIT_HOLE_MASTER_PROMPT.md
 WORKFLOW_APPROCH.md
