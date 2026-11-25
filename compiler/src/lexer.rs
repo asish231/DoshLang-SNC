@@ -325,8 +325,19 @@ impl<'a> Lexer<'a> {
             if c == b'\n' {
                 return Err(self.err(start, "unterminated string"));
             }
-            out.push(c as char);
-            self.pos += 1;
+            if c < 0x80 {
+                out.push(c as char);
+                self.pos += 1;
+            } else {
+                let rest = &self.src[self.pos..];
+                if let Some(ch) = rest.chars().next() {
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                } else {
+                    out.push(c as char);
+                    self.pos += 1;
+                }
+            }
         }
         Err(self.err(start, "unterminated string"))
     }

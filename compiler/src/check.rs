@@ -767,8 +767,13 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "address" | "value" => Some((1, 1)),
         "error" => Some((1, 1)),
         "json_parse" | "json_encode" => Some((1, 1)),
+        "json_object_new" | "json_array_new" | "json_null_new" => Some((0, 0)),
+        "json_string_new" | "json_int_new" | "json_bool_new" => Some((1, 1)),
+        "json_set" => Some((3, 3)),
+        "json_push" => Some((2, 2)),
         "http_get" => Some((1, 1)),
         "http_post" | "http_serve_once" => Some((2, 2)),
+        "http_request" => Some((4, 4)),
         "time_now_ms" => Some((0, 0)),
         "time_sleep_ms" => Some((1, 1)),
         "time_format" => Some((1, 1)),
@@ -6978,8 +6983,17 @@ impl Checker<'_> {
                     || n == "error"
                     || n == "json_parse"
                     || n == "json_encode"
+                    || n == "json_object_new"
+                    || n == "json_array_new"
+                    || n == "json_string_new"
+                    || n == "json_int_new"
+                    || n == "json_bool_new"
+                    || n == "json_null_new"
+                    || n == "json_set"
+                    || n == "json_push"
                     || n == "http_get"
                     || n == "http_post"
+                    || n == "http_request"
                     || n == "http_serve_once"
                     || n == "time_now_ms"
                     || n == "time_sleep_ms"
@@ -8232,7 +8246,10 @@ impl Checker<'_> {
             "error" => Type::Error,
             "json_parse" => Type::Tuple(vec![Type::Json, Type::Error]),
             "json_encode" => Type::Str,
-            "http_get" | "http_post" => Type::Tuple(vec![Type::Str, Type::Error]),
+            "json_object_new" | "json_array_new" | "json_bool_new" | "json_null_new"
+            | "json_string_new" | "json_int_new" => Type::Json,
+            "json_set" | "json_push" => Type::Void,
+            "http_get" | "http_post" | "http_request" => Type::Tuple(vec![Type::Str, Type::Error]),
             "http_serve_once" => Type::Error,
             "time_now_ms" => Type::Int,
             "time_sleep_ms" => Type::Void,
@@ -10131,6 +10148,7 @@ impl Checker<'_> {
                     "length" => Type::Int,
                     "slice" => Type::Str,
                     "contains" => Type::Bool,
+                    "find" => Type::Int,
                     "split" => Type::List(Box::new(Type::Str)),
                     "replace" => Type::Str,
                     "upper" | "lower" => Type::Str,

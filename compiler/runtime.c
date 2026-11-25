@@ -1348,6 +1348,13 @@ int64_t sn_str_contains(void *p, void *sub) {
     return strstr(a, b) != NULL;
 }
 
+int64_t sn_str_find(void *p, void *sub) {
+    const char *a = sn_str_cstr(p);
+    const char *b = sn_str_cstr(sub);
+    const char *hit = strstr(a, b);
+    return hit ? (int64_t)(hit - a) : -1;
+}
+
 void *sn_list_new(int64_t elem_kind);
 void sn_list_push_ptr(void *l, void *v);
 
@@ -6734,6 +6741,24 @@ static void json_encode_into(void *p, char **buf, size_t *n, size_t *cap) {
     }
 }
 
+/* Native JSON construction: build typed AST nodes without string escaping. */
+void *sn_json_object(void) { return json_new(J_OBJ, 0, sn_map_new(1, 1)); }
+void *sn_json_array(void) { return json_new(J_ARR, 0, sn_list_new(1)); }
+void *sn_json_string(void *s) { sn_retain(s); return json_new(J_STR, 0, s); }
+void *sn_json_int(int64_t v) { return json_new(J_INT, v, NULL); }
+void *sn_json_bool(int64_t v) { return json_new(J_BOOL, v != 0, NULL); }
+void *sn_json_null(void) { return json_new(J_NULL, 0, NULL); }
+
+void sn_json_set(void *obj, void *key, void *val) {
+    if (json_tag(obj) != J_OBJ) return;
+    sn_map_set(json_pval(obj), (int64_t)(intptr_t)key, (int64_t)(intptr_t)val);
+}
+
+void sn_json_push(void *arr, void *val) {
+    if (json_tag(arr) != J_ARR) return;
+    sn_list_push_ptr(json_pval(arr), val);
+}
+
 void *sn_json_encode(void *p) {
     size_t cap = 64, n = 0;
     char *buf = (char *)xmalloc(cap);
@@ -6916,22 +6941,42 @@ static void sn_shell_single_quote(char *dst, size_t dstn, const char *src) {
     dst[j] = 0;
 }
 
-static void http_via_curl(const char *method, const char *url, const char *body, char **out_body, void **out_err) {
-    char qurl[4096], qbody[4096], qua[256], cmd[9216];
+/* Append shell-safe -H flags for a map<str,str> of custom headers. */
+static void http_header_flags(char *dst, size_t dstn, void *headers) {
+    if (!headers || !dstn) return;
+    Map *m = (Map *)headers;
+    size_t used = strlen(dst);
+    for (int64_t i = 0; i < m->len; i++) {
+        char kv[2048], q[4112];
+        const char *k = sn_str_cstr((void *)(intptr_t)m->keys[i]);
+        const char *v = sn_str_cstr((void *)(intptr_t)m->vals[i]);
+        snprintf(kv, sizeof(kv), "%s: %s", k, v);
+        sn_shell_single_quote(q, sizeof(q), kv);
+        int n = snprintf(dst + used, dstn - used, " -H %s", q);
+        if (n < 0 || (size_t)n >= dstn - used) break;
+        used += (size_t)n;
+    }
+}
+
+static void http_via_curl_ex(const char *method, const char *url, const char *body,
+                             void *headers, char **out_body, void **out_err) {
+    char qurl[4096], qbody[4096], qua[256], hdrs[8192], cmd[24576];
     sn_shell_single_quote(qurl, sizeof(qurl), url);
     sn_shell_single_quote(qua, sizeof(qua), sn_http_user_agent());
+    hdrs[0] = 0;
+    http_header_flags(hdrs, sizeof(hdrs), headers);
     int timeout = sn_http_timeout_secs();
     const char *insecure = sn_http_insecure() ? " -k" : "";
     int rc;
     if (body && body[0]) {
         sn_shell_single_quote(qbody, sizeof(qbody), body);
         snprintf(cmd, sizeof(cmd),
-                 "curl -sS -L --max-time %d -A %s%s -X %s -H 'Content-Type: application/octet-stream' -d %s %s %s",
-                 timeout, qua, insecure, method, qbody, qurl, SN_NULL_REDIR);
+                 "curl -sS -L --max-time %d -A %s%s -X %s -H 'Content-Type: application/octet-stream'%s -d %s %s %s",
+                 timeout, qua, insecure, method, hdrs, qbody, qurl, SN_NULL_REDIR);
     } else {
         snprintf(cmd, sizeof(cmd),
-                 "curl -sS -L --max-time %d -A %s%s -X %s %s %s",
-                 timeout, qua, insecure, method, qurl, SN_NULL_REDIR);
+                 "curl -sS -L --max-time %d -A %s%s -X %s%s %s %s",
+                 timeout, qua, insecure, method, hdrs, qurl, SN_NULL_REDIR);
     }
     FILE *fp = SN_POPEN(cmd, "r");
     if (!fp) {
@@ -7043,11 +7088,34 @@ void sn_os_exec(void *cmd, void *args, int64_t *out_code, void **out_out, void *
     sn_os_system(cmd_obj, out_code, out_out, out_err);
 }
 
+/* Append map<str,str> headers as raw HTTP header lines. */
+static void http_header_lines(char *dst, size_t dstn, void *headers) {
+    if (!headers || !dstn) return;
+    Map *m = (Map *)headers;
+    size_t used = strlen(dst);
+    for (int64_t i = 0; i < m->len; i++) {
+        const char *k = sn_str_cstr((void *)(intptr_t)m->keys[i]);
+        const char *v = sn_str_cstr((void *)(intptr_t)m->vals[i]);
+        int n = snprintf(dst + used, dstn - used, "%s: %s\r\n", k, v);
+        if (n < 0 || (size_t)n >= dstn - used) break;
+        used += (size_t)n;
+    }
+}
+
+void sn_http_request_ex(void *method, void *url, void *headers, void *body,
+                        void **out_body, void **out_err);
+
 void sn_http_request(void *method, void *url, void *body, void **out_body, void **out_err) {
+    sn_http_request_ex(method, url, NULL, body, out_body, out_err);
+}
+
+void sn_http_request_ex(void *method, void *url, void *headers, void *body,
+                        void **out_body, void **out_err) {
     const char *urlc = sn_str_cstr(url);
     int is_https = 0;
     if (strncmp(urlc, "https://", 8) == 0) {
-        http_via_curl(sn_str_cstr(method), urlc, body ? sn_str_cstr(body) : "", (char **)out_body, out_err);
+        http_via_curl_ex(sn_str_cstr(method), urlc, body ? sn_str_cstr(body) : "",
+                         headers, (char **)out_body, out_err);
         return;
     }
     char host[256], path[1024];
@@ -7079,16 +7147,18 @@ void sn_http_request(void *method, void *url, void *body, void **out_body, void 
     const char *bd = body ? sn_str_cstr(body) : "";
     int64_t blen = body ? sn_str_len(body) : 0;
     const char *ua = sn_http_user_agent();
-    char hdr[2048];
+    char hdr[8192];
     if (blen > 0) {
         snprintf(hdr, sizeof(hdr),
-                 "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nContent-Length: %" PRId64 "\r\nConnection: close\r\n\r\n",
+                 "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nContent-Length: %" PRId64 "\r\n",
                  meth, path, host, ua, blen);
     } else {
         snprintf(hdr, sizeof(hdr),
-                 "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n\r\n",
+                 "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n",
                  meth, path, host, ua);
     }
+    http_header_lines(hdr, sizeof(hdr), headers);
+    strncat(hdr, "Connection: close\r\n\r\n", sizeof(hdr) - strlen(hdr) - 1);
 #ifdef _WIN32
     send(fd, hdr, (int)strlen(hdr), 0);
     if (blen) send(fd, bd, (int)blen, 0);

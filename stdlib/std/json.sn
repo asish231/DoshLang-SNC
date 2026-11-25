@@ -5,3 +5,13 @@ fn parse(str s) -> (json, error) {
 fn encode(json v) -> str {
     return json_encode(v)
 }
+
+// Native JSON construction — no hand-rolled string escaping.
+fn object() -> json { return json_object_new() }
+fn array() -> json { return json_array_new() }
+fn from_str(str s) -> json { return json_string_new(s) }
+fn from_int(int v) -> json { return json_int_new(v) }
+fn from_bool(bool v) -> json { return json_bool_new(v) }
+fn null_value() -> json { return json_null_new() }
+fn set(json obj, str key, json val) { json_set(obj, key, val) }
+fn push(json arr, json val) { json_push(arr, val) }

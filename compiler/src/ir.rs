@@ -3454,8 +3454,50 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call ptr @sn_json_encode(ptr {})", vs[0].0));
                 (r, Type::Str)
             }
+            "json_object_new" => {
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_object()"));
+                (r, Type::Json)
+            }
+            "json_array_new" => {
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_array()"));
+                (r, Type::Json)
+            }
+            "json_string_new" => {
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_string(ptr {})", vs[0].0));
+                (r, Type::Json)
+            }
+            "json_int_new" => {
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_int(i64 {})", vs[0].0));
+                (r, Type::Json)
+            }
+            "json_bool_new" => {
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_bool(i64 {})", vs[0].0));
+                (r, Type::Json)
+            }
+            "json_null_new" => {
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_null()"));
+                (r, Type::Json)
+            }
+            "json_set" => {
+                self.line(&format!("call void @sn_json_set(ptr {}, ptr {}, ptr {})", vs[0].0, vs[1].0, vs[2].0));
+                ("0".into(), Type::Void)
+            }
+            "json_push" => {
+                self.line(&format!("call void @sn_json_push(ptr {}, ptr {})", vs[0].0, vs[1].0));
+                ("0".into(), Type::Void)
+            }
             "http_get" => self.http_req("GET", &vs, false),
             "http_post" => self.http_req("POST", &vs, true),
+            "http_request" => {
+                let args = vec![vs[1].clone(), vs[3].clone()];
+                self.http_req_ex("", Some(&vs[0].0), &args, true, Some(&vs[2].0))
+            }
             "http_serve_once" => {
                 let r = self.t();
                 self.line(&format!(
@@ -5345,6 +5387,11 @@ impl Cx<'_> {
                 ));
                 (r, Type::Str)
             }
+            (Type::Str, "find") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_str_find(ptr {b}, ptr {})", vs[0].0));
+                (r, Type::Int)
+            }
             (Type::Str, "contains") => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_str_contains(ptr {b}, ptr {})", vs[0].0));
@@ -6498,11 +6545,20 @@ impl Cx<'_> {
     }
 
     fn http_req(&mut self, method: &str, vs: &[(String, Type)], has_body: bool) -> (String, Type) {
-        let (id, n) = self.intern(method);
-        let m = self.t();
-        self.line(&format!(
-            "{m} = call ptr @sn_str_new(ptr @.str.{id}, i64 {n})"
-        ));
+        self.http_req_ex(method, None, vs, has_body, None)
+    }
+
+    fn http_req_ex(&mut self, method: &str, method_val: Option<&str>, vs: &[(String, Type)], has_body: bool, headers: Option<&str>) -> (String, Type) {
+        let m = if let Some(v) = method_val {
+            v.to_string()
+        } else {
+            let (id, n) = self.intern(method);
+            let t = self.t();
+            self.line(&format!(
+                "{t} = call ptr @sn_str_new(ptr @.str.{id}, i64 {n})"
+            ));
+            t
+        };
         let body_arg = if has_body && vs.len() > 1 {
             vs[1].0.clone()
         } else {
@@ -6512,8 +6568,9 @@ impl Cx<'_> {
         let oe = self.t();
         self.emit_alloca(&format!("{ob} = alloca ptr"));
         self.emit_alloca(&format!("{oe} = alloca ptr"));
+        let headers_arg = headers.unwrap_or("null");
         self.line(&format!(
-            "call void @sn_http_request(ptr {m}, ptr {}, ptr {body_arg}, ptr {ob}, ptr {oe})",
+            "call void @sn_http_request_ex(ptr {m}, ptr {}, ptr {headers_arg}, ptr {body_arg}, ptr {ob}, ptr {oe})",
             vs[0].0
         ));
         let b = self.t();

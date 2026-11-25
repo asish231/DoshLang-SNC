@@ -13,6 +13,19 @@ fn post(str url, str body) -> (str, error) {
     return http_post(url, body)
 }
 
+// Native request with custom headers (map<str,str>): e.g. Authorization.
+fn request(str method, str url, map<str, str> headers, str body) -> (str, error) {
+    return http_request(method, url, headers, body)
+}
+
+fn post_headers(str url, map<str, str> headers, str body) -> (str, error) {
+    return http_request("POST", url, headers, body)
+}
+
+fn get_headers(str url, map<str, str> headers) -> (str, error) {
+    return http_request("GET", url, headers, "")
+}
+
 fn serve_once(int port, fn(str) -> str handler) -> error {
     return http_serve_once(port, handler)
 }
