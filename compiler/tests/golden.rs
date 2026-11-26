@@ -3261,3 +3261,42 @@ fn break_and_body_error_diagnostics() {
     );
     assert!(!e_body.contains("abstract fn"), "unexpected abstract fn hint: {e_body}");
 }
+
+#[test]
+fn optional_blueprint_field_access_matches_checked_type() {
+    // A plain '.' on an Optional<Blueprint> is an unchecked (narrowed) access:
+    // the checker types it as the field's own type, so lowering must not box it
+    // into a nullable phi. Regression for `got.pinned` (bool field) lowering to
+    // `ptr`, which failed at clang with "'%t' defined with type 'ptr' but
+    // expected 'i64'". '?.' keeps the null-safe boxed form.
+    let out = compile_run_src(
+        "opt-field",
+        &[(
+            "main.sn",
+            r#"blueprint Row {
+    bool pinned
+    int n
+}
+fn pinned_of(Row? r) -> bool {
+    if (r == none) { return false }
+    return r.pinned
+}
+fn n_of(Row? r) -> int {
+    guard (r != none) otherwise { return -1 }
+    return r.n
+}
+fn main() {
+    new Row a(pinned: true, n: 7)
+    Row? b = none
+    print(pinned_of(a))
+    print(n_of(a))
+    print(n_of(b))
+    int via_chain = a?.n otherwise 0
+    print(via_chain)
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "true\n7\n-1\n7\n");
+}

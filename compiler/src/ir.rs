@@ -5954,14 +5954,13 @@ impl Cx<'_> {
                 (b, bt)
             }
             (Type::Optional(inner), field) => {
-                let bp_ty = inner.as_ref().clone();
-                let yes = self.l("omy");
-                let no = self.l("omn");
-                let join = self.l("omj");
-                let c = self.t();
-                self.line(&format!("{c} = icmp ne ptr {b}, null"));
-                self.line(&format!("br i1 {c}, label %{yes}, label %{no}"));
-                self.raw(&format!("{yes}:"));
+                // A plain '.' on an optional is an unchecked access: the checker
+                // types it as the inner field's type (check.rs::check_member
+                // strips the optional before resolving the member), so lowering
+                // must yield that same value type. Access the inner type
+                // directly - no null check, no boxing, no Optional phi. Use '?.'
+                // (ExprKind::OptionalChain) for the null-safe boxed form.
+                let inner_ty = inner.as_ref().clone();
                 let dummy = Expr {
                     kind: ExprKind::Ident("__optbase".into()),
                     span: base.span,
@@ -5969,35 +5968,10 @@ impl Cx<'_> {
                 let an = format!("%v_optbase_{}", self.l("ob"));
                 self.emit_alloca(&format!("{an} = alloca ptr"));
                 self.line(&format!("store ptr {b}, ptr {an}"));
-                self.locals.insert("__optbase".into(), (an, bp_ty));
-                let (sv, st) = self.member(&dummy, field);
+                self.locals.insert("__optbase".into(), (an, inner_ty));
+                let r = self.member(&dummy, field);
                 self.locals.remove("__optbase");
-                let some_v = if st.is_ptr() || matches!(st, Type::Optional(_) | Type::Json) {
-                    sv.clone()
-                } else if matches!(st, Type::Void) {
-                    sv.clone()
-                } else if matches!(st, Type::Float) {
-                    let boxed = self.t();
-                    self.line(&format!("{boxed} = call ptr @sn_box_f64(double {sv})"));
-                    boxed
-                } else {
-                    let boxed = self.t();
-                    self.line(&format!("{boxed} = call ptr @sn_box_i64(i64 {sv})"));
-                    boxed
-                };
-                let yes_end = self.cur_block.clone();
-                self.line(&format!("br label %{join}"));
-                self.raw(&format!("{no}:"));
-                self.line(&format!("br label %{join}"));
-                self.raw(&format!("{join}:"));
-                let res_ty = if matches!(st, Type::Optional(_)) {
-                    st
-                } else {
-                    Type::Optional(Box::new(st))
-                };
-                let phi = self.t();
-                self.line(&format!("{phi} = phi ptr [ {some_v}, %{yes_end} ], [ null, %{no} ]"));
-                (phi, res_ty)
+                r
             }
             _ => (b, bt),
         }
