@@ -5488,10 +5488,15 @@ int64_t sn_list_contains_i64(void *p, int64_t v) {
 
 int64_t sn_list_contains_ptr(void *p, void *v) {
     List *l = (List *)p;
-    if (!l || l->elem_kind != 1) return 0;
+    if (!l || (l->elem_kind != 1 && l->elem_kind != 2)) return 0;
     for (int64_t i = 0; i < l->len; i++) {
         void *item = (void *)(intptr_t)l->items[i];
-        if (sn_str_eq(item, v)) return 1;
+        if (item == v) return 1;
+        if (item && v && l->elem_kind == 1 && gc_index_of(item) >= 0 && gc_index_of(v) >= 0) {
+            int64_t *hi = (int64_t *)item;
+            int64_t *hv = (int64_t *)v;
+            if (hi[1] == KIND_STR && hv[1] == KIND_STR && sn_str_eq(item, v)) return 1;
+        }
     }
     return 0;
 }

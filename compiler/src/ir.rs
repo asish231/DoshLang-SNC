@@ -171,6 +171,7 @@ struct Cx<'a> {
     cur_sub: u32,
     dbg: &'a mut DbgInfo,
     terminated: bool,
+    cur_block: String,
     current_fn_ret: Type,
     defers: Vec<(Vec<Stmt>, bool)>,
     current_nursery: Option<String>,
@@ -340,7 +341,7 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                     if !f.type_params.is_empty() {
                         continue;
                     }
-                    if f.name == "main" {
+                    if p.file == 0 && f.name == "main" {
                         has_main = true;
                         main_ret_void = f.ret.is_none();
                     }
@@ -438,13 +439,14 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
             if db.global_pools.contains_key(name) || db.lcell_globals.contains_key(name) {
                 globals.push(format!("@sn_g_{name} = internal global ptr null"));
             } else if let Some(t) = db.globals.get(name) {
-                let init = match llty(t) {
+                let lt = llty(t);
+                let init = match lt.as_str() {
                     "ptr" => "null",
                     "double" => "0.0",
-                    "i16" => "0",
+                    s if s.starts_with('{') => "zeroinitializer",
                     _ => "0",
                 };
-                globals.push(format!("@sn_g_{name} = internal global {} {init}", llty(t)));
+                globals.push(format!("@sn_g_{name} = internal global {lt} {init}"));
             }
         }
     }
@@ -616,6 +618,8 @@ fn lower_fn(
 ) -> String {
     let llvm_name = if let Some(b) = &bp {
         format!("sn_m_{}_{}", b, f.name.replace('.', "_"))
+    } else if f.span.file > 0 {
+        format!("sn_fn_m{}_{}", f.span.file, f.name.replace('.', "_"))
     } else {
         format!("sn_fn_{}", f.name.replace('.', "_"))
     };
@@ -654,6 +658,7 @@ fn lower_fn(
         cur_sub: sub_id,
         dbg,
         terminated: false,
+        cur_block: "entry".into(),
         current_fn_ret: ret_ty.clone(),
         defers: Vec::new(),
         current_nursery: None,
@@ -682,7 +687,7 @@ fn lower_fn(
     }
     for p in &f.params {
         let t = resolve_type_ast(&p.ty, db);
-        let ll_t = if p.is_inout { "ptr" } else { llty(&t) };
+        let ll_t = if p.is_inout { "ptr".to_string() } else { llty(&t) };
         params_ll.push(format!("{ll_t} %p_{}", p.name));
     }
     let rty = llty_ret(&ret_ty);
@@ -949,6 +954,7 @@ impl Cx<'_> {
     fn raw(&mut self, s: &str) {
         if s.ends_with(':') {
             self.terminated = false;
+            self.cur_block = s.trim_end_matches(':').to_string();
             self.buf.push_str(s);
             self.buf.push('\n');
             return;
@@ -1229,11 +1235,22 @@ impl Cx<'_> {
                         self.line(&format!("store ptr {c}, ptr {an}"));
                     } else if t.is_ptr() || matches!(t, Type::Optional(_)) {
                         self.line(&format!("store ptr null, ptr {an}"));
+                    } else if t == Type::Float {
+                        self.line(&format!("store double 0.0, ptr {an}"));
+                    } else if matches!(t, Type::Tuple(_)) {
+                        self.line(&format!("store {} zeroinitializer, ptr {an}", llty(&t)));
                     } else {
                         self.line(&format!("store i64 0, ptr {an}"));
                     }
                 } else if let Some(v) = value {
                     let (vr, vt) = self.expr(v);
+                    let target_types: Option<Vec<Type>> = ty.as_ref().map(|ta| {
+                        let resolved = resolve_type_ast(ta, self.db);
+                        match resolved {
+                            Type::Tuple(ts) if ts.len() == names.len() => ts,
+                            other => vec![other; names.len()],
+                        }
+                    });
                     if let Type::Tuple(ts) = vt {
                         for (i, n) in names.iter().enumerate() {
                             let el = self.t();
@@ -1242,10 +1259,14 @@ impl Cx<'_> {
                                 tuple_ll(&ts)
                             ));
                             let an = format!("%v_{}_{}", n, self.l("lv"));
-                            let et = ts[i].clone();
-                            self.emit_alloca(&format!("{an} = alloca {}", llty(&et)));
-                            self.line(&format!("store {} {el}, ptr {an}", llty(&et)));
-                            self.locals.insert(n.clone(), (an, et));
+                            let dst_t = target_types
+                                .as_ref()
+                                .map(|tts| tts[i].clone())
+                                .unwrap_or_else(|| ts[i].clone());
+                            let (el_c, _) = self.coerce(el, &ts[i], &dst_t);
+                            self.emit_alloca(&format!("{an} = alloca {}", llty(&dst_t)));
+                            self.line(&format!("store {} {el_c}, ptr {an}", llty(&dst_t)));
+                            self.locals.insert(n.clone(), (an, dst_t));
                         }
                     }
                 }
@@ -1728,11 +1749,21 @@ impl Cx<'_> {
                     };
                     self.exit_active_scopes_with_err(err_cond.as_deref());
                     if let Type::Tuple(ts) = t {
-                        let mut final_r = r;
-                        for (i, elem_t) in ts.iter().enumerate() {
+                        let ret_ty = self.current_fn_ret.clone();
+                        let (mut final_r, cur_ts) = if matches!(ret_ty, Type::Tuple(_)) && Type::Tuple(ts.clone()) != ret_ty {
+                            let (cr, ct) = self.coerce(r, &Type::Tuple(ts), &ret_ty);
+                            let cts = match ct {
+                                Type::Tuple(v) => v,
+                                _ => unreachable!(),
+                            };
+                            (cr, cts)
+                        } else {
+                            (r, ts)
+                        };
+                        for (i, elem_t) in cur_ts.iter().enumerate() {
                             if let Type::Record(rn) = elem_t {
                                 let sz = self.db.records.get(rn).map(|r| r.size).unwrap_or(8);
-                                let st = tuple_ll(&ts);
+                                let st = tuple_ll(&cur_ts);
                                 let orig_ptr = self.t();
                                 self.line(&format!("{orig_ptr} = extractvalue {st} {final_r}, {i}"));
                                 let mem = self.t();
@@ -1743,7 +1774,7 @@ impl Cx<'_> {
                                 final_r = next_r;
                             }
                         }
-                        self.line(&format!("ret {} {final_r}", tuple_ll(&ts)));
+                        self.line(&format!("ret {} {final_r}", tuple_ll(&cur_ts)));
                     } else if let Type::Record(rn) = &t {
                         let sz = self.db.records.get(rn).map(|r| r.size).unwrap_or(8);
                         let mem = self.t();
@@ -2283,6 +2314,7 @@ impl Cx<'_> {
                 cur_sub: child_sub,
                 dbg: self.dbg,
                 terminated: false,
+                cur_block: "entry".into(),
                 current_fn_ret: Type::Void,
                 defers: Vec::new(),
                 current_nursery: None,
@@ -2393,6 +2425,13 @@ impl Cx<'_> {
                     } else {
                         (v, t)
                     }
+                } else if let Some(key) = self.db.resolved_calls.get(&(e.span.file, e.span.start, e.span.end)).cloned() {
+                    let sig = self.db.funcs.get(&key).cloned().unwrap();
+                    let c = self.fn_as_closure(&sig);
+                    (c, Type::Fn {
+                        params: sig.params.iter().map(|p| p.1.clone()).collect(),
+                        ret: Box::new(sig.ret.clone()),
+                    })
                 } else if let Some(sig) = self.db.funcs.get(n).cloned() {
                     let c = self.fn_as_closure(&sig);
                     (c, Type::Fn {
@@ -2524,7 +2563,10 @@ impl Cx<'_> {
                 let et = if let Some(x) = els.first() {
                     self.lookup_ty(x)
                 } else {
-                    Type::Int
+                    match self.lookup_ty(e) {
+                        Type::List(inner) if !matches!(*inner, Type::Any) => *inner,
+                        _ => Type::Int,
+                    }
                 };
                 let kind = list_elem_kind(&et);
                 let l = self.t();
@@ -2688,6 +2730,7 @@ impl Cx<'_> {
                 self.raw(&format!("{yes}:"));
                 let (r, _) = self.expr(rhs);
                 let rkeep = r.clone();
+                let yes_end = self.cur_block.clone();
                 self.line(&format!("br label %{join}"));
                 self.raw(&format!("{no}:"));
                 let constv = if op == BinOp::And { "0" } else { "1" };
@@ -2695,7 +2738,7 @@ impl Cx<'_> {
                 self.raw(&format!("{join}:"));
                 let phi = self.t();
                 self.line(&format!(
-                    "{phi} = phi i64 [ {rkeep}, %{yes} ], [ {constv}, %{no} ]"
+                    "{phi} = phi i64 [ {rkeep}, %{yes_end} ], [ {constv}, %{no} ]"
                 ));
                 (phi, Type::Bool)
             }
@@ -2722,12 +2765,13 @@ impl Cx<'_> {
                 self.line(&format!("br label %{join}"));
                 self.raw(&format!("{no}:"));
                 let (r, rt) = self.expr(rhs);
+                let no_end = self.cur_block.clone();
                 self.line(&format!("br label %{join}"));
                 self.raw(&format!("{join}:"));
                 let inner = lt.unwrap_optional().cloned().unwrap_or(rt.clone());
                 let phi = self.t();
                 self.line(&format!(
-                    "{phi} = phi {} [ {some}, %{yes} ], [ {r}, %{no} ]",
+                    "{phi} = phi {} [ {some}, %{yes} ], [ {r}, %{no_end} ]",
                     llty(&inner)
                 ));
                 (phi, inner)
@@ -2963,6 +3007,24 @@ impl Cx<'_> {
     }
 
     fn call(&mut self, callee: &Expr, type_args: &[TypeAst], args: &[Arg], span: Span) -> (String, Type) {
+        if let Some(key) = self.db.resolved_calls.get(&(span.file, span.start, span.end)).cloned() {
+            if let Some(sig) = self.db.funcs.get(&key).cloned() {
+                if sig.is_extern {
+                    let vs = self.eval_args_for_sig(Some(&sig), args);
+                    return self.ffi_call(&sig, &vs);
+                }
+                let vs = self.eval_args_for_sig(Some(&sig), args);
+                if let Some(checks) = self
+                    .db
+                    .contract_site_checks
+                    .get(&(span.file, span.start, span.end))
+                    .cloned()
+                {
+                    self.contract_site_asserts(&sig, &vs, &checks);
+                }
+                return self.call_user_fn(&sig, &vs);
+            }
+        }
         if let ExprKind::Member { base, name } = &callee.kind {
             if let ExprKind::Ident(en) = &base.kind {
                 if self.db.is_algebraic_enum(en) {
@@ -3202,6 +3264,10 @@ impl Cx<'_> {
                 argv.push(format!("{} {dv}", llty(&dt)));
             } else if is_inout || p.1.is_ptr() || matches!(p.1, Type::Optional(_)) {
                 argv.push("ptr null".into());
+            } else if p.1 == Type::Float {
+                argv.push("double 0.0".into());
+            } else if matches!(p.1, Type::Tuple(_)) {
+                argv.push(format!("{} zeroinitializer", llty(&p.1)));
             } else {
                 argv.push(format!("{} 0", llty(&p.1)));
             }
@@ -5278,6 +5344,10 @@ impl Cx<'_> {
                 argv.push(format!("{} {dv}", llty(&dt)));
             } else if is_inout || p.1.is_ptr() || matches!(p.1, Type::Optional(_)) {
                 argv.push("ptr null".into());
+            } else if p.1 == Type::Float {
+                argv.push("double 0.0".into());
+            } else if matches!(p.1, Type::Tuple(_)) {
+                argv.push(format!("{} zeroinitializer", llty(&p.1)));
             } else {
                 argv.push(format!("{} 0", llty(&p.1)));
             }
@@ -5344,6 +5414,7 @@ impl Cx<'_> {
                 self.line(&format!("{boxed} = call ptr @sn_box_i64(i64 {sv})"));
                 boxed
             };
+            let yes_end = self.cur_block.clone();
             self.line(&format!("br label %{join}"));
             self.raw(&format!("{no}:"));
             self.line(&format!("br label %{join}"));
@@ -5353,7 +5424,7 @@ impl Cx<'_> {
             }
             let phi = self.t();
             self.line(&format!(
-                "{phi} = phi ptr [ {some_v}, %{yes} ], [ null, %{no} ]"
+                "{phi} = phi ptr [ {some_v}, %{yes_end} ], [ null, %{no} ]"
             ));
             let rt = if matches!(st, Type::Optional(_)) {
                 st
@@ -5789,6 +5860,7 @@ impl Cx<'_> {
                 self.line(&format!("{boxed} = call ptr @sn_box_i64(i64 {sv})"));
                 boxed
             };
+            let yes_end = self.cur_block.clone();
             self.line(&format!("br label %{join}"));
             self.raw(&format!("{no}:"));
             self.line(&format!("br label %{join}"));
@@ -5802,7 +5874,7 @@ impl Cx<'_> {
                 Type::Optional(Box::new(st))
             };
             let phi = self.t();
-            self.line(&format!("{phi} = phi ptr [ {some_v}, %{yes} ], [ null, %{no} ]"));
+            self.line(&format!("{phi} = phi ptr [ {some_v}, %{yes_end} ], [ null, %{no} ]"));
             return (phi, res_ty);
         }
         if let ExprKind::Ident(en) = &base.kind {
@@ -5913,6 +5985,7 @@ impl Cx<'_> {
                     self.line(&format!("{boxed} = call ptr @sn_box_i64(i64 {sv})"));
                     boxed
                 };
+                let yes_end = self.cur_block.clone();
                 self.line(&format!("br label %{join}"));
                 self.raw(&format!("{no}:"));
                 self.line(&format!("br label %{join}"));
@@ -5923,7 +5996,7 @@ impl Cx<'_> {
                     Type::Optional(Box::new(st))
                 };
                 let phi = self.t();
-                self.line(&format!("{phi} = phi ptr [ {some_v}, %{yes} ], [ null, %{no} ]"));
+                self.line(&format!("{phi} = phi ptr [ {some_v}, %{yes_end} ], [ null, %{no} ]"));
                 (phi, res_ty)
             }
             _ => (b, bt),
@@ -6160,6 +6233,25 @@ impl Cx<'_> {
     }
 
     fn coerce(&mut self, v: String, from: &Type, to: &Type) -> (String, Type) {
+        if let (Type::Tuple(from_ts), Type::Tuple(to_ts)) = (from, to) {
+            if from_ts != to_ts && from_ts.len() == to_ts.len() {
+                let from_ll = tuple_ll(from_ts);
+                let to_ll = tuple_ll(to_ts);
+                let mut agg = "zeroinitializer".to_string();
+                for (i, (ft, tt)) in from_ts.iter().zip(to_ts.iter()).enumerate() {
+                    let el = self.t();
+                    self.line(&format!("{el} = extractvalue {from_ll} {v}, {i}"));
+                    let (cel, _) = self.coerce(el, ft, tt);
+                    let next = self.t();
+                    self.line(&format!(
+                        "{next} = insertvalue {to_ll} {agg}, {} {cel}, {i}",
+                        llty(tt)
+                    ));
+                    agg = next;
+                }
+                return (agg, to.clone());
+            }
+        }
         if from != to && *to == Type::Float {
             if let Type::Dec(s) = from {
                 let mut p = 1.0f64;
@@ -6720,6 +6812,7 @@ impl Cx<'_> {
                 cur_sub: child_sub,
                 dbg: self.dbg,
                 terminated: false,
+                cur_block: "entry".into(),
                 current_fn_ret: ret.clone(),
                 defers: Vec::new(),
                 current_nursery: None,
@@ -6850,6 +6943,7 @@ fn lower_ext_fn(
         cur_sub: sub_id,
         dbg,
         terminated: false,
+        cur_block: "entry".into(),
         current_fn_ret: ret_ty.clone(),
         defers: Vec::new(),
         current_nursery: None,
@@ -6944,25 +7038,25 @@ fn link_arg_label(args: &[Arg], k: usize) -> String {
     }
 }
 
-fn llty(t: &Type) -> &'static str {
+fn llty(t: &Type) -> String {
     match t {
-        Type::Record(_) => "ptr",
-        Type::Named(n) if n == "future" => "ptr",
-        Type::Float => "double",
-        Type::Enum(en) if is_algebraic_enum_type(en) => "ptr",
+        Type::Record(_) => "ptr".into(),
+        Type::Named(n) if n == "future" => "ptr".into(),
+        Type::Float => "double".into(),
+        Type::Enum(en) if is_algebraic_enum_type(en) => "ptr".into(),
         // SWARM RABBIT HOLE — Wave 11 / DIFF-5 (Impl-P): link<T, u16> is
         // the 2-byte delta field itself.
-        Type::Link(_) => "i16",
-        _ if t.is_ptr() || matches!(t, Type::Optional(_) | Type::None | Type::Any) => "ptr",
-        _ => "i64",
+        Type::Link(_) => "i16".into(),
+        Type::Tuple(ts) => tuple_ll(ts),
+        _ if t.is_ptr() || matches!(t, Type::Optional(_) | Type::None | Type::Any) => "ptr".into(),
+        _ => "i64".into(),
     }
 }
 
 fn llty_ret(t: &Type) -> String {
     match t {
         Type::Void => "void".into(),
-        Type::Tuple(ts) => tuple_ll(ts),
-        _ => llty(t).into(),
+        _ => llty(t),
     }
 }
 

@@ -157,6 +157,7 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         &mut programs,
         &mut loaded,
         opts.input.parent().unwrap_or(Path::new(".")),
+        Vec::new(),
     )?;
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, opts.freestanding);
@@ -535,6 +536,7 @@ pub fn compile_debug(input: &Path, output: &Path, clang: &str) -> Result<(), Str
         &mut programs,
         &mut loaded,
         input.parent().unwrap_or(Path::new(".")),
+        Vec::new(),
     )?;
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, false);
@@ -615,6 +617,7 @@ fn load_recursive(
     programs: &mut Vec<Program>,
     loaded: &mut std::collections::HashSet<PathBuf>,
     from_dir: &Path,
+    module_path: Vec<String>,
 ) -> Result<(), String> {
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !loaded.insert(canon.clone()) {
@@ -623,7 +626,8 @@ fn load_recursive(
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let id = files.len() as u32;
     let file = SourceFile::new(id, path.display().to_string(), src.clone());
-    let program = Parser::parse_file(id, &src).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut program = Parser::parse_file(id, &src).map_err(|e| format!("{}: {e}", path.display()))?;
+    program.module_path = module_path;
     let uses: Vec<Vec<String>> = program
         .items
         .iter()
@@ -637,7 +641,7 @@ fn load_recursive(
     for p in uses {
         if let Some(found) = crate::pkg::resolve_use_path(&p, from_dir, path) {
             let parent = found.parent().unwrap_or(from_dir).to_path_buf();
-            load_recursive(&found, files, programs, loaded, &parent)?;
+            load_recursive(&found, files, programs, loaded, &parent, p)?;
         } else {
             return Err(format!(
                 "cannot find module '{}' imported from {}",

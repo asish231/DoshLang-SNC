@@ -998,10 +998,11 @@ list<str> parts = greeting.split(", ")
 str upper = greeting.upper()        // "HELLO, WORLD!"
 str lower = greeting.lower()        // "hello, world!"
 
-// String interpolation
+// String interpolation (escape literal braces with \{ and \})
 str name = "Alice"
 int age = 25
 str msg = "My name is {name} and I am {age} years old"
+str jsonLit = "\{\"k\":1\}"
 ```
 
 ### High-Performance String Building (`StringBuilder`)
@@ -1597,13 +1598,14 @@ MultiLineComment    ::= "/*" ( [^*] | "*"+ [^*/] )* "*"+ "/"
 
 #### Reserved Keywords
 ```text
-abstract, and, any, as, asm, async, await, blueprint, bool, byte, chan,
-closed, const, contract, dec, default, defer, else, ensures, enum, errdefer,
-error, extern, float, fn, for, from, frozen, guard, guarded, handle, hilbert,
-if, in, int, i8, i16, i32, irq, let, link, list, lock, map, match, mmio,
-morton, mut, new, none, not, nursery, or, otherwise, packed, pool, ptr,
-record, ref, region, requires, return, skip, spawn, static, stop, str,
-tape, tape_delta, try, unfrozen, u8, u16, u32, u64, use, verified, wave, while
+abstract, and, any, asm, async, await, blueprint, bool, byte, chan, closed,
+const, contract, dec, default, defer, else, ensures, enum, errdefer, error,
+extension, extern, false, float, fn, follows, for, from, frozen, goroutine,
+guard, guarded, handle, hilbert, if, in, inout, int, i8, i16, i32, let, link,
+list, lock, map, match, morton, mut, new, none, not, nursery, open, or,
+otherwise, packed, pool, ptr, record, ref, region, requires, resource, return,
+self, skip, spawn, static, stop, str, super, tape, tape_delta, true, try,
+unfrozen, u8, u16, u32, u64, use, verified, wave, while
 ```
 
 ---

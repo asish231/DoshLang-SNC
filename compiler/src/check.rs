@@ -307,6 +307,9 @@ pub enum LocalFact {
 
 pub struct CheckDb {
     pub funcs: HashMap<String, FuncSig>,
+    pub module_funcs: HashMap<(u32, String), FuncSig>,
+    pub fn_defs: HashMap<String, Vec<(u32, String, String)>>,
+    pub module_files: Vec<(u32, Vec<String>)>,
     pub blueprints: HashMap<String, BlueprintInfo>,
     pub blueprint_templates: HashMap<String, BlueprintItem>,
     pub records: HashMap<String, RecordInfo>,
@@ -644,6 +647,8 @@ struct Checker<'a> {
     alias_sets: HashMap<String, HashSet<String>>,
     closure_boundaries: Vec<usize>,
     freestanding: bool,
+    cur_file: u32,
+    imported_modules: HashMap<String, (u32, String)>,
 }
 
 pub fn template_param_names(tp: &[crate::ast::TypeParam]) -> Vec<String> {
@@ -805,6 +810,9 @@ pub fn check_programs(programs: &[Program], diag: &mut Diagnostics) -> CheckDb {
 pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freestanding: bool) -> CheckDb {
     let mut db = CheckDb {
         funcs: HashMap::new(),
+        module_funcs: HashMap::new(),
+        fn_defs: HashMap::new(),
+        module_files: Vec::new(),
         blueprints: HashMap::new(),
         blueprint_templates: HashMap::new(),
         records: HashMap::new(),
@@ -845,6 +853,32 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     collect(&mut db, programs, diag);
     check_contracts(&mut db, diag);
     for p in programs {
+        let mut imported_modules = HashMap::new();
+        let mut leaf_counts: HashMap<String, usize> = HashMap::new();
+        for item in &p.items {
+            if let Item::Use(u) = item {
+                if let Some((fid, _)) = db.module_files.iter().find(|(_, mp)| *mp == u.path) {
+                    let full = u.path.join(".");
+                    imported_modules.insert(full.clone(), (*fid, full.clone()));
+                    if let Some(leaf) = u.path.last() {
+                        *leaf_counts.entry(leaf.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for item in &p.items {
+            if let Item::Use(u) = item {
+                if let Some((fid, _)) = db.module_files.iter().find(|(_, mp)| *mp == u.path) {
+                    if let Some(leaf) = u.path.last() {
+                        if leaf_counts.get(leaf).copied().unwrap_or(0) == 1 {
+                            imported_modules
+                                .entry(leaf.clone())
+                                .or_insert((*fid, u.path.join(".")));
+                        }
+                    }
+                }
+            }
+        }
         let mut c = Checker {
             db: &mut db,
             diag,
@@ -882,6 +916,8 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
             alias_sets: HashMap::new(),
             closure_boundaries: Vec::new(),
             freestanding,
+            cur_file: p.file,
+            imported_modules,
         };
         for item in &p.items {
             match item {
@@ -1029,6 +1065,8 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
             alias_sets: HashMap::new(),
             closure_boundaries: Vec::new(),
             freestanding,
+            cur_file: 0,
+            imported_modules: HashMap::new(),
         };
         c.current_bp = Some(inst.name.clone());
         c.current_bp_hierarchy = hierarchy(&c.db.blueprints, &inst.name);
@@ -2010,6 +2048,11 @@ fn walk_stmt_for_mono(s: &Stmt, db: &mut CheckDb, diag: &mut Diagnostics) {
 
 fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
     for p in programs {
+        if !p.module_path.is_empty() {
+            db.module_files.push((p.file, p.module_path.clone()));
+        }
+    }
+    for p in programs {
         for item in &p.items {
             if let Item::Contract(c) = item {
                 let methods = c
@@ -2265,7 +2308,22 @@ fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
                         db.fn_templates.insert(f.name.clone(), f.clone());
                     } else {
                         let sig = fn_sig(f, None, db);
-                        db.funcs.insert(f.name.clone(), sig);
+                        let mkey = format!("__mod_{}::{}", p.file, f.name);
+                        let mod_label = if p.module_path.is_empty() {
+                            format!("file#{}", p.file)
+                        } else {
+                            p.module_path.join(".")
+                        };
+                        if db.module_funcs.contains_key(&(p.file, f.name.clone())) {
+                            diag.error(f.span, format!("duplicate function '{}'", f.name));
+                        }
+                        db.module_funcs.insert((p.file, f.name.clone()), sig.clone());
+                        db.funcs.insert(mkey.clone(), sig.clone());
+                        db.funcs.entry(f.name.clone()).or_insert(sig);
+                        db.fn_defs
+                            .entry(f.name.clone())
+                            .or_default()
+                            .push((p.file, mod_label, mkey));
                         // SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort
                         // Delta): Salt ε — the clause collection at
                         // collect-time (the fn table): validate the
@@ -4805,6 +4863,13 @@ fn layout_record(db: &mut CheckDb, r: &RecordItem, diag: &mut Diagnostics) {
     }
 }
 
+fn tuple_slot_bytes(t: &Type) -> i64 {
+    match t {
+        Type::Tuple(ts) => ts.iter().map(tuple_slot_bytes).sum::<i64>().max(8),
+        _ => 8,
+    }
+}
+
 fn layout_blueprint(
     db: &mut CheckDb,
     programs: &[Program],
@@ -4838,7 +4903,8 @@ fn layout_blueprint(
                 diag.error(b.span, format!("duplicate field '{}'", f.name));
             }
             let ty = resolve_type_ast(&f.ty, db);
-        validate_map_keys(&ty, b.span, diag);
+            validate_map_keys(&ty, b.span, diag);
+            let slot_sz = tuple_slot_bytes(&ty);
             fields.push(FieldInfo {
                 name: f.name.clone(),
                 ty,
@@ -4846,7 +4912,7 @@ fn layout_blueprint(
                 offset,
                 init: f.init.clone(),
             });
-            offset += 8;
+            offset += slot_sz;
         }
     }
     if let Some(info) = db.blueprints.get_mut(name) {
@@ -4858,6 +4924,8 @@ fn layout_blueprint(
 fn fn_sig(f: &FnItem, bp: Option<String>, db: &CheckDb) -> FuncSig {
     let llvm = if let Some(b) = &bp {
         format!("sn_m_{}_{}", b, f.name)
+    } else if f.span.file > 0 {
+        format!("sn_fn_m{}_{}", f.span.file, f.name)
     } else {
         format!("sn_fn_{}", f.name)
     };
@@ -5403,7 +5471,10 @@ impl Checker<'_> {
                     let val_ty_kept = val_ty.clone();
                     Self::check_int_literal_range(&decl_ty, value.as_ref(), *span, self.diag);
                     if let Type::List(elem) = &decl_ty {
-                        if let Some(Expr { kind: ExprKind::List(els), .. }) = value.as_ref() {
+                        if let Some(Expr { kind: ExprKind::List(els), span: list_span }) = value.as_ref() {
+                            if els.is_empty() {
+                                self.set_ty(*list_span, decl_ty.clone());
+                            }
                             for el in els {
                                 Self::check_int_literal_range(elem, Some(el), el.span, self.diag);
                             }
@@ -5715,10 +5786,29 @@ impl Checker<'_> {
                         }
                     }
                     let vt = vt.or_else(|| value.as_ref().map(|v| self.check_expr(v)));
+                    let expected_types: Option<Vec<Type>> = ty.as_ref().map(|ta| {
+                        let resolved = resolve_type_ast(ta, self.db);
+                        match resolved {
+                            Type::Tuple(ts) if ts.len() == names.len() => ts,
+                            other => vec![other; names.len()],
+                        }
+                    });
                     match vt {
                         Some(Type::Tuple(ts)) if ts.len() == names.len() => {
-                            for (n, t) in names.iter().zip(ts.into_iter()) {
-                                self.declare(n, t, *is_const, *span);
+                            for (i, (n, val_t)) in names.iter().zip(ts.into_iter()).enumerate() {
+                                let decl_t = if let Some(ref ets) = expected_types {
+                                    let dt = ets[i].clone();
+                                    let ok = dt.assignable_from(&val_t, &self.db.blueprints)
+                                        || val_t == Type::None && matches!(dt, Type::Optional(_) | Type::Error)
+                                        || dt == val_t;
+                                    if !ok {
+                                        self.diag.error(*span, format!("cannot assign {val_t} to {dt}"));
+                                    }
+                                    dt
+                                } else {
+                                    val_t
+                                };
+                                self.declare(n, decl_t, *is_const, *span);
                             }
                         }
                         Some(t) => self.diag.error(*span, format!("expected tuple, got {t}")),
@@ -5901,6 +5991,9 @@ impl Checker<'_> {
                     Self::check_int_literal_range(&tt, Some(value), *span, self.diag);
                     if let Type::List(elem) = &tt {
                         if let ExprKind::List(els) = &value.kind {
+                            if els.is_empty() {
+                                self.set_ty(value.span, tt.clone());
+                            }
                             for el in els {
                                 Self::check_int_literal_range(elem, Some(el), el.span, self.diag);
                             }
@@ -6362,6 +6455,13 @@ impl Checker<'_> {
             }
             Stmt::Return { value, span, .. } => {
                 let vt = value.as_ref().map(|v| self.check_expr(v)).unwrap_or(Type::Void);
+                if let (Type::List(_), Some(val)) = (&self.current_fn_ret, value.as_ref()) {
+                    if let ExprKind::List(els) = &val.kind {
+                        if els.is_empty() {
+                            self.set_ty(val.span, self.current_fn_ret.clone());
+                        }
+                    }
+                }
                 if !self.current_fn_ret.assignable_from(&vt, &self.db.blueprints) && self.current_fn_ret != vt {
                     self.diag.error(
                         *span,
@@ -6881,6 +6981,13 @@ impl Checker<'_> {
                 Arg::Named { name, value } => {
                     let vt = self.check_expr(value);
                     if let Some(f) = bp.fields.iter().find(|f| f.name == *name) {
+                        if matches!(f.ty, Type::List(_)) {
+                            if let ExprKind::List(els) = &value.kind {
+                                if els.is_empty() {
+                                    self.set_ty(value.span, f.ty.clone());
+                                }
+                            }
+                        }
                         let int_compat = f.ty.is_fixed_int() && matches!(value.kind, ExprKind::Int(_));
                         if !f.ty.assignable_from(&vt, &self.db.blueprints) && !int_compat {
                             self.diag.error(value.span, "constructor field type mismatch");
@@ -6945,7 +7052,8 @@ impl Checker<'_> {
                     t
                 } else if self.db.blueprints.contains_key(n) {
                     Type::Blueprint(n.to_string())
-                } else if let Some(sig) = self.db.funcs.get(n) {
+                } else if let Some((key, sig)) = self.resolve_fn_value(n, e.span) {
+                    self.db.resolved_calls.insert((e.span.file, e.span.start, e.span.end), key);
                     Type::Fn {
                         params: sig.params.iter().map(|p| p.1.clone()).collect(),
                         ret: Box::new(sig.ret.clone()),
@@ -7182,6 +7290,12 @@ impl Checker<'_> {
                     || n == "tape_rec_payload"
                 {
                     Type::Named(format!("builtin:{n}"))
+                } else if n == "break" {
+                    self.diag.error(e.span, "unknown name 'break' (use 'stop' to exit a loop)");
+                    Type::Int
+                } else if n == "continue" {
+                    self.diag.error(e.span, "unknown name 'continue' (use 'skip' to continue to the next iteration)");
+                    Type::Int
                 } else {
                     self.diag.error(e.span, format!("unknown name '{n}'"));
                     Type::Int
@@ -7888,8 +8002,76 @@ impl Checker<'_> {
         })
     }
 
+    fn resolve_module_path(&self, base: &Expr) -> Option<(u32, String)> {
+        let mut parts = Vec::new();
+        let mut cur = base;
+        loop {
+            match &cur.kind {
+                ExprKind::Ident(n) => {
+                    parts.push(n.clone());
+                    break;
+                }
+                ExprKind::Member { base: inner, name } => {
+                    parts.push(name.clone());
+                    cur = inner;
+                }
+                _ => return None,
+            }
+        }
+        parts.reverse();
+        let root = parts.first()?;
+        if self.lookup(root).is_some()
+            || self.db.blueprints.contains_key(root)
+            || self.db.enums.contains_key(root)
+        {
+            return None;
+        }
+        let key = parts.join(".");
+        self.imported_modules.get(&key).cloned()
+    }
+
+    fn resolve_fn_value(&self, n: &str, _span: Span) -> Option<(String, FuncSig)> {
+        if let Some(sig) = self.db.module_funcs.get(&(self.cur_file, n.to_string())).cloned() {
+            return Some((format!("__mod_{}::{n}", self.cur_file), sig));
+        }
+        if let Some(defs) = self.db.fn_defs.get(n) {
+            if defs.len() == 1 {
+                let key = &defs[0].2;
+                if let Some(sig) = self.db.funcs.get(key).cloned() {
+                    return Some((key.clone(), sig));
+                }
+            } else if defs.len() > 1 {
+                return None;
+            }
+        }
+        self.db.funcs.get(n).cloned().map(|s| (n.to_string(), s))
+    }
+
     fn check_call(&mut self, callee: &Expr, type_args: &[TypeAst], args: &[Arg], span: Span) -> Type {
         if let ExprKind::Member { base, name } = &callee.kind {
+            if let Some((target_file, mod_label)) = self.resolve_module_path(base) {
+                for a in args {
+                    match a {
+                        Arg::Pos(e) | Arg::Inout(e) | Arg::Named { value: e, .. } => {
+                            self.check_expr(e);
+                        }
+                    }
+                }
+                let Some(sig) = self.db.module_funcs.get(&(target_file, name.clone())).cloned() else {
+                    self.diag.error(span, format!("unknown function '{name}' in module '{mod_label}'"));
+                    return Type::Void;
+                };
+                let mkey = format!("__mod_{target_file}::{name}");
+                self.db.resolved_calls.insert((span.file, span.start, span.end), mkey);
+                self.check_arity(&sig, args, span);
+                if self.db.fn_contracts.contains_key(name) {
+                    self.contract_check_call_site(name, &sig, args, span);
+                }
+                if sig.is_extern {
+                    self.check_extern_args(&sig, args, span);
+                }
+                return sig.ret;
+            }
             // Static call: BlueprintName.static_method(...)
             if let ExprKind::Ident(bpname) = &base.kind {
                 if self.lookup(bpname).is_none() && self.db.blueprints.contains_key(bpname) {
@@ -8143,7 +8325,30 @@ impl Checker<'_> {
         // A function brought in by `use` (or declared in the file) shadows a
         // builtin of the same name, which is what lets the stdlib wrap
         // builtins like `sha256`.
-        if let Some(sig) = self.db.funcs.get(n).cloned() {
+        let resolved = if let Some(sig) = self.db.module_funcs.get(&(self.cur_file, n.to_string())).cloned() {
+            Some((format!("__mod_{}::{n}", self.cur_file), sig))
+        } else if let Some(defs) = self.db.fn_defs.get(n).cloned() {
+            if defs.len() == 1 {
+                let key = defs[0].2.clone();
+                self.db.funcs.get(&key).cloned().map(|sig| (key, sig))
+            } else if defs.len() > 1 {
+                let mods: Vec<String> = defs.iter().map(|(_, m, _)| m.clone()).collect();
+                self.diag.error(
+                    span,
+                    format!(
+                        "ambiguous function '{n}' defined in modules {}; qualify with <module>.{n}()",
+                        mods.join(" and ")
+                    ),
+                );
+                return Type::Void;
+            } else {
+                None
+            }
+        } else {
+            self.db.funcs.get(n).cloned().map(|sig| (n.to_string(), sig))
+        };
+        if let Some((key, sig)) = resolved {
+            self.db.resolved_calls.insert((span.file, span.start, span.end), key);
             self.check_arity(&sig, args, span);
             // SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt
             // ε's call-site discharge walk — every requires atom of a
@@ -9847,6 +10052,13 @@ impl Checker<'_> {
             let Some(p) = p else { continue };
             let at = self.db.expr_ty.get(&(expr.span.file, expr.span.start, expr.span.end)).cloned().unwrap_or_else(|| self.check_expr(expr));
             let expected = &p.1;
+            if matches!(expected, Type::List(_)) {
+                if let ExprKind::List(els) = &expr.kind {
+                    if els.is_empty() {
+                        self.set_ty(expr.span, expected.clone());
+                    }
+                }
+            }
             let ptr_compat = at == Type::Ptr && expected.is_ptr();
             let int_compat = expected.is_fixed_int() && (at == Type::Int || at.is_fixed_int());
             let lit_compat = (matches!(expr.kind, ExprKind::Int(_)) && expected.is_fixed_int())

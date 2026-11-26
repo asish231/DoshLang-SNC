@@ -28,6 +28,7 @@ impl Parser {
         }
         Ok(Program {
             file: self.file,
+            module_path: Vec::new(),
             items,
         })
     }
@@ -173,13 +174,17 @@ impl Parser {
         let body = if is_abstract {
             Vec::new()
         } else {
+            let has_lbrace = self.at(TokenKind::LBrace);
             let parsed = self.parse_block();
             match parsed {
                 Ok(b) => b,
                 Err(e) => {
-                    return Err(format!(
-                        "{e} (a method with no body must be declared `abstract fn {name}`)"
-                    ))
+                    if !has_lbrace {
+                        return Err(format!(
+                            "{e} (a method with no body must be declared `abstract fn {name}`)"
+                        ));
+                    }
+                    return Err(e);
                 }
             }
         };
@@ -1258,7 +1263,7 @@ impl Parser {
     fn parse_typed_decl(&mut self) -> Result<Stmt, String> {
         let start = self.peek().span;
         let is_const = false;
-        let ty = self.parse_type()?;
+        let first_ty = self.parse_type()?;
         // SWARM RABBIT HOLE — Wave 10 / DIFF-4 (Impl-O): the pool
         // mutability-class annotation — parsed WITH the declaration.
         // `pool<T>` bare = Frozen (the default), `pool<T> thread_local`
@@ -1266,7 +1271,7 @@ impl Parser {
         // two idents are plain Tokens (not keywords — they stay valid
         // variable names everywhere else).
         let mut mode = crate::ast::PoolMode::Frozen;
-        if matches!(ty, TypeAst::Pool(_)) {
+        if matches!(first_ty, TypeAst::Pool(_)) {
             if self.at(TokenKind::Ident) && self.peek().text == "thread_local" {
                 self.bump();
                 mode = crate::ast::PoolMode::ThreadConfined;
@@ -1275,10 +1280,34 @@ impl Parser {
                 mode = crate::ast::PoolMode::Synchronized;
             }
         }
+        let mut types = vec![first_ty];
+        let mut has_per_var_types = false;
         let mut names = vec![self.expect_ident()?];
         while self.eat_if(TokenKind::Comma) {
+            let save = self.pos;
+            if is_type_start(self.peek_kind()) {
+                if let Ok(next_ty) = self.parse_type() {
+                    if let Ok(next_name) = self.expect_ident() {
+                        if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::Eq) {
+                            has_per_var_types = true;
+                            types.push(next_ty);
+                            names.push(next_name);
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.pos = save;
             names.push(self.expect_ident()?);
         }
+        let ty = if has_per_var_types {
+            while types.len() < names.len() {
+                types.push(types[0].clone());
+            }
+            TypeAst::Tuple(types)
+        } else {
+            types.into_iter().next().unwrap()
+        };
         let value = if self.eat_if(TokenKind::Eq) {
             Some(self.parse_expr()?)
         } else {
@@ -1839,7 +1868,7 @@ impl Parser {
         loop {
             if self.eat_if(TokenKind::Inout) {
                 args.push(Arg::Inout(self.parse_expr()?));
-            } else if self.at(TokenKind::Ident) && matches!(self.peek_n(1), TokenKind::Colon) {
+            } else if self.at_ident_like() && matches!(self.peek_n(1), TokenKind::Colon) {
                 let name = self.expect_ident()?;
                 self.eat(TokenKind::Colon)?;
                 let value = self.parse_expr()?;
@@ -2124,6 +2153,9 @@ impl Parser {
                     return Err("unclosed interpolation".into());
                 }
                 let inner: String = chars[start..i].iter().collect();
+                if inner.trim().is_empty() {
+                    return Err("empty string interpolation '{}' (use \\{...\\} for literal braces)".into());
+                }
                 let inner_prefix: String = chars[..start].iter().collect();
                 let base_offset = tok.span.start + 1 + inner_prefix.len() as u32;
                 i += 1;
@@ -2139,6 +2171,9 @@ impl Parser {
                     file: self.file,
                 };
                 let inner_expr = ip.parse_expr()?;
+                if !ip.at(TokenKind::Eof) {
+                    return Err(ip.error("unexpected token in string interpolation (use \\{...\\} for literal braces)"));
+                }
                 parts.push(InterpPart::Expr(inner_expr));
             } else {
                 buf.push(chars[i]);
@@ -2195,6 +2230,21 @@ impl Parser {
         )
     }
 
+    fn at_ident_like(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Ident
+                | TokenKind::IntKw
+                | TokenKind::StrKw
+                | TokenKind::BoolKw
+                | TokenKind::ErrorKw
+                | TokenKind::Default
+                | TokenKind::New
+                | TokenKind::PoolKw
+                | TokenKind::HandleKw
+        )
+    }
+
     fn expect_ident(&mut self) -> Result<String, String> {
         match self.peek_kind() {
             TokenKind::Ident => Ok(self.bump().text),
@@ -2230,7 +2280,14 @@ impl Parser {
                 self.bump();
                 Ok("handle".into())
             }
-            _ => Err(self.error("expected identifier")),
+            _ => {
+                let tok = self.peek();
+                if tok.text.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) {
+                    Err(self.error(format!("expected identifier, found reserved keyword '{}'", tok.text)))
+                } else {
+                    Err(self.error("expected identifier"))
+                }
+            }
         }
     }
 

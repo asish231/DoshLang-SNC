@@ -3032,3 +3032,232 @@ fn chan_sub_alias_race_rejected() {
         "expected deep alias channel move rejection, got: {err}"
     );
 }
+
+fn with_temp_sn<T>(tag: &str, files: &[(&str, &str)], main_file: &str, f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let dir = std::env::temp_dir().join(format!("snc-reg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, src) in files {
+        std::fs::write(dir.join(name), src).unwrap();
+    }
+    let res = f(&dir.join(main_file));
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+fn compile_run_src(tag: &str, files: &[(&str, &str)], main_file: &str) -> String {
+    with_temp_sn(tag, files, main_file, |entry| {
+        let bin = entry.with_extension("bin");
+        let compile = Command::new(snc_bin())
+            .arg(entry)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("run snc");
+        assert!(
+            compile.status.success(),
+            "compile {tag} failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new(&bin).output().expect("run binary");
+        let _ = std::fs::remove_file(&bin);
+        assert!(
+            run.status.success(),
+            "run {tag} failed ({:?}):\n{}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8_lossy(&run.stdout).into_owned()
+    })
+}
+
+fn compile_err_src(tag: &str, src: &str) -> String {
+    with_temp_sn(tag, &[("main.sn", src)], "main.sn", |entry| {
+        let bin = entry.with_extension("bin");
+        let compile = Command::new(snc_bin())
+            .arg(entry)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("run snc");
+        let _ = std::fs::remove_file(&bin);
+        assert!(!compile.status.success(), "expected compile failure for {tag}");
+        String::from_utf8_lossy(&compile.stderr).into_owned()
+    })
+}
+
+#[test]
+fn empty_list_str_and_blueprint_in_ok() {
+    let out = compile_run_src(
+        "empty-list-in",
+        &[(
+            "main.sn",
+            r#"blueprint P { int x }
+fn main() {
+    list<str> xs = []
+    str x = "ab".slice(0, 2)
+    xs.push(x)
+    print(xs[0] == x)
+    print(x in xs)
+    print(xs[0] in xs)
+    print("ab" in xs)
+    print("nope" in xs)
+    new P p1(x: 1)
+    new P p2(x: 2)
+    list<P> ps = []
+    ps.push(p1)
+    print(p1 in ps)
+    print(p2 in ps)
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "true\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\n");
+}
+
+#[test]
+fn string_interp_rejects_trailing_tokens_and_empty() {
+    let e1 = compile_err_src("interp-json", "fn main() { str s = \"{\\\"k\\\":1}\" }\n");
+    assert!(e1.contains("unexpected token in string interpolation"), "got: {e1}");
+    let e2 = compile_err_src("interp-empty", "fn main() { str s = \"{}\" }\n");
+    assert!(e2.contains("empty string interpolation"), "got: {e2}");
+}
+
+#[test]
+fn right_hand_short_circuit_group_ok() {
+    let out = compile_run_src(
+        "rhs-sc",
+        &[(
+            "main.sn",
+            r#"fn boom() -> bool {
+    print("BOOM")
+    return true
+}
+fn check_ret(int a, int b, int c) -> bool {
+    return a == 1 and (b == 2 or c == 3)
+}
+fn main() {
+    int a = 1
+    int b = 2
+    int c = 3
+    if (a == 1 and (b == 2 or c == 3)) { print("if") }
+    guard (a == 9 or (b == 2 and c == 3)) otherwise { return }
+    bool v = a == 1 and (b == 2 or c == 3)
+    print(v)
+    print(check_ret(1, 9, 3))
+    while (a == 1 and (b == 2 or c == 3)) {
+        print("loop")
+        stop
+    }
+    if (a == 0 and (boom() or true)) { print("bad") }
+    if (a == 1 or (boom() and false)) { print("ok") }
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "if\ntrue\ntrue\nloop\nok\n");
+}
+
+#[test]
+fn tuple_param_and_coerced_float_return_ok() {
+    let out = compile_run_src(
+        "tuple-abi",
+        &[(
+            "main.sn",
+            r#"fn g((bool, int) t) -> int {
+    let ok, n = t
+    if (ok) { return n + 1 }
+    return n
+}
+fn f() -> (float, bool) {
+    return (1.5, true)
+}
+fn main() {
+    print(g((true, 4)))
+    let a, b = f()
+    print(a)
+    print(b)
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "5\n1.5\ntrue\n");
+}
+
+#[test]
+fn module_isolation_qualified_calls_and_ambiguity() {
+    let out = compile_run_src(
+        "mod-qual",
+        &[
+            ("m1.sn", "fn helper() -> int { return 10 }\nfn dup() -> int { return helper() + 1 }\n"),
+            ("m2.sn", "fn helper() -> int { return 20 }\nfn dup() -> int { return helper() + 2 }\n"),
+            ("main.sn", "use m1\nuse m2\nfn main() {\n    print(m1.dup())\n    print(m2.dup())\n}\n"),
+        ],
+        "main.sn",
+    );
+    assert_eq!(out, "11\n22\n");
+
+    let err = with_temp_sn(
+        "mod-ambig",
+        &[
+            ("m1.sn", "fn dup() -> int { return 1 }\n"),
+            ("m2.sn", "fn dup() -> int { return 2 }\n"),
+            ("main.sn", "use m1\nuse m2\nfn main() { print(dup()) }\n"),
+        ],
+        "main.sn",
+        |entry| {
+            let bin = entry.with_extension("bin");
+            let compile = Command::new(snc_bin()).arg(entry).arg("-o").arg(&bin).output().unwrap();
+            let _ = std::fs::remove_file(&bin);
+            assert!(!compile.status.success());
+            String::from_utf8_lossy(&compile.stderr).into_owned()
+        },
+    );
+    assert!(err.contains("ambiguous function 'dup'"), "got: {err}");
+}
+
+#[test]
+fn typed_tuple_decl_and_keyword_named_args_ok() {
+    let out = compile_run_src(
+        "typed-tuple-kwarg",
+        &[(
+            "main.sn",
+            r#"blueprint Opt {
+    bool has
+    ptr handle
+    static fn none_v() -> Opt {
+        new Opt o(has: false, handle: int_ptr(0))
+        return o
+    }
+}
+fn read_mock(str p) -> (str, error) {
+    return ("ok:" + p, none)
+}
+fn main() {
+    str data, error err = read_mock("cfg")
+    print(data)
+    print(err == none)
+    Opt o = Opt.none_v()
+    print(o.has)
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "ok:cfg\ntrue\nfalse\n");
+}
+
+#[test]
+fn break_and_body_error_diagnostics() {
+    let e_break = compile_err_src("break-hint", "fn main() { while (true) { break } }\n");
+    assert!(e_break.contains("use 'stop' to exit a loop"), "got: {e_break}");
+
+    let e_body = compile_err_src(
+        "body-err",
+        "blueprint B {\n    static fn f() {\n        int x = (1 + )\n    }\n}\nfn main() {}\n",
+    );
+    assert!(!e_body.contains("abstract fn"), "unexpected abstract fn hint: {e_body}");
+}

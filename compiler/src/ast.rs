@@ -3,6 +3,7 @@ use crate::span::Span;
 #[derive(Clone, Debug)]
 pub struct Program {
     pub file: u32,
+    pub module_path: Vec<String>,
     pub items: Vec<Item>,
 }
 
