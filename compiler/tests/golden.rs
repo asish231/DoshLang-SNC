@@ -3300,3 +3300,36 @@ fn main() {
     );
     assert_eq!(out, "true\n7\n-1\n7\n");
 }
+
+#[test]
+fn string_membership_compares_by_value() {
+    // `in` on a list<str> must compare string values, not object identity. The runtime's
+    // GC-tracked fallback could not help a str produced at run time (concat, JSON read,
+    // FFI), so membership silently missed. The element type is known statically, so the
+    // lowering now emits sn_list_contains_str for list<str>.
+    let out = compile_run_src(
+        "in-str",
+        &[(
+            "main.sn",
+            r#"fn cat2(str a, str b) -> str {
+    return a + b
+}
+fn main() {
+    str first = "ab"
+    str second = "c"
+    str built = cat2(first, second)
+    list<str> names = ["abc"]
+    print(built in names)
+    print("abc" in names)
+    print(built == "abc")
+    list<str> empty = []
+    print(built in empty)
+    list<str> built_list = [built]
+    print("abc" in built_list)
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "true\ntrue\ntrue\nfalse\ntrue\n");
+}

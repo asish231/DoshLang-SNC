@@ -24,6 +24,7 @@ extern "sqlite3" {
     fn sqlite3_column_int(ptr stmt, int col) -> int
     fn sqlite3_column_text(ptr stmt, int col) -> ptr
     fn sqlite3_finalize(ptr stmt) -> int
+    fn sqlite3_changes(ptr db) -> int
 }
 
 // SQLITE_OK / SQLITE_ROW / SQLITE_DONE
@@ -97,4 +98,11 @@ fn db_column_text(ptr stmt, int col) -> str {
 
 fn db_finalize(ptr stmt) -> int {
     return sqlite3_finalize(stmt)
+}
+
+// Rows changed by the most recent INSERT/UPDATE/DELETE on `db`. Step the statement to
+// completion first: sqlite3_step returns SQLITE_DONE for both "deleted 3 rows" and
+// "matched nothing", so a caller that counts rows must ask here.
+fn db_changes(ptr db) -> int {
+    return sqlite3_changes(db)
 }

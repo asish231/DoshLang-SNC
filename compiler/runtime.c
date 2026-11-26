@@ -5486,6 +5486,24 @@ int64_t sn_list_contains_i64(void *p, int64_t v) {
     return 0;
 }
 
+/* Membership for list<str>. The compiler picks this when the static element type is
+ * str, so every element is a Str* and value equality is always the right test. The
+ * generic sn_list_contains_ptr below can only fall back to sn_str_eq for objects the
+ * GC tracks (gc_index_of >= 0); a str built outside the GC - a JSON read, an FFI
+ * return - then compared by identity only, so `id in ["a","b"]` silently missed. */
+int64_t sn_list_contains_str(void *p, void *v) {
+    List *l = (List *)p;
+    if (!l) return 0;
+    if (l->elem_kind != 1 && l->elem_kind != 2) return 0;
+    for (int64_t i = 0; i < l->len; i++) {
+        void *item = (void *)(intptr_t)l->items[i];
+        if (item == v) return 1;
+        if (!item || !v) continue;
+        if (sn_str_eq(item, v)) return 1;
+    }
+    return 0;
+}
+
 int64_t sn_list_contains_ptr(void *p, void *v) {
     List *l = (List *)p;
     if (!l || (l->elem_kind != 1 && l->elem_kind != 2)) return 0;

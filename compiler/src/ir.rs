@@ -2854,7 +2854,15 @@ impl Cx<'_> {
                 let (r, rt) = self.expr(rhs);
                 let d = self.t();
                 match rt {
-                    Type::List(el) if el.is_ptr() || matches!(*el, Type::Str) => {
+                    // A str element type is known statically: compare by value rather than
+                    // relying on the runtime's GC-tracked fallback (strs from JSON/FFI are
+                    // not GC-tracked, which degraded membership to identity).
+                    Type::List(el) if matches!(*el, Type::Str) => {
+                        self.line(&format!(
+                            "{d} = call i64 @sn_list_contains_str(ptr {r}, ptr {l})"
+                        ));
+                    }
+                    Type::List(el) if el.is_ptr() => {
                         self.line(&format!(
                             "{d} = call i64 @sn_list_contains_ptr(ptr {r}, ptr {l})"
                         ));
