@@ -3378,3 +3378,64 @@ fn main() {
     );
     assert_eq!(out, "1\n5\n3\n0\nv\n");
 }
+
+#[test]
+fn std_file_mkdir_creates_parents() {
+    // std.file mkdir follows os.makedirs semantics: nested paths must work, and an
+    // existing directory is not an error. A bare mkdir(2) returned ENOENT when the
+    // parent was missing, which broke every ported `os.makedirs` call site.
+    let dir = std::env::temp_dir().join(format!("snc-mkdir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nested = dir.join("a/b/c");
+    let out = compile_run_src(
+        "mkdir-p",
+        &[(
+            "main.sn",
+            &format!(
+                r#"use std.file
+fn main() {{
+    error e = mkdir("{}")
+    print(e == none)
+    print(exists("{}"))
+    error e2 = mkdir("{}")
+    print(e2 == none)
+    error w = write("{}/f.txt", "x")
+    print(w == none and exists("{}/f.txt"))
+}}
+"#,
+                nested.display(),
+                nested.display(),
+                nested.display(),
+                nested.display(),
+                nested.display()
+            ),
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "true\ntrue\ntrue\ntrue\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn str_find_honours_start_offset() {
+    // `s.find(sub, from)` used to drop the second argument at lowering, so it always
+    // returned the FIRST match; callers slicing from a found offset got empty ranges.
+    let out = compile_run_src(
+        "find-from",
+        &[(
+            "main.sn",
+            r#"fn main() {
+    str line = "The package `x` requires `pillow==12.3.0`, but `13.0.0` is installed"
+    int r1 = line.find("` requires `")
+    print(line.find("`", r1 + 12))
+    print(line.slice(r1 + 12, line.find("`", r1 + 12)))
+    print(line.find("zz"))
+    print(line.find("`", 100))
+    print("abcabc".find("bc", 3))
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "40\npillow==12.3.0\n-1\n-1\n4\n");
+}

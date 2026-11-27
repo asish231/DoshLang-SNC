@@ -10385,7 +10385,20 @@ impl Checker<'_> {
                     "length" => Type::Int,
                     "slice" => Type::Str,
                     "contains" => Type::Bool,
-                    "find" => Type::Int,
+                    "find" => {
+                        if args.len() > 2 {
+                            self.diag.error(span, "str.find takes 1 or 2 arguments (substring, optional start)");
+                        } else if args.len() == 2 {
+                            let a1 = match &args[1] {
+                                Arg::Pos(e) | Arg::Inout(e) | Arg::Named { value: e, .. } => e,
+                            };
+                            let at = self.check_expr(a1).clone();
+                            if at != Type::Int {
+                                self.diag.error(span, "str.find start must be int");
+                            }
+                        }
+                        Type::Int
+                    }
                     "split" => Type::List(Box::new(Type::Str)),
                     "replace" => Type::Str,
                     "upper" | "lower" => Type::Str,

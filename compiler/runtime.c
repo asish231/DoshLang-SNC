@@ -1355,6 +1355,20 @@ int64_t sn_str_find(void *p, void *sub) {
     return hit ? (int64_t)(hit - a) : -1;
 }
 
+/* find(sub, from): like find(sub) but the scan starts at byte offset `from`.
+ * The one-argument lowering used to drop a second argument silently, so
+ * s.find(x, n) returned the FIRST match - callers slicing from a found offset
+ * got an empty range (pm/pip_check.sn pip_parse_mismatch). */
+int64_t sn_str_find_from(void *p, void *sub, int64_t from) {
+    const char *a = sn_str_cstr(p);
+    const char *b = sn_str_cstr(sub);
+    int64_t la = sn_str_len(p);
+    if (from < 0) from = 0;
+    if (from > la) return -1;
+    const char *hit = strstr(a + from, b);
+    return hit ? (int64_t)(hit - a) : -1;
+}
+
 void *sn_list_new(int64_t elem_kind);
 void sn_list_push_ptr(void *l, void *v);
 
@@ -5351,10 +5365,31 @@ void *sn_file_move(void *src, void *dst) {
 
 void *sn_file_mkdir(void *path) {
     const char *p = sn_str_cstr(path);
+    if (!p || !*p) return sn_os_error();
 #ifdef _WIN32
     if (_mkdir(p) != 0 && errno != EEXIST) return sn_os_error();
 #else
-    if (mkdir(p, 0755) != 0 && errno != EEXIST) return sn_os_error();
+    /* makedirs semantics: create every missing prefix. The ported code calls
+     * mkdir() on nested paths expecting os.makedirs; a bare mkdir(2) failed with
+     * ENOENT whenever the parent was absent (pm/store.sn, selftest fixtures). */
+    size_t n = strlen(p);
+    char *tmp = (char *)malloc(n + 1);
+    if (!tmp) return sn_os_error();
+    memcpy(tmp, p, n + 1);
+    for (size_t i = 1; i <= n; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\0') {
+            char save = tmp[i];
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                int e = errno;
+                free(tmp);
+                errno = e;
+                return sn_os_error();
+            }
+            tmp[i] = save;
+        }
+    }
+    free(tmp);
 #endif
     return NULL;
 }

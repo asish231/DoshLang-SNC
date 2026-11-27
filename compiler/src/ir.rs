@@ -5468,7 +5468,14 @@ impl Cx<'_> {
             }
             (Type::Str, "find") => {
                 let r = self.t();
-                self.line(&format!("{r} = call i64 @sn_str_find(ptr {b}, ptr {})", vs[0].0));
+                if vs.len() >= 2 {
+                    self.line(&format!(
+                        "{r} = call i64 @sn_str_find_from(ptr {b}, ptr {}, i64 {})",
+                        vs[0].0, vs[1].0
+                    ));
+                } else {
+                    self.line(&format!("{r} = call i64 @sn_str_find(ptr {b}, ptr {})", vs[0].0));
+                }
                 (r, Type::Int)
             }
             (Type::Str, "contains") => {
