@@ -1904,6 +1904,11 @@ int64_t sn_map_get(void *p, int64_t key) {
 int64_t sn_map_len(void *p) { return p ? ((Map *)p)->len : 0; }
 
 void *sn_map_keys(void *p) {
+    /* A missing key of a map-valued element type reads back as NULL, so keys()/values()
+     * must tolerate a null map like has/get/set/len already do - dereferencing it
+     * segfaulted (tools/file_state.sn known_reads on an unseen task id). The empty list
+     * carries the pointer kind so `k in m.keys()` still type-checks at runtime. */
+    if (!p) return sn_list_new(1);
     Map *m = (Map *)p;
     List *l = (List *)sn_list_new(m->key_kind);
     for (int64_t i = 0; i < m->len; i++) {
@@ -1914,6 +1919,7 @@ void *sn_map_keys(void *p) {
 }
 
 void *sn_map_values(void *p) {
+    if (!p) return sn_list_new(1);
     Map *m = (Map *)p;
     List *l = (List *)sn_list_new(m->val_kind);
     for (int64_t i = 0; i < m->len; i++) {

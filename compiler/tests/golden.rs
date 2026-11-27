@@ -3333,3 +3333,48 @@ fn main() {
     );
     assert_eq!(out, "true\ntrue\ntrue\nfalse\ntrue\n");
 }
+
+#[test]
+fn empty_map_literal_keeps_declared_kinds() {
+    // `{}` must inherit the declared map type at every expectation site. Otherwise the
+    // map is built with pointer-valued kinds and storing an int retains it as a pointer
+    // (SIGSEGV in sn_map_set), which broke tools/file_tools_read_tracking.sn.
+    // Also: keys()/values() on a missing nested key (NULL) must read as empty, not crash.
+    let out = compile_run_src(
+        "empty-map",
+        &[(
+            "main.sn",
+            r#"blueprint B {
+    map<str, int> m
+    static fn create() -> B {
+        new B b(m: {})
+        return b
+    }
+}
+fn take(map<str, int> m) -> int {
+    m["x"] = 5
+    return m["x"]
+}
+fn empty() -> map<str, int> {
+    return {}
+}
+fn main() {
+    B b = B.create()
+    b.m["a"] = 1
+    print(b.m["a"])
+    print(take({}))
+    map<str, int> e = empty()
+    e["z"] = 3
+    print(e["z"])
+    map<str, map<str, int>> outer = {}
+    print(outer["missing"].keys().length())
+    map<str, str> names = {}
+    names["k"] = "v"
+    print(names["k"])
+}
+"#,
+        )],
+        "main.sn",
+    );
+    assert_eq!(out, "1\n5\n3\n0\nv\n");
+}

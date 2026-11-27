@@ -6462,6 +6462,13 @@ impl Checker<'_> {
                         }
                     }
                 }
+                if let (Type::Map(_, _), Some(val)) = (&self.current_fn_ret, value.as_ref()) {
+                    if let ExprKind::Map(entries) = &val.kind {
+                        if entries.is_empty() {
+                            self.set_ty(val.span, self.current_fn_ret.clone());
+                        }
+                    }
+                }
                 if !self.current_fn_ret.assignable_from(&vt, &self.db.blueprints) && self.current_fn_ret != vt {
                     self.diag.error(
                         *span,
@@ -6984,6 +6991,17 @@ impl Checker<'_> {
                         if matches!(f.ty, Type::List(_)) {
                             if let ExprKind::List(els) = &value.kind {
                                 if els.is_empty() {
+                                    self.set_ty(value.span, f.ty.clone());
+                                }
+                            }
+                        }
+                        // Empty map literal: record the field's map type so the map is
+                        // built with the right key/value kinds. Without it `{}` defaulted
+                        // to pointer-valued kinds and storing an int retained it as a
+                        // pointer (SIGSEGV in sn_map_set).
+                        if matches!(f.ty, Type::Map(_, _)) {
+                            if let ExprKind::Map(entries) = &value.kind {
+                                if entries.is_empty() {
                                     self.set_ty(value.span, f.ty.clone());
                                 }
                             }
@@ -10055,6 +10073,13 @@ impl Checker<'_> {
             if matches!(expected, Type::List(_)) {
                 if let ExprKind::List(els) = &expr.kind {
                     if els.is_empty() {
+                        self.set_ty(expr.span, expected.clone());
+                    }
+                }
+            }
+            if matches!(expected, Type::Map(_, _)) {
+                if let ExprKind::Map(entries) = &expr.kind {
+                    if entries.is_empty() {
                         self.set_ty(expr.span, expected.clone());
                     }
                 }
