@@ -40,6 +40,12 @@ struct Cli {
     /// Compile in freestanding / bare-metal mode (no GC, minimal runtime)
     #[arg(long)]
     freestanding: bool,
+    /// Omit C runtime linking (use pure-SN runtime definitions in source)
+    #[arg(long)]
+    no_runtime: bool,
+    /// Initial linear memory bytes for WebAssembly targets (default 16 MiB)
+    #[arg(long)]
+    initial_memory: Option<u64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -247,6 +253,8 @@ fn main() -> ExitCode {
                 libs: cli.libs,
                 coverage: false,
                 freestanding: cli.freestanding,
+                no_runtime: cli.no_runtime,
+                wasm_initial_memory: cli.initial_memory,
             })
         }
     }
@@ -342,6 +350,8 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
                 libs: Vec::new(),
                 coverage: false,
                 freestanding: false,
+                no_runtime: false,
+                wasm_initial_memory: None,
             };
             match compile(&opts) {
                 Ok(res) => {

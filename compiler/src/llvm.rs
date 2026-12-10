@@ -1,6 +1,30 @@
 use crate::ir::{llvm_str, IrModule};
+use std::collections::{HashMap, HashSet};
+
+fn defined_fn_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("define ") && !trimmed.starts_with("declare ") {
+        return None;
+    }
+    let at = trimmed.find('@')?;
+    let rest = &trimmed[at + 1..];
+    let end = rest.find('(')?;
+    Some(&rest[..end])
+}
 
 pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
+    let is_wasm = triple.starts_with("wasm");
+    let mut defined: HashSet<String> = HashSet::new();
+    for f in &module.functions {
+        for line in f.lines() {
+            if line.trim_start().starts_with("define ") {
+                if let Some(name) = defined_fn_name(line) {
+                    defined.insert(name.to_string());
+                }
+            }
+        }
+    }
+
     let mut s = String::new();
     s.push_str(&format!("target triple = \"{triple}\"\n\n"));
     if !module.dbg.subs.is_empty() {
@@ -11,7 +35,26 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
              !1 = !{i32 2, !\"Dwarf Version\", i32 5}\n",
         );
     }
-    s.push_str(DECLS);
+    for line in DECLS.lines() {
+        if line.trim_start().starts_with("declare ") {
+            if let Some(name) = defined_fn_name(line) {
+                if defined.contains(name) {
+                    continue;
+                }
+            }
+        }
+        if is_wasm && line.starts_with("@g_tls_lanes =") {
+            s.push_str("@g_tls_lanes = internal global [8 x %sn_lane_t] zeroinitializer\n");
+            continue;
+        }
+        s.push_str(line);
+        s.push('\n');
+    }
+    if is_wasm {
+        s.push_str("@__heap_base = external global i8\n");
+        s.push_str("declare i32 @llvm.wasm.memory.size.i32(i32)\n");
+        s.push_str("declare i32 @llvm.wasm.memory.grow.i32(i32, i32)\n");
+    }
     s.push('\n');
     for (i, lit) in module.strings.iter().enumerate() {
         let (esc, n) = llvm_escape(lit);
@@ -24,13 +67,71 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
         s.push_str(g);
         s.push('\n');
     }
+
+    let mut attr_groups: Vec<String> = Vec::new();
+    let mut export_attrs: HashMap<&str, usize> = HashMap::new();
+    let mut import_attrs: HashMap<&str, usize> = HashMap::new();
+    if is_wasm {
+        for (llvm_sym, exp_name) in &module.wasm_exports {
+            let idx = attr_groups.len();
+            attr_groups.push(format!(
+                "attributes #{idx} = {{ \"wasm-export-name\"=\"{exp_name}\" }}"
+            ));
+            export_attrs.insert(llvm_sym.as_str(), idx);
+        }
+        for (llvm_sym, mod_name, imp_name) in &module.wasm_imports {
+            let idx = attr_groups.len();
+            attr_groups.push(format!(
+                "attributes #{idx} = {{ \"wasm-import-module\"=\"{mod_name}\" \"wasm-import-name\"=\"{imp_name}\" }}"
+            ));
+            import_attrs.insert(llvm_sym.as_str(), idx);
+        }
+    }
+
     for f in &module.functions {
+        if is_wasm {
+            if let Some(first_line) = f.lines().next() {
+                if first_line.trim_start().starts_with("declare ") {
+                    if let Some(sym) = defined_fn_name(first_line) {
+                        if let Some(&idx) = import_attrs.get(sym) {
+                            s.push_str(&format!("{first_line} #{idx}\n"));
+                            continue;
+                        }
+                    }
+                } else if first_line.trim_start().starts_with("define ") {
+                    if let Some(sym) = defined_fn_name(first_line) {
+                        if let Some(&idx) = export_attrs.get(sym) {
+                            let patched = if let Some(pos) = first_line.find(" !dbg ") {
+                                format!("{} #{idx}{}", &first_line[..pos], &first_line[pos..])
+                            } else if let Some(pos) = first_line.rfind(" {") {
+                                format!("{} #{idx}{}", &first_line[..pos], &first_line[pos..])
+                            } else {
+                                first_line.to_string()
+                            };
+                            let rest = &f[first_line.len()..];
+                            s.push_str(&patched);
+                            s.push_str(rest);
+                            s.push('\n');
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         s.push_str(f);
         s.push('\n');
     }
     if module.has_main {
         s.push_str("define i32 @main(i32 %argc, ptr %argv) {\n");
-        s.push_str("  call void @sn_rt_init(i32 %argc, ptr %argv)\n");
+        if defined.contains("sn_rt_init") {
+            s.push_str("  %argc64 = sext i32 %argc to i64\n");
+            s.push_str("  call void @sn_rt_init(i64 %argc64, ptr %argv)\n");
+        } else {
+            s.push_str("  call void @sn_rt_init(i32 %argc, ptr %argv)\n");
+        }
+        if defined.contains("sn_init_globals") {
+            s.push_str("  call void @sn_init_globals()\n");
+        }
         if module.main_ret_void {
             s.push_str("  call void @sn_fn_main()\n");
         } else {
@@ -39,6 +140,10 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
         s.push_str("  call void @sn_rt_shutdown()\n");
         s.push_str("  ret i32 0\n");
         s.push_str("}\n");
+    }
+    for grp in &attr_groups {
+        s.push_str(grp);
+        s.push('\n');
     }
     s.push_str(&emit_debug_info(module));
     s
@@ -395,6 +500,7 @@ declare void @sn_lane_unfreeze(i64)
 ; fast path, which never enters the runtime and therefore ignored SN_POISON
 ; (bench/RESULTS.md §5). Unused in release builds; LLVM drops the declare.
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 ; SWARM RABBIT HOLE — D0 gap #2 (Impl-B, Wave 5): the TLS lane array exposed
 ; to IR for the inline bump/reset fast path (W2F §1(b): the TLS-reloaded
 ; model — no hidden-arg ABI). %sn_lane_t mirrors runtime.c's SnLane; the gep

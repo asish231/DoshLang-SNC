@@ -79,6 +79,10 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 Ok(self.mk(TokenKind::Question, start, self.pos, "?"))
             }
+            b'@' => {
+                self.pos += 1;
+                Ok(self.mk(TokenKind::At, start, self.pos, "@"))
+            }
             b'+' => Ok(self.op2(start, b'+', TokenKind::Plus, TokenKind::PlusEq)),
             b'-' => {
                 if self.peek_at(1) == Some(b'>') {
@@ -381,6 +385,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn mk(&self, kind: TokenKind, start: usize, end: usize, text: &str) -> Token {
+        let (line, col) = self.loc(start);
         Token {
             kind,
             span: Span::new(self.file, start, end),
@@ -388,7 +393,23 @@ impl<'a> Lexer<'a> {
             int: 0,
             scale: 0,
             float_val: 0.0,
+            line,
+            col,
         }
+    }
+
+    fn loc(&self, offset: usize) -> (u32, u32) {
+        let mut line = 1u32;
+        let mut col = 1u32;
+        for (i, &b) in self.bytes.iter().enumerate().take(offset) {
+            if b == b'\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
     }
 
     fn err(&self, start: usize, msg: impl Into<String>) -> String {

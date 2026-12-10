@@ -63,6 +63,8 @@ pub struct FnItem {
     /// runtime assertion at every return.
     pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
+    pub export_name: Option<String>,
+    pub symbol_name: Option<String>,
     pub span: Span,
 }
 

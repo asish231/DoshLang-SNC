@@ -795,6 +795,12 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "ptr_int" | "int_ptr" | "ptr_alloc" | "ptr_free" => Some((1, 1)),
         "ptr_load" | "ptr_load_byte" | "ptr_load_f64" | "ptr_load_str" => Some((2, 2)),
         "ptr_store" | "ptr_store_byte" | "ptr_store_f64" | "ptr_store_str" => Some((3, 3)),
+        "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64" | "raw_load_ptr" => Some((2, 2)),
+        "raw_store_u8" | "raw_store_i32" | "raw_store_i64" | "raw_store_ptr" => Some((3, 3)),
+        "raw_mem_copy" | "raw_mem_fill" => Some((3, 3)),
+        "wasm_mem_size" | "wasm_heap_base" | "raw_init_globals" | "raw_tls_lanes" => Some((0, 0)),
+        "wasm_mem_grow" | "str_data_ptr" => Some((1, 1)),
+        "str_from_bytes" => Some((2, 2)),
         "lane_alloc" => Some((2, 2)),
         "lane_save" | "lane_used" => Some((0, 1)),
         "lane_restore" => Some((1, 2)),
@@ -921,63 +927,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
         };
         for item in &p.items {
             match item {
-                Item::Extern(x) => {
-                    for f in &x.funcs {
-                        let mut sig = fn_sig(f, None, &c.db);
-                        // The C symbol is emitted under its own name.
-                        sig.llvm = f.name.clone();
-                        sig.is_extern = true;
-                        if sig.params.iter().any(|p| p.2) {
-                            c.diag.error(
-                                f.span,
-                                format!("extern '{}' cannot have default parameters", f.name),
-                            );
-                        }
-                        // SWARM RABBIT HOLE — Wave 16 (Impl-U, Cohort
-                        // Delta): E1 — typed extern deltas (W2C §38:
-                        // "externs declare delta types on results").
-                        // The `-> tape_delta(G|L)` annotation: (a) a
-                        // delta-typed PARAMETER is the honest
-                        // slice-1 refusal (what a delta-consuming
-                        // callee may assume is the E3 chain-rule
-                        // boundary — named in the spec, not claimed
-                        // here); (b) the RESULT tier is recorded in
-                        // the db table the delta record's
-                        // classification consults (the compile-time
-                        // SIGNATURE DISCIPLINE); the sig's ret is
-                        // already Type::Ptr — the carrier object's
-                        // ABI, the annotation is not a runtime type.
-                        // Unannotated externs stay out of the table:
-                        // P2's default-unpure OPAQUE form — the §4
-                        // kinship activates exactly when the
-                        // annotation exists.
-                        for prm in &f.params {
-                            if let crate::ast::TypeAst::TapeDelta(_) = &prm.ty {
-                                c.diag.error(
-                                    f.span,
-                                    format!(
-                                        "E-TAPE: tape_delta types annotate extern RESULTS \
-                                         (E1: the delta type of what the extern produces) — \
-                                         '{}' declares a delta-typed parameter, which the \
-                                         slice-1 surface does not define; the E3 chain-rule \
-                                         boundary is named, not claimed [E-TAPE]",
-                                        f.name
-                                    ),
-                                );
-                            }
-                        }
-                        if let Some(crate::ast::TypeAst::TapeDelta(tier)) = &f.ret {
-                            c.db
-                                .extern_delta_tiers
-                                .insert(f.name.clone(), *tier);
-                        }
-                        if c.db.funcs.contains_key(&f.name) {
-                            c.diag.error(f.span, format!("duplicate extern '{}'", f.name));
-                        }
-                        c.db.extern_libs.push(x.lib.clone());
-                        c.db.funcs.insert(f.name.clone(), sig);
-                    }
-                }
+                Item::Extern(_) => {}
                 Item::Fn(f) => {
                     if f.type_params.is_empty() {
                         c.check_fn(f);
@@ -2284,6 +2234,43 @@ fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
     for p in programs {
         for item in &p.items {
             match item {
+                Item::Extern(x) => {
+                    for f in &x.funcs {
+                        let mut sig = fn_sig(f, None, db);
+                        sig.llvm = f.name.clone();
+                        sig.is_extern = true;
+                        if sig.params.iter().any(|p| p.2) {
+                            diag.error(
+                                f.span,
+                                format!("extern '{}' cannot have default parameters", f.name),
+                            );
+                        }
+                        for prm in &f.params {
+                            if let crate::ast::TypeAst::TapeDelta(_) = &prm.ty {
+                                diag.error(
+                                    f.span,
+                                    format!(
+                                        "E-TAPE: tape_delta types annotate extern RESULTS \
+                                         (E1: the delta type of what the extern produces) — \
+                                         '{}' declares a delta-typed parameter, which the \
+                                         slice-1 surface does not define; the E3 chain-rule \
+                                         boundary is named, not claimed [E-TAPE]",
+                                        f.name
+                                    ),
+                                );
+                            }
+                        }
+                        if let Some(crate::ast::TypeAst::TapeDelta(tier)) = &f.ret {
+                            db.extern_delta_tiers.insert(f.name.clone(), *tier);
+                        }
+                        if db.funcs.contains_key(&f.name) {
+                            diag.error(f.span, format!("duplicate extern '{}'", f.name));
+                        }
+                        db.extern_libs.push(x.lib.clone());
+                        db.module_funcs.insert((p.file, f.name.clone()), sig.clone());
+                        db.funcs.insert(f.name.clone(), sig);
+                    }
+                }
                 Item::Fn(f) => {
                     if !f.type_params.is_empty() {
                         // SWARM RABBIT HOLE — Wave 15 (Impl-T): Salt ε's
@@ -4922,7 +4909,9 @@ fn layout_blueprint(
 }
 
 fn fn_sig(f: &FnItem, bp: Option<String>, db: &CheckDb) -> FuncSig {
-    let llvm = if let Some(b) = &bp {
+    let llvm = if let Some(sym) = &f.symbol_name {
+        sym.clone()
+    } else if let Some(b) = &bp {
         format!("sn_m_{}_{}", b, f.name)
     } else if f.span.file > 0 {
         format!("sn_fn_m{}_{}", f.span.file, f.name)
@@ -7197,6 +7186,24 @@ impl Checker<'_> {
                     || n == "ptr_alloc"
                     || n == "int_ptr"
                     || n == "ptr_free"
+                    || n == "raw_load_u8"
+                    || n == "raw_load_i32"
+                    || n == "raw_load_u32"
+                    || n == "raw_load_i64"
+                    || n == "raw_load_ptr"
+                    || n == "raw_store_u8"
+                    || n == "raw_store_i32"
+                    || n == "raw_store_i64"
+                    || n == "raw_store_ptr"
+                    || n == "raw_mem_copy"
+                    || n == "raw_mem_fill"
+                    || n == "wasm_mem_size"
+                    || n == "wasm_mem_grow"
+                    || n == "wasm_heap_base"
+                    || n == "raw_init_globals"
+                    || n == "raw_tls_lanes"
+                    || n == "str_data_ptr"
+                    || n == "str_from_bytes"
                     || n == "any_box"
                     || n == "hton16" || n == "ntoh16"
                     || n == "hton32" || n == "ntoh32"
@@ -8514,6 +8521,12 @@ impl Checker<'_> {
             "ptr_load_str" => Type::Str,
             "ptr_store" | "ptr_store_byte" | "ptr_store_str" | "ptr_free" => Type::Void,
             "ptr_store_f64" => Type::Void,
+            "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64"
+            | "wasm_mem_size" | "wasm_mem_grow" => Type::Int,
+            "raw_load_ptr" | "wasm_heap_base" | "raw_tls_lanes" | "str_data_ptr" => Type::Ptr,
+            "str_from_bytes" => Type::Str,
+            "raw_store_u8" | "raw_store_i32" | "raw_store_i64" | "raw_store_ptr"
+            | "raw_mem_copy" | "raw_mem_fill" | "raw_init_globals" => Type::Void,
             "any_box" => Type::Any,
             "select" => {
                 if args.len() < 2 || args.len() > 3 {

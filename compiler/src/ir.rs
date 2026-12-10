@@ -24,6 +24,8 @@ pub struct IrModule {
     pub has_main: bool,
     pub main_ret_void: bool,
     pub globals: Vec<String>,
+    pub wasm_exports: Vec<(String, String)>,
+    pub wasm_imports: Vec<(String, String, String)>,
     /// When coverage is on, the `(file_id, byte_offset)` behind each counter
     /// slot. The driver turns offsets into line numbers using the source table.
     pub cov: Vec<(u32, u32)>,
@@ -305,6 +307,8 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
     let mut extra = Vec::new();
     let mut has_main = false;
     let mut main_ret_void = true;
+    let mut wasm_exports: Vec<(String, String)> = Vec::new();
+    let mut wasm_imports: Vec<(String, String, String)> = Vec::new();
     let mut dbg = DbgInfo::new();
     let root_dir = files
         .first()
@@ -334,6 +338,10 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
             match item {
                 Item::Extern(x) => {
                     for f in &x.funcs {
+                        if !x.lib.is_empty() {
+                            let imp_name = f.symbol_name.clone().unwrap_or_else(|| f.name.clone());
+                            wasm_imports.push((f.name.clone(), x.lib.clone(), imp_name));
+                        }
                         functions.push(lower_extern(f, db));
                     }
                 }
@@ -344,6 +352,17 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                     if p.file == 0 && f.name == "main" {
                         has_main = true;
                         main_ret_void = f.ret.is_none();
+                    }
+                    let llvm_sym = if let Some(sym) = &f.symbol_name {
+                        sym.clone()
+                    } else if p.file > 0 {
+                        format!("sn_fn_m{}_{}", p.file, f.name.replace('.', "_"))
+                    } else {
+                        format!("sn_fn_{}", f.name.replace('.', "_"))
+                    };
+                    if let Some(exp) = &f.export_name {
+                        let exp_name = if exp.is_empty() { f.name.clone() } else { exp.clone() };
+                        wasm_exports.push((llvm_sym, exp_name));
                     }
                     functions.push(lower_fn(
                         f,
@@ -423,8 +442,17 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
             &[],
         ));
     }
+    functions.push(lower_init_globals(
+        db,
+        &mut strings,
+        &mut extra,
+        files,
+        &mut dbg,
+        &module_stmts,
+    ));
     functions.extend(extra);
     let mut globals = Vec::new();
+    globals.push("@sn_globals_inited = internal global i1 false".to_string());
     for (name, info) in &db.blueprints {
         if info.is_generic || info.size == 0 {
             continue;
@@ -456,6 +484,8 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
         has_main,
         main_ret_void,
         globals,
+        wasm_exports,
+        wasm_imports,
         cov: cov_collect(false),
         dbg,
     }
@@ -606,6 +636,137 @@ fn expr_refs_name(e: &Expr, name: &str) -> bool {
     }
 }
 
+fn lower_init_globals(
+    db: &CheckDb,
+    strings: &mut Vec<String>,
+    extra: &mut Vec<String>,
+    files: &[SourceFile],
+    dbg: &mut DbgInfo,
+    module_stmts: &[Stmt],
+) -> String {
+    let sub_id = dbg.sub("__sn_init_globals", 0, 1, "sn_init_globals");
+    let mut cx = Cx {
+        db,
+        buf: String::new(),
+        allocas: Vec::new(),
+        tmp: 0,
+        lbl: 0,
+        locals: HashMap::new(),
+        concrete_types: HashMap::new(),
+        loops: Vec::new(),
+        loop_locals: std::collections::HashSet::new(),
+        strings,
+        extra_fns: extra,
+        current_bp: None,
+        fn_key: "__sn_init_globals".into(),
+        files,
+        cur_loc: None,
+        cur_sub: sub_id,
+        dbg,
+        terminated: false,
+        cur_block: "entry".into(),
+        current_fn_ret: Type::Void,
+        defers: Vec::new(),
+        current_nursery: None,
+        active_locks: Vec::new(),
+        active_nurseries: Vec::new(),
+        active_regions: Vec::new(),
+        frozen_depth: 0,
+        wave_stack: Vec::new(),
+        contract_entry: Vec::new(),
+        contract_exit: Vec::new(),
+    };
+    let done_flag = cx.t();
+    cx.line(&format!("{done_flag} = load i1, ptr @sn_globals_inited"));
+    let lbl_do = cx.l("ginit_do");
+    let lbl_done = cx.l("ginit_done");
+    cx.line(&format!("br i1 {done_flag}, label %{lbl_done}, label %{lbl_do}"));
+    cx.raw(&format!("{lbl_do}:"));
+    cx.line("store i1 true, ptr @sn_globals_inited");
+
+    let mut names: Vec<(&String, &crate::check::GlobalPoolMode)> =
+        db.global_pools.iter().map(|(n, m)| (n, m)).collect();
+    names.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, mode) in names {
+        let t = db.globals.get(name).cloned().unwrap_or(Type::Pool(Box::new(Type::Int)));
+        let elem = match &t {
+            Type::Pool(e) => e.clone(),
+            _ => Box::new(Type::Int),
+        };
+        let kind = if elem.is_ptr() || matches!(*elem, Type::Optional(_)) { 1i64 } else { 0i64 };
+        let size = elem.abi_size();
+        let mode_int = match mode {
+            crate::check::GlobalPoolMode::Frozen => 0,
+            crate::check::GlobalPoolMode::ThreadConfined => 1,
+            crate::check::GlobalPoolMode::Synchronized => 2,
+        };
+        let r = cx.t();
+        cx.line(&format!(
+            "{r} = call ptr @sn_pool_new_mode(i64 {kind}, i64 {size}, i64 {mode_int})"
+        ));
+        cx.line(&format!("call void @sn_gc_register_global(ptr {r})"));
+        cx.line(&format!("store ptr {r}, ptr @sn_g_{name}"));
+    }
+    {
+        let mut lnames: Vec<(&String, &i64)> =
+            db.lcell_globals.iter().map(|(n, k)| (n, k)).collect();
+        lnames.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, carrier) in lnames {
+            let r = cx.t();
+            cx.line(&format!(
+                "{r} = call ptr @sn_lcell_new(i64 {carrier})"
+            ));
+            cx.line(&format!("call void @sn_gc_register_global(ptr {r})"));
+            cx.line(&format!("store ptr {r}, ptr @sn_g_{name}"));
+        }
+    }
+    for s in module_stmts {
+        match s {
+            Stmt::Decl { names, value, .. } => {
+                if let Some(name) = names.first() {
+                    if !db.global_pools.contains_key(name) && !db.lcell_globals.contains_key(name) {
+                        let gt = db.globals.get(name).cloned().unwrap_or(Type::Int);
+                        let lt = llty(&gt);
+                        if let Some(v) = value {
+                            let (vr, vt) = cx.expr(v);
+                            let (vr, _) = cx.coerce(vr, &vt, &gt);
+                            if lt == "ptr" {
+                                cx.line(&format!("call void @sn_gc_register_global(ptr {vr})"));
+                            }
+                            cx.line(&format!("store {lt} {vr}, ptr @sn_g_{name}"));
+                        } else if matches!(gt, Type::Chan(_)) {
+                            let c = cx.t();
+                            cx.line(&format!("{c} = call ptr @sn_chan_new()"));
+                            cx.line(&format!("call void @sn_gc_register_global(ptr {c})"));
+                            cx.line(&format!("store ptr {c}, ptr @sn_g_{name}"));
+                        } else if gt == Type::Lock {
+                            let c = cx.t();
+                            cx.line(&format!("{c} = call ptr @sn_lock_new()"));
+                            cx.line(&format!("store ptr {c}, ptr @sn_g_{name}"));
+                        }
+                    }
+                }
+            }
+            other => {
+                cx.stmt(other);
+            }
+        }
+    }
+    if !cx.terminated {
+        cx.line(&format!("br label %{lbl_done}"));
+    }
+    cx.raw(&format!("{lbl_done}:"));
+    cx.line("ret void");
+    let mut out = format!("define void @sn_init_globals() !dbg !{sub_id} {{\nentry:\n");
+    for a in &cx.allocas {
+        out.push_str(a);
+        out.push('\n');
+    }
+    out.push_str(&cx.buf);
+    out.push_str("}\n\n");
+    out
+}
+
 fn lower_fn(
     f: &FnItem,
     db: &CheckDb,
@@ -614,9 +775,11 @@ fn lower_fn(
     extra: &mut Vec<String>,
     files: &[SourceFile],
     dbg: &mut DbgInfo,
-    module_stmts: &[Stmt],
+    _module_stmts: &[Stmt],
 ) -> String {
-    let llvm_name = if let Some(b) = &bp {
+    let llvm_name = if let Some(sym) = &f.symbol_name {
+        sym.clone()
+    } else if let Some(b) = &bp {
         format!("sn_m_{}_{}", b, f.name.replace('.', "_"))
     } else if f.span.file > 0 {
         format!("sn_fn_m{}_{}", f.span.file, f.name.replace('.', "_"))
@@ -741,89 +904,9 @@ fn lower_fn(
     // mode the declaration carried (frozen/thread_local/synchronized).
     // Ordering: before any body statement so a top-of-main `unfrozen`
     // window sees a constructed pool.
-    if bp.is_none() && f.name == "main" {
-        let mut names: Vec<(&String, &crate::check::GlobalPoolMode)> =
-            db.global_pools.iter().map(|(n, m)| (n, m)).collect();
-        names.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, mode) in names {
-            let t = db.globals.get(name).cloned().unwrap_or(Type::Pool(Box::new(Type::Int)));
-            let elem = match &t {
-                Type::Pool(e) => e.clone(),
-                _ => Box::new(Type::Int),
-            };
-            let kind = if elem.is_ptr() || matches!(*elem, Type::Optional(_)) { 1i64 } else { 0i64 };
-            let size = elem.abi_size();
-            let mode_int = match mode {
-                crate::check::GlobalPoolMode::Frozen => 0,
-                crate::check::GlobalPoolMode::ThreadConfined => 1,
-                crate::check::GlobalPoolMode::Synchronized => 2,
-            };
-            let r = cx.t();
-            cx.line(&format!(
-                "{r} = call ptr @sn_pool_new_mode(i64 {kind}, i64 {size}, i64 {mode_int})"
-            ));
-            // DIFF-4 (Impl-O): a global pool is an immortal module-scoped
-            // object — register it as a permanent GC root (the pools are
-            // gc_track'd, but the only reference is this LLVM global,
-            // invisible to the precise-root pushes; without registration
-            // an unlucky gc_collect sweeps the pool mid-program).
-            cx.line(&format!("call void @sn_gc_register_global(ptr {r})"));
-            cx.line(&format!("store ptr {r}, ptr @sn_g_{name}"));
-        }
-        // SWARM RABBIT HOLE — Wave 13 (Impl-R): the seam cells'
-        // construction — the module-scope Tier-L cells (W2B §4.1),
-        // built right after the global pools (sorted, so the
-        // emission is deterministic). Each is gc_track'd and
-        // registered as a permanent root exactly like a global pool:
-        // the only reference is the LLVM global slot, invisible to
-        // the precise-root pushes, and a swept seam cell would be a
-        // use-after-free the tier exists to make impossible.
-        {
-            let mut names: Vec<(&String, &i64)> =
-                db.lcell_globals.iter().map(|(n, k)| (n, k)).collect();
-            names.sort_by(|a, b| a.0.cmp(b.0));
-            for (name, carrier) in names {
-                let r = cx.t();
-                cx.line(&format!(
-                    "{r} = call ptr @sn_lcell_new(i64 {carrier})"
-                ));
-                cx.line(&format!("call void @sn_gc_register_global(ptr {r})"));
-                cx.line(&format!("store ptr {r}, ptr @sn_g_{name}"));
-            }
-        }
-        for s in module_stmts {
-            match s {
-                Stmt::Decl { names, value, .. } => {
-                    if let Some(name) = names.first() {
-                        if !db.global_pools.contains_key(name) && !db.lcell_globals.contains_key(name) {
-                            let gt = db.globals.get(name).cloned().unwrap_or(Type::Int);
-                            let lt = llty(&gt);
-                            if let Some(v) = value {
-                                let (vr, vt) = cx.expr(v);
-                                let (vr, _) = cx.coerce(vr, &vt, &gt);
-                                if lt == "ptr" {
-                                    cx.line(&format!("call void @sn_gc_register_global(ptr {vr})"));
-                                }
-                                cx.line(&format!("store {lt} {vr}, ptr @sn_g_{name}"));
-                            } else if matches!(gt, Type::Chan(_)) {
-                                let c = cx.t();
-                                cx.line(&format!("{c} = call ptr @sn_chan_new()"));
-                                cx.line(&format!("call void @sn_gc_register_global(ptr {c})"));
-                                cx.line(&format!("store ptr {c}, ptr @sn_g_{name}"));
-                            } else if gt == Type::Lock {
-                                let c = cx.t();
-                                cx.line(&format!("{c} = call ptr @sn_lock_new()"));
-                                cx.line(&format!("store ptr {c}, ptr @sn_g_{name}"));
-                            }
-                        }
-                    }
-                }
-                other => {
-                    cx.stmt(other);
-                }
-            }
-        }
-    }
+    // Module-scope initializers run in `sn_init_globals()`, called from
+    // the C entry wrapper `@main` (or via `raw_init_globals()` in reactor
+    // modules) so `sn_fn_main` begins directly on user source line 1.
     for s in &f.body {
         cx.stmt(s);
     }
@@ -1368,7 +1451,10 @@ impl Cx<'_> {
                         }
                     }
                     ExprKind::Member { base, name } => {
-                        let (b, bt) = self.expr(base);
+                        let (b, mut bt) = self.expr(base);
+                        while let Type::Optional(inner) = bt {
+                            bt = *inner;
+                        }
                         if let Type::Record(rn) = bt {
                             if let Some(info) = self.db.records.get(&rn) {
                                 if let Some(f) = info.fields.iter().find(|f| f.name == *name) {
@@ -4051,6 +4137,134 @@ impl Cx<'_> {
                 let p = self.t();
                 self.line(&format!("{p} = inttoptr i64 {v} to ptr"));
                 (p, Type::Ptr)
+            }
+            "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64" | "raw_load_ptr" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let base = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let off = vs.get(1).map(|x| x.0.clone()).unwrap_or("0".into());
+                let gep = self.t();
+                self.line(&format!("{gep} = getelementptr i8, ptr {base}, i64 {off}"));
+                match n {
+                    "raw_load_u8" => {
+                        let b = self.t();
+                        self.line(&format!("{b} = load i8, ptr {gep}"));
+                        let r = self.t();
+                        self.line(&format!("{r} = zext i8 {b} to i64"));
+                        (r, Type::Int)
+                    }
+                    "raw_load_i32" => {
+                        let b = self.t();
+                        self.line(&format!("{b} = load i32, ptr {gep}"));
+                        let r = self.t();
+                        self.line(&format!("{r} = sext i32 {b} to i64"));
+                        (r, Type::Int)
+                    }
+                    "raw_load_u32" => {
+                        let b = self.t();
+                        self.line(&format!("{b} = load i32, ptr {gep}"));
+                        let r = self.t();
+                        self.line(&format!("{r} = zext i32 {b} to i64"));
+                        (r, Type::Int)
+                    }
+                    "raw_load_i64" => {
+                        let r = self.t();
+                        self.line(&format!("{r} = load i64, ptr {gep}"));
+                        (r, Type::Int)
+                    }
+                    _ => {
+                        let r = self.t();
+                        self.line(&format!("{r} = load ptr, ptr {gep}"));
+                        (r, Type::Ptr)
+                    }
+                }
+            }
+            "raw_store_u8" | "raw_store_i32" | "raw_store_i64" | "raw_store_ptr" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let base = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let off = vs.get(1).map(|x| x.0.clone()).unwrap_or("0".into());
+                let val_pair = vs.get(2).cloned().unwrap_or(("0".into(), Type::Int));
+                let gep = self.t();
+                self.line(&format!("{gep} = getelementptr i8, ptr {base}, i64 {off}"));
+                match n {
+                    "raw_store_u8" => {
+                        let b = self.t();
+                        self.line(&format!("{b} = trunc i64 {} to i8", val_pair.0));
+                        self.line(&format!("store i8 {b}, ptr {gep}"));
+                    }
+                    "raw_store_i32" => {
+                        let b = self.t();
+                        self.line(&format!("{b} = trunc i64 {} to i32", val_pair.0));
+                        self.line(&format!("store i32 {b}, ptr {gep}"));
+                    }
+                    "raw_store_i64" => {
+                        self.line(&format!("store i64 {}, ptr {gep}", val_pair.0));
+                    }
+                    _ => {
+                        let vp = self.as_ptr(val_pair.0, val_pair.1);
+                        self.line(&format!("store ptr {vp}, ptr {gep}"));
+                    }
+                }
+                ("0".into(), Type::Void)
+            }
+            "raw_mem_copy" => {
+                let d0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let dst = self.as_ptr(d0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let s0 = vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into());
+                let src = self.as_ptr(s0, vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let len = vs.get(2).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {src}, i64 {len}, i1 false)"
+                ));
+                ("0".into(), Type::Void)
+            }
+            "raw_mem_fill" => {
+                let d0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let dst = self.as_ptr(d0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let val = vs.get(1).map(|x| x.0.clone()).unwrap_or("0".into());
+                let len = vs.get(2).map(|x| x.0.clone()).unwrap_or("0".into());
+                let b = self.t();
+                self.line(&format!("{b} = trunc i64 {val} to i8"));
+                self.line(&format!(
+                    "call void @llvm.memset.p0.i64(ptr {dst}, i8 {b}, i64 {len}, i1 false)"
+                ));
+                ("0".into(), Type::Void)
+            }
+            "wasm_mem_size" => {
+                let s = self.t();
+                self.line(&format!("{s} = call i32 @llvm.wasm.memory.size.i32(i32 0)"));
+                let r = self.t();
+                self.line(&format!("{r} = zext i32 {s} to i64"));
+                (r, Type::Int)
+            }
+            "wasm_mem_grow" => {
+                let pages = vs.first().map(|x| x.0.clone()).unwrap_or("0".into());
+                let p32 = self.t();
+                self.line(&format!("{p32} = trunc i64 {pages} to i32"));
+                let s = self.t();
+                self.line(&format!("{s} = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 {p32})"));
+                let r = self.t();
+                self.line(&format!("{r} = sext i32 {s} to i64"));
+                (r, Type::Int)
+            }
+            "wasm_heap_base" => ("@__heap_base".into(), Type::Ptr),
+            "raw_tls_lanes" => ("@g_tls_lanes".into(), Type::Ptr),
+            "str_data_ptr" => {
+                let s = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_str_cstr(ptr {s})"));
+                (r, Type::Ptr)
+            }
+            "str_from_bytes" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let base = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let len = vs.get(1).map(|x| x.0.clone()).unwrap_or("0".into());
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_str_new(ptr {base}, i64 {len})"));
+                (r, Type::Str)
+            }
+            "raw_init_globals" => {
+                self.line("call void @sn_init_globals()");
+                ("0".into(), Type::Void)
             }
             "free_checked" | "check_live" | "alloc_size" => {
                 let p = self.as_ptr(

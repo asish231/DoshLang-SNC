@@ -8615,20 +8615,20 @@ int64_t sn_tcp_read(int64_t fd) {
     for (;;) {
         int64_t n = (int64_t)recv((int)fd, tmp, sizeof(tmp), 0);
         if (n > 0) return (int64_t)sn_str_new(tmp, n);
-        if (n == 0) return 0; /* orderly shutdown */
+        if (n == 0) return (int64_t)sn_str_from_cstr(""); /* orderly shutdown */
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             int r = rx_wait_readable((int)fd, 1000);
-            if (r < 0) return -1;
+            if (r < 0) return (int64_t)sn_str_from_cstr("");
             if (r == 0) {
                 retries++;
-                if (retries >= 30) return -1; /* 30s read deadline */
+                if (retries >= 30) return (int64_t)sn_str_from_cstr(""); /* 30s read deadline */
                 continue;
             }
             retries = 0;
             continue;
         }
-        return -1;
+        return (int64_t)sn_str_from_cstr("");
     }
 }
 

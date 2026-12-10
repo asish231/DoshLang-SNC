@@ -22,6 +22,8 @@ fn incremental_cache_reuses_identical_builds() {
         libs: Vec::new(),
         coverage: false,
         freestanding: false,
+        no_runtime: false,
+        wasm_initial_memory: None,
     };
 
     let first = compile(&opts("a.bin")).expect("cold build");

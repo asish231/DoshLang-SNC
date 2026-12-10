@@ -36,6 +36,15 @@ impl Parser {
     fn parse_item(&mut self) -> Result<Item, String> {
         match self.peek_kind() {
             TokenKind::Use => Ok(Item::Use(self.parse_use()?)),
+            TokenKind::At => {
+                let (exp, sym) = self.parse_fn_attrs()?;
+                let mut f = self.parse_fn()?;
+                f.export_name = exp.map(|s| if s.is_empty() { f.name.clone() } else { s });
+                if sym.is_some() {
+                    f.symbol_name = sym;
+                }
+                Ok(Item::Fn(f))
+            }
             TokenKind::Async | TokenKind::Fn | TokenKind::Verified => Ok(Item::Fn(self.parse_fn()?)),
             TokenKind::Blueprint | TokenKind::Resource => Ok(Item::Blueprint(self.parse_blueprint()?)),
             TokenKind::Record => Ok(Item::Record(self.parse_record()?)),
@@ -66,6 +75,36 @@ impl Parser {
             span: start.merge(self.prev_span()),
             path,
         })
+    }
+
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>), String> {
+        let mut export_name = None;
+        let mut symbol_name = None;
+        while self.eat_if(TokenKind::At) {
+            let attr = self.expect_ident()?;
+            let arg = if self.eat_if(TokenKind::LParen) {
+                let t = match &self.peek().kind {
+                    TokenKind::String => {
+                        let tok = self.bump();
+                        tok.text.trim_matches('"').to_string()
+                    }
+                    _ => return Err(format!("@{attr}(...) expects a string literal")),
+                };
+                self.eat(TokenKind::RParen)?;
+                Some(t)
+            } else {
+                None
+            };
+            match attr.as_str() {
+                "export" => export_name = Some(arg.unwrap_or_default()),
+                "symbol" => {
+                    let sym = arg.ok_or_else(|| "@symbol(\"name\") requires a symbol name".to_string())?;
+                    symbol_name = Some(sym);
+                }
+                _ => return Err(format!("unknown attribute '@{attr}'")),
+            }
+        }
+        Ok((export_name, symbol_name))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -106,6 +145,8 @@ impl Parser {
             requires: Vec::new(),
             ensures: Vec::new(),
             body: Vec::new(),
+            export_name: None,
+            symbol_name: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -201,6 +242,8 @@ impl Parser {
             requires,
             ensures,
             body,
+            export_name: None,
+            symbol_name: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -400,7 +443,13 @@ impl Parser {
         self.eat(TokenKind::LBrace)?;
         let mut funcs = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            funcs.push(self.parse_extern_fn()?);
+            let (exp, sym) = self.parse_fn_attrs()?;
+            let mut f = self.parse_extern_fn()?;
+            f.export_name = exp;
+            if sym.is_some() {
+                f.symbol_name = sym;
+            }
+            funcs.push(f);
         }
         self.eat(TokenKind::RBrace)?;
         Ok(ExternItem {
@@ -2211,6 +2260,7 @@ impl Parser {
             self.peek_kind(),
             TokenKind::Ident
                 | TokenKind::Int
+                | TokenKind::FloatLit
                 | TokenKind::Dec
                 | TokenKind::String
                 | TokenKind::True
@@ -2397,7 +2447,7 @@ impl Parser {
 
     fn error(&self, msg: impl Into<String>) -> String {
         let tok = self.peek();
-        format!("{} (near '{}')", msg.into(), tok.text)
+        format!("{}:{}: {} (near '{}')", tok.line, tok.col, msg.into(), tok.text)
     }
 }
 

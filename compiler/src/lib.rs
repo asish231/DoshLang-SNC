@@ -1,22 +1,104 @@
-pub mod lsp;
-pub mod fmt;
 pub mod ast;
-pub mod cache;
 pub mod check;
 // SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt ε's DBM
 // zone layer — the contract engine's arithmetic backbone (compile
 // time only; the runtime sees just the degraded assertions).
 pub mod dbm;
 pub mod diag;
-pub mod driver;
-pub mod ir;
 pub mod lexer;
-pub mod llvm;
 pub mod parser;
-pub mod pkg;
 pub mod span;
 pub mod token;
-pub mod translate;
 pub mod types;
-pub mod test;
+pub mod wasm_emit;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cache;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod driver;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fmt;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ir;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod llvm;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lsp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pkg;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod test;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod translate;
+
+#[cfg(target_arch = "wasm32")]
+mod web_ffi {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[no_mangle]
+    pub extern "C" fn snc_alloc(size: usize) -> *mut u8 {
+        let mut buf = Vec::<u8>::with_capacity(size.max(1));
+        let ptr = buf.as_mut_ptr();
+        core::mem::forget(buf);
+        ptr
+    }
+
+    #[no_mangle]
+    pub extern "C" fn snc_free(ptr: *mut u8, size: usize) {
+        if !ptr.is_null() {
+            unsafe {
+                let _ = Vec::from_raw_parts(ptr, 0, size.max(1));
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn snc_result_ptr() -> *const u8 {
+        RESULT_BUF.with(|b| b.borrow().as_ptr())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn snc_result_len() -> usize {
+        RESULT_BUF.with(|b| b.borrow().len())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn snc_compile(src_ptr: *const u8, src_len: usize) -> i32 {
+        let bytes = if src_ptr.is_null() || src_len == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(src_ptr, src_len) }
+        };
+        let Ok(src) = core::str::from_utf8(bytes) else {
+            let msg = b"input source is not valid UTF-8";
+            RESULT_BUF.with(|b| {
+                let mut r = b.borrow_mut();
+                r.clear();
+                r.extend_from_slice(msg);
+            });
+            return 0;
+        };
+        match crate::wasm_emit::compile_sn_to_wasm(src) {
+            Ok(wasm) => {
+                RESULT_BUF.with(|b| {
+                    let mut r = b.borrow_mut();
+                    r.clear();
+                    r.extend_from_slice(&wasm);
+                });
+                1
+            }
+            Err(err) => {
+                RESULT_BUF.with(|b| {
+                    let mut r = b.borrow_mut();
+                    r.clear();
+                    r.extend_from_slice(err.as_bytes());
+                });
+                0
+            }
+        }
+    }
+}

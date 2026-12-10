@@ -31,6 +31,10 @@ pub struct CompileOptions {
     pub coverage: bool,
     /// Compile in freestanding / bare-metal mode without GC or pthreads
     pub freestanding: bool,
+    /// Omit C runtime linking (e.g. when pure-SN runtime is compiled in-source)
+    pub no_runtime: bool,
+    /// Optional initial linear memory size in bytes for WebAssembly targets
+    pub wasm_initial_memory: Option<u64>,
 }
 
 pub struct CompileResult {
@@ -77,13 +81,16 @@ pub fn resolve_target(spec: &str) -> Result<String, String> {
         "windows" | "win" => "windows",
         "linux" => "linux",
         "macos" | "mac" | "darwin" => "macos",
+        "wasm" | "wasm32" => return Ok("wasm32-unknown-unknown".into()),
+        "wasm64" => return Ok("wasm64-unknown-unknown".into()),
+        "wasi" => return Ok("wasm32-wasip1".into()),
         _ => {
             // Not a preset: accept a full LLVM triple verbatim.
             if spec.contains('-') && spec.matches('-').count() >= 2 {
                 return Ok(spec.to_string());
             }
             return Err(format!(
-                "unknown target '{spec}'; use a preset (windows, linux, macos) \
+                "unknown target '{spec}'; use a preset (windows, linux, macos, wasm, wasm32, wasm64, wasi) \
                  optionally suffixed with -arm64/-x64, or a full triple"
             ));
         }
@@ -122,6 +129,8 @@ fn output_binary(output: &Option<PathBuf>, triple: &str, input: &Path) -> PathBu
         .unwrap_or("a");
     if triple.contains("windows") {
         PathBuf::from(format!("{stem}.exe"))
+    } else if triple.starts_with("wasm") {
+        PathBuf::from(format!("{stem}.wasm"))
     } else {
         PathBuf::from(stem)
     }
@@ -192,20 +201,34 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     };
     let llvm_ir = emit_llvm(&ir, &triple);
     // Unique link libraries in declaration order; part of the cache key.
-    let link_libs = link_libraries(&db, &opts.libs);
-    let runtime = if opts.freestanding {
-        runtime_freestanding_c_path()
+    let is_wasm = triple.starts_with("wasm");
+    let link_libs = if is_wasm {
+        opts.libs.clone()
     } else {
-        runtime_c_path()
+        link_libraries(&db, &opts.libs)
     };
-    let runtime_bytes = fs::read(&runtime).unwrap_or_default();
-    // --poison changes the emitted IR; it must not collide with a cached
-    // build of the same -O level (Wave 6, Impl-D).
-    let opt_key = if opts.poison {
+    let runtime = if opts.no_runtime {
+        None
+    } else if opts.freestanding {
+        Some(runtime_freestanding_c_path())
+    } else {
+        Some(runtime_c_path())
+    };
+    let runtime_bytes = runtime
+        .as_ref()
+        .and_then(|p| fs::read(p).ok())
+        .unwrap_or_default();
+    let mut opt_key = if opts.poison {
         format!("{}+poison", opts.opt)
     } else {
         opts.opt.clone()
     };
+    if opts.no_runtime {
+        opt_key.push_str("+nort");
+    }
+    if let Some(mem) = opts.wasm_initial_memory {
+        opt_key.push_str(&format!("+mem{mem}"));
+    }
     let fp = cache::fingerprint(
         &files,
         &triple,
@@ -215,6 +238,7 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         &opts.clang,
         &runtime_bytes,
     );
+    let can_link = ir.has_main || (is_wasm && !ir.wasm_exports.is_empty());
     if cache::cache_enabled() {
         if let Some(hit) = cache::get(&fp, !opts.emit_llvm) {
             if opts.emit_llvm {
@@ -229,8 +253,8 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
                     cached: true,
                 });
             }
-            if !ir.has_main {
-                return Err("no fn main() found; use --emit-llvm to dump IR\n".into());
+            if !can_link {
+                return Err("no fn main() or @export found; use --emit-llvm to dump IR\n".into());
             }
             let out_bin = output_binary(&opts.output, &triple, &opts.input);
             let bytes = hit
@@ -266,58 +290,57 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
             cached: false,
         });
     }
-    if !ir.has_main {
-        return Err("no fn main() found; use --emit-llvm to dump IR\n".into());
+    if !can_link {
+        return Err("no fn main() or @export found; use --emit-llvm to dump IR\n".into());
     }
     let out_bin = output_binary(&opts.output, &triple, &opts.input);
     let tmp = tempfile_ll(&opts.input);
     fs::write(&tmp, &llvm_ir).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(&opts.clang);
-    cmd.arg(&tmp)
-        .arg(&runtime)
-        .arg(format!("-O{}", opts.opt))
-        .arg("-o")
-        .arg(&out_bin)
-        .arg("-Wno-override-module");
-    // Old clang (e.g. Ubuntu 22.04's clang 14) defaults to typed pointers and
-    // rejects the opaque `ptr` IR snc emits. The probe below passes the
-    // transition flag only when the toolchain honors it (new clangs that
-    // dropped the flag misparse it as `-o paque-pointers`, so a `--version`
-    // check is not sufficient).
-    push_opaque_pointer_flag(&mut cmd, &opts.clang);
-    if !opts.freestanding {
-        if !triple.contains("windows") {
-            cmd.arg("-pthread");
-        } else {
-            cmd.arg("-lws2_32");
+    if is_wasm {
+        compile_wasm(&opts, &tmp, &out_bin, &triple, &ir, &link_libs, runtime.as_deref())?;
+        let _ = fs::remove_file(&tmp);
+    } else {
+        let mut cmd = Command::new(&opts.clang);
+        cmd.arg(&tmp);
+        if let Some(rt) = &runtime {
+            cmd.arg(rt);
         }
-    }
-    // Link the libraries named by `extern` blocks (`link_libs` is already
-    // deduplicated in declaration order).
-    push_link_args(&mut cmd, &link_libs);
-    if opts.opt == "0" {
-        cmd.arg("-g");
-    }
-    if opts.target.is_some() {
-        // Pass the resolved triple, not the raw preset the user typed.
-        cmd.arg(format!("--target={triple}"));
-    }
-    let status = cmd.output().map_err(|e| format!("failed to run clang: {e}"))?;
-    let _ = fs::remove_file(&tmp);
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
-        let mut msg = format!(
-            "clang failed:\n{}\n{}",
-            String::from_utf8_lossy(&status.stdout),
-            stderr
-        );
-        if stderr.contains("opaque-pointers") {
-            msg.push_str(
-                "\nsnc emits opaque-pointer LLVM IR, which needs clang 15 or newer \
-                 (Ubuntu 22.04: `apt install clang-15`; macOS: Xcode tools; Windows: LLVM).",
+        cmd.arg(format!("-O{}", opts.opt))
+            .arg("-o")
+            .arg(&out_bin)
+            .arg("-Wno-override-module");
+        push_opaque_pointer_flag(&mut cmd, &opts.clang);
+        if !opts.freestanding && !opts.no_runtime {
+            if !triple.contains("windows") {
+                cmd.arg("-pthread");
+            } else {
+                cmd.arg("-lws2_32");
+            }
+        }
+        push_link_args(&mut cmd, &link_libs);
+        if opts.opt == "0" {
+            cmd.arg("-g");
+        }
+        if opts.target.is_some() {
+            cmd.arg(format!("--target={triple}"));
+        }
+        let status = cmd.output().map_err(|e| format!("failed to run clang: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+        if !status.status.success() {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            let mut msg = format!(
+                "clang failed:\n{}\n{}",
+                String::from_utf8_lossy(&status.stdout),
+                stderr
             );
+            if stderr.contains("opaque-pointers") {
+                msg.push_str(
+                    "\nsnc emits opaque-pointer LLVM IR, which needs clang 15 or newer \
+                     (Ubuntu 22.04: `apt install clang-15`; macOS: Xcode tools; Windows: LLVM).",
+                );
+            }
+            return Err(msg);
         }
-        return Err(msg);
     }
     if cache::cache_enabled() {
         if let Ok(bytes) = fs::read(&out_bin) {
@@ -333,12 +356,140 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     })
 }
 
+fn next_tmp_seq() -> u64 {
+    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn tempfile_ll(input: &Path) -> PathBuf {
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("snc");
-    std::env::temp_dir().join(format!("{stem}-{}.ll", std::process::id()))
+    std::env::temp_dir().join(format!("{stem}-{}-{}.ll", std::process::id(), next_tmp_seq()))
+}
+
+fn find_wasm_linker() -> Result<(PathBuf, bool), String> {
+    for cand in [
+        "wasm-ld",
+        "/opt/homebrew/opt/llvm/bin/wasm-ld",
+        "/usr/local/opt/llvm/bin/wasm-ld",
+    ] {
+        if Command::new(cand).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+            return Ok((PathBuf::from(cand), false));
+        }
+    }
+    if Command::new("rust-lld").arg("--version").output().is_ok() {
+        return Ok((PathBuf::from("rust-lld"), true));
+    }
+    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output() {
+        if out.status.success() {
+            let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let rustlib = PathBuf::from(&sysroot).join("lib").join("rustlib");
+            if let Ok(entries) = fs::read_dir(&rustlib) {
+                for ent in entries.flatten() {
+                    let cand = ent.path().join("bin").join("rust-lld");
+                    if cand.exists() {
+                        return Ok((cand, true));
+                    }
+                }
+            }
+        }
+    }
+    Err("no WebAssembly linker found (install `lld` / `wasm-ld`, or ensure rustup's `rust-lld` is available)".into())
+}
+
+fn compile_wasm(
+    opts: &CompileOptions,
+    ll_path: &Path,
+    out_wasm: &Path,
+    triple: &str,
+    ir: &crate::ir::IrModule,
+    extra_objs: &[String],
+    runtime: Option<&Path>,
+) -> Result<(), String> {
+    let pid = std::process::id();
+    let seq = next_tmp_seq();
+    let sn_obj = std::env::temp_dir().join(format!("snc-wasm-{pid}-{seq}.o"));
+    let rt_obj = std::env::temp_dir().join(format!("snc-wasm-rt-{pid}-{seq}.o"));
+
+    let mut cc = Command::new(&opts.clang);
+    cc.arg(format!("--target={triple}"))
+        .arg("-ffreestanding")
+        .arg("-fno-builtin")
+        .arg(format!("-O{}", opts.opt))
+        .arg("-c")
+        .arg(ll_path)
+        .arg("-o")
+        .arg(&sn_obj)
+        .arg("-Wno-override-module");
+    push_opaque_pointer_flag(&mut cc, &opts.clang);
+    let st = cc.output().map_err(|e| format!("failed to run clang for wasm: {e}"))?;
+    if !st.status.success() {
+        let _ = fs::remove_file(&sn_obj);
+        return Err(format!(
+            "clang (wasm) failed:\n{}\n{}",
+            String::from_utf8_lossy(&st.stdout),
+            String::from_utf8_lossy(&st.stderr)
+        ));
+    }
+
+    let mut objs = vec![sn_obj.clone()];
+    if let Some(rt) = runtime {
+        let mut rcc = Command::new(&opts.clang);
+        rcc.arg(format!("--target={triple}"))
+            .arg("-ffreestanding")
+            .arg(format!("-O{}", opts.opt))
+            .arg("-c")
+            .arg(rt)
+            .arg("-o")
+            .arg(&rt_obj);
+        let rst = rcc.output().map_err(|e| format!("failed to run clang on runtime: {e}"))?;
+        if !rst.status.success() {
+            let _ = fs::remove_file(&sn_obj);
+            let _ = fs::remove_file(&rt_obj);
+            return Err(format!(
+                "clang (wasm runtime) failed:\n{}\n{}",
+                String::from_utf8_lossy(&rst.stdout),
+                String::from_utf8_lossy(&rst.stderr)
+            ));
+        }
+        objs.push(rt_obj.clone());
+    }
+
+    let (linker, needs_flavor) = find_wasm_linker()?;
+    let mut ld = Command::new(&linker);
+    if needs_flavor {
+        ld.arg("-flavor").arg("wasm");
+    }
+    if ir.has_main {
+        ld.arg("--entry=main").arg("--export=main");
+    } else {
+        ld.arg("--no-entry");
+    }
+    ld.arg("--gc-sections");
+    let init_mem = opts.wasm_initial_memory.unwrap_or(16 * 1024 * 1024);
+    ld.arg(format!("--initial-memory={init_mem}"));
+    for o in &objs {
+        ld.arg(o);
+    }
+    for ex in extra_objs {
+        if ex.ends_with(".o") || ex.ends_with(".a") {
+            ld.arg(ex);
+        }
+    }
+    ld.arg("-o").arg(out_wasm);
+    let lst = ld.output().map_err(|e| format!("failed to run wasm linker: {e}"))?;
+    let _ = fs::remove_file(&sn_obj);
+    let _ = fs::remove_file(&rt_obj);
+    if !lst.status.success() {
+        return Err(format!(
+            "wasm-ld failed:\n{}\n{}",
+            String::from_utf8_lossy(&lst.stdout),
+            String::from_utf8_lossy(&lst.stderr)
+        ));
+    }
+    Ok(())
 }
 
 /// Unique link libraries in declaration order, collapsing the `extern`

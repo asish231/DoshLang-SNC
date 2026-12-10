@@ -49,6 +49,7 @@ pub enum TokenKind {
     ShrEq,
     Question,
     BangBang,
+    At,
     Fn,
     IntKw,
     I8Kw,
@@ -182,6 +183,8 @@ pub struct Token {
     pub int: i64,
     pub scale: u32,
     pub float_val: f64,
+    pub line: u32,
+    pub col: u32,
 }
 
 impl Token {
@@ -193,6 +196,8 @@ impl Token {
             int: 0,
             scale: 0,
             float_val: 0.0,
+            line: 1,
+            col: 1,
         }
     }
 }
