@@ -1,0 +1,598 @@
+//! Stable diagnostic-code registry — P1's `ecodes.rs` (the Repair Protocol's
+//! intake stage), per the binding allocation ruling
+//! `approch/innovation_lab/rulings/E_CODE_ALLOCATION.md`.
+//!
+//! Contract of this module:
+//!   * every code the compiler/runtimes emit TODAY is listed here with a
+//!     stable meaning and a remedy, stamped `stable_since = "0.3.1"`;
+//!   * a code's meaning NEVER changes across compiler versions — a reworded
+//!     diagnostic keeps its code, and a meaning change requires a registry
+//!     version bump (`REGISTRY_VERSION`);
+//!   * bands the ruling has ALLOCATED but this compiler does not emit yet
+//!     are listed with status `Allocated` so agents cannot hallucinate
+//!     meanings for them;
+//!   * the catalog is exported by `snc llm-dump` (P1's primer) so agents see
+//!     the same table the compiler was built from.
+//!
+//! Extraction rule: the canonical code of a diagnostic is the trailing
+//! bracketed marker (`[E0701]`, `[W-CONTRACT]`, `[E-0702]`) — present on every
+//! coded emission, even where the message prefix omits the code. Dotted
+//! subcodes (`[E0803.1]` at runtime) normalize onto their parent entry.
+//! Diagnostic severity is which vector the Diagnostic landed in
+//! (`Diagnostics::errors` vs `warnings`), not the code.
+
+use crate::diag::Diagnostics;
+use crate::span::SourceFile;
+
+/// Bumped whenever a code changes meaning or a band is re-allocated
+/// (the ruling's registry-version rule).
+pub const REGISTRY_VERSION: &str = "1";
+
+/// The release that first froze the emitted codes' meanings.
+pub const STABLE_SINCE: &str = "0.3.1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeKind {
+    /// A compile-time error (gates the build).
+    Error,
+    /// A compile-time warning (never gates the build).
+    Warning,
+    /// Fired by the emitted program's runtime (fail-fast, `exit(1)`), not by
+    /// the compiler itself.
+    Runtime,
+}
+
+impl CodeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            CodeKind::Error => "error",
+            CodeKind::Warning => "warning",
+            CodeKind::Runtime => "runtime",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeStatus {
+    /// Emitted by this compiler (check.rs) or its runtimes (runtime.c).
+    Emitted,
+    /// Reserved by the allocation ruling; NOT emitted by this compiler.
+    Allocated,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ECode {
+    /// Canonical code string as it appears in the bracket marker, e.g. "E0701".
+    pub code: &'static str,
+    pub kind: CodeKind,
+    /// The owning band, per the allocation ruling (e.g. "E08xx — Strata
+    /// memory/concurrency") or the named-code domain for non-banded codes.
+    pub band: &'static str,
+    pub status: CodeStatus,
+    /// First stable release; "" for Allocated entries.
+    pub stable_since: &'static str,
+    /// One-line meaning.
+    pub summary: &'static str,
+    /// What to do about it.
+    pub remedy: &'static str,
+}
+
+const fn emitted(
+    code: &'static str,
+    kind: CodeKind,
+    band: &'static str,
+    summary: &'static str,
+    remedy: &'static str,
+) -> ECode {
+    ECode {
+        code,
+        kind,
+        band,
+        status: CodeStatus::Emitted,
+        stable_since: STABLE_SINCE,
+        summary,
+        remedy,
+    }
+}
+
+const fn allocated(code: &'static str, band: &'static str, summary: &'static str) -> ECode {
+    ECode {
+        code,
+        kind: CodeKind::Error,
+        band,
+        status: CodeStatus::Allocated,
+        stable_since: "",
+        summary,
+        remedy: "Reserved by the E-code allocation ruling; this compiler does not emit it yet.",
+    }
+}
+
+/// The registry: emitted codes first, then the ruling's allocated bands.
+pub fn registry() -> &'static [ECode] {
+    REGISTRY
+}
+
+static REGISTRY: &[ECode] = &[
+    // ---- emitted by check.rs (compile-time) ------------------------------
+    emitted(
+        "E0701",
+        CodeKind::Error,
+        "E07xx — verified fn + proof obligations",
+        "A contract atom inside a `verified fn` that the solver can never discharge (Tier N: a variable-by-variable product or a quotient by a variable). `verified fn` is all-or-nothing, so the build stops.",
+        "Restructure the atom into the decidable shape (bound the inputs separately), or move the function to a plain `fn` and accept the typed runtime assertion — never weaken the clause to silence the error.",
+    ),
+    emitted(
+        "E-0702",
+        CodeKind::Runtime,
+        "E07xx — verified fn + proof obligations",
+        "A contract atom that degraded to a typed runtime assertion failed at run time: the process prints `runtime error: ...` and exits 1 (fail-fast, by design). A REFUTED atom (the solver proved the negation) always fails here.",
+        "Fix the call site or inputs so the atom holds; if the contract itself is wrong, correct it — do not delete the clause. A refuted atom is a guaranteed crash: fix it before shipping.",
+    ),
+    emitted(
+        "E0801",
+        CodeKind::Error,
+        "E08xx — Strata memory/concurrency",
+        "A self-relative `link<T, u16>` was copied by value (assignment, match binding, call argument, push); the copied displacement would decode against the wrong address.",
+        "Use the link API (`relocate_range` and friends) instead of copying; pass links by reference or relocate them explicitly.",
+    ),
+    emitted(
+        "E0802",
+        CodeKind::Error,
+        "E08xx — Strata memory/concurrency",
+        "SCC accumulator lane discipline: more than five simultaneously-live pinned accumulators (L2..L6 budget exhausted), or one growable pre-colored onto two different pinned lanes by conflicting `inout` calls.",
+        "Make the accumulator pool-backed (std.pool) or fix the conflicting `inout` pre-coloring so one growable lives on exactly one pinned lane.",
+    ),
+    emitted(
+        "E0803",
+        CodeKind::Error,
+        "E08xx — Strata memory/concurrency",
+        "Pool-handle discipline (dotted subcodes: .1 capture of a thread-local pool handle into spawn; .2 capture during an unfrozen window; .3 mutating a frozen or synchronized pool, or aliasing a pool into a local).",
+        "Respect the freeze/capture rules: open `unfrozen` windows only where the pool is not shared, do not capture pool handles across threads, and do not alias pools into locals.",
+    ),
+    emitted(
+        "E0812",
+        CodeKind::Error,
+        "E08xx — Strata memory/concurrency",
+        "Wave purity violation: an impure operation (IO, wall-clock read, channel receive, spawn/await, lock, nested wave, early exit, defer, asm, or a call that reaches any of these) inside `wave { }`.",
+        "Move the impure operation outside the wave body; waves must stay pure so the join is deterministic.",
+    ),
+    emitted(
+        "E-R1",
+        CodeKind::Error,
+        "Wave seam discipline (named code)",
+        "Seam-cell discipline: `read_W`/`contrib`/`read_J` used outside a wave, `read_J` before the join, one seam cell shared by two waves, or a non-seam cell passed to a wave op. Also fail-fast at runtime for the runtime-side checks.",
+        "Use wave ops only on module-scope `ptr` seam cells declared with an `lcell_new` initializer, inside the wave (read_W/contrib) or after the join (read_J).",
+    ),
+    emitted(
+        "E-SFC",
+        CodeKind::Error,
+        "Space-filling-curve layout (named code)",
+        "Space-filling-curve layout invariant violated: Morton list dims not equal powers of two, non-int Hilbert map keys, or constructor dims that differ from the declared type. Also fail-fast at runtime for the runtime-side checks.",
+        "Fix the dimensions (square 2^k x 2^k), the key type, or the constructor so it matches the declared type exactly.",
+    ),
+    emitted(
+        "E-TAPE",
+        CodeKind::Error,
+        "Tape chronicle discipline (named code)",
+        "Tape discipline: module-scope tape (slice-1 tapes are function-local), wrong `tape_new` arity, non-literal record kind, tier-mixed delta endpoints, wrong payload type or arity, or `tape_replay` arity. Also fail-fast at runtime for the runtime-side checks.",
+        "Match the tape API exactly: `tape_new(\"name\")`, literal kind (0 opaque / 1 delta / 2 checkpoint), same-tier carrier pairs, one tape one ledger.",
+    ),
+    emitted(
+        "E-TAPE-WAVE",
+        CodeKind::Error,
+        "Tape chronicle discipline (named code)",
+        "A tape operation (record/replay/read) crossed into a `wave { }` body — one tape, one ledger: the wave must not touch the chronicle.",
+        "Move tape operations outside the wave body.",
+    ),
+    emitted(
+        "E-ESCAPE",
+        CodeKind::Error,
+        "Affine escape analysis (named code)",
+        "Affine escape: a pointer or reference would outlive its declaring region (e.g. returning a pointer into a region that rewinds on return, or storing a reference into a shorter-lived region).",
+        "Return a copy instead of a reference, or restructure so the value's region outlives the use.",
+    ),
+    emitted(
+        "E-GC-IN-LANE",
+        CodeKind::Error,
+        "Memory-tier isolation (named code)",
+        "GC-managed memory and lane-backed memory may not reference each other (a lane-backed collection or tape stored into a GC `list`/object, or vice versa).",
+        "Keep the tiers isolated: store lane-backed values in lanes, GC values in GC holders; copy across the boundary instead of referencing.",
+    ),
+    emitted(
+        "E-NO-GC-IN-FREESTANDING",
+        CodeKind::Error,
+        "Freestanding mode (named code)",
+        "`new T()` (dynamic GC heap allocation) is forbidden under `--freestanding`.",
+        "Use stack allocation, `region { }` elastic arenas, pinned lanes, or `std.pool` instead.",
+    ),
+    emitted(
+        "E-LRET",
+        CodeKind::Error,
+        "Lattice monotonicity (named code)",
+        "An exact retraction was attempted on a Tier-L (idempotent) join-semilattice cell — lattices are grow-only.",
+        "Do not retract; choose a carrier kind that supports the operation you need.",
+    ),
+    emitted(
+        "E-ZADM",
+        CodeKind::Error,
+        "Fixpoint admission (named code)",
+        "`zfix` admission refused the recursion: it counts through recursion (infinite height) or negates through recursion (non-monotone body; the Knaster-Tarski fixpoint would not exist).",
+        "Restructure the fixpoint body to be monotone in the lattice, or bound the recursion.",
+    ),
+    emitted(
+        "W-CONTRACT",
+        CodeKind::Warning,
+        "E07xx — verified fn + proof obligations",
+        "A contract atom in a plain `fn` was not discharged (or was REFUTED) and degraded to a typed runtime assertion at every call site (requires) / every return (ensures). Never gates the build; priced per atom, never silently dropped.",
+        "Strengthen the caller's facts or restructure the atom into the decidable shape. A REFUTED atom always fails at runtime — fix the call site before shipping.",
+    ),
+    emitted(
+        "W-SFC-T5B",
+        CodeKind::Warning,
+        "Space-filling-curve layout (named code)",
+        "Lexicographic (row-major) nested iteration over SFC storage — the program is legal but wastes the curve layout's cache locality.",
+        "Traverse in curve order instead of row-major order.",
+    ),
+    // ---- runtime-only codes (runtime.c; printed `runtime error: ... [CODE]`) --
+    emitted(
+        "E-LKIND",
+        CodeKind::Runtime,
+        "Lattice carrier kinds (named code)",
+        "Carrier-kind confusion on an lcell/zfix operation at runtime (the typed classification the compile-time checker cannot see).",
+        "Use matching carrier kinds on both sides of the lattice operation.",
+    ),
+    emitted(
+        "E-SFC-ORDER",
+        CodeKind::Runtime,
+        "Space-filling-curve layout (named code)",
+        "Out-of-order insertion into a Hilbert map at runtime — inserts must follow Hilbert order.",
+        "Insert keys in Hilbert curve order.",
+    ),
+    emitted(
+        "E-SFC-PATH",
+        CodeKind::Runtime,
+        "Space-filling-curve layout (named code)",
+        "An SFC path operation was refused at runtime (invalid curve path/transit).",
+        "Fix the path so it stays on the curve.",
+    ),
+    emitted(
+        "E-SFC-DUP",
+        CodeKind::Runtime,
+        "Space-filling-curve layout (named code)",
+        "Duplicate key refused at runtime by the SFC collection.",
+        "Insert each key once; update in place instead of re-inserting.",
+    ),
+    emitted(
+        "E-SFC-KEYX",
+        CodeKind::Runtime,
+        "Space-filling-curve layout (named code)",
+        "Key rejected at runtime by the SFC collection (type/range outside the declared layout).",
+        "Fix the key to match the declared layout.",
+    ),
+    // ---- allocated by the ruling, NOT emitted by this compiler ------------
+    allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
+    allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
+    allocated("E0712", "E07xx — verified fn + proof obligations", "Obligation broken (planned, WARRANT)."),
+    allocated("E0750", "E07xx — verified fn + proof obligations", "Merge gate: green-tests-required (planned)."),
+    allocated("E0901", "E09xx — origins & security (WARRANT)", "Origin flow violation (planned)."),
+    allocated("E0902", "E09xx — origins & security (WARRANT)", "Exfiltration (planned)."),
+    allocated("E0903", "E09xx — origins & security (WARRANT)", "Grant violation (planned)."),
+    allocated("E0904", "E09xx — origins & security (WARRANT)", "Implicit-flow advisory (planned; P2 also cites it for ungradeable queries)."),
+    allocated("E1001", "E10xx — budgets & cost (TOLL)", "Closure-breaker: unproven trips, heap alloc in 0-alloc region, unpriced FFI, banned blocking ops, unpriced recursion, unknown dispatch (planned)."),
+    allocated("E1002", "E10xx — budgets & cost (TOLL)", "Budget overdraft (planned)."),
+    allocated("E1003", "E10xx — budgets & cost (TOLL)", "No-variant-fits (planned)."),
+    allocated("E1101", "E11xx — gates (FFI Belt)", "Ungated FFI call site (planned)."),
+    allocated("E1102", "E11xx — gates (FFI Belt)", "Stale manifest entry (planned)."),
+    allocated("E1103", "E11xx — gates (FFI Belt)", "Belt/ABI invalid — re-earn or re-mint (planned)."),
+    allocated("E1202", "E12xx — proof ledger (WARRANT)", "Contract violation with captured counterexample (planned)."),
+    allocated("E1203", "E12xx — proof ledger (WARRANT)", "Proof invalidated (demotion) (planned)."),
+    allocated("E1204", "E12xx — proof ledger (WARRANT)", "Unproven guard — degrades to a counted hole (planned)."),
+    allocated("E1205", "E12xx — proof ledger (WARRANT)", "Proof-gate failure: debt/hole budgets, including dropped pinned backstop checks (planned)."),
+    allocated("E1301", "E13xx — attempt/patch (SN-RP)", "Patch-match failure, with did-you-mean payload (planned)."),
+    allocated("E1302", "E13xx — attempt/patch (SN-RP)", "Overlay invalid (planned)."),
+    allocated("E1303", "E13xx — attempt/patch (SN-RP)", "Fork rejected (kill-3 demotion) (planned)."),
+    allocated("E1501", "E15xx — chronicle/history (P2)", "Ghost escape (planned)."),
+    allocated("E1502", "E15xx — chronicle/history (P2)", "Tick discipline (planned)."),
+    allocated("E1503", "E15xx — chronicle/history (P2)", "Observe cost (planned)."),
+    allocated("E1504", "E15xx — chronicle/history (P2)", "OPAQUE refusal, with fixit (planned)."),
+    allocated("E1505", "E15xx — chronicle/history (P2)", "Undeclared `unpure` (compile-time in sealed builds) (planned)."),
+    allocated("E1506", "E15xx — chronicle/history (P2)", "Grade downgrade (planned)."),
+    allocated("E1601", "E16xx — data ledger (LEDGER v2)", "Definition changed without epoch bump (planned)."),
+    allocated("E1602", "E16xx — data ledger (LEDGER v2)", "Non-total migration (planned)."),
+    allocated("E1613", "E16xx — data ledger (LEDGER v2)", "Orphan epoch (planned)."),
+    allocated("E1615", "E16xx — data ledger (LEDGER v2)", "Boundary refusal — both fingerprints plus structural diff (planned)."),
+    allocated("E9001", "E90xx — wells & traps", "Well trap (runtime exit 73) (planned)."),
+    allocated("E9002", "E90xx — wells & traps", "Stale wells.lock (planned)."),
+];
+
+/// Look up the registry entry for a diagnostic message.
+///
+/// The canonical marker is the trailing `[CODE]`; a leading `CODE:` prefix is
+/// the fallback. Dotted subcodes (`[E0803.1]`) normalize onto the parent.
+pub fn find_in_message(message: &str) -> Option<&'static ECode> {
+    // Trailing bracket: the last `[...]` group in the message.
+    if let Some(open) = message.rfind('[') {
+        if let Some(close) = message[open..].find(']') {
+            let code = &message[open + 1..open + close];
+            if let Some(found) = find_code(code) {
+                return Some(found);
+            }
+            // Dotted subcode: [E0803.1] -> E0803.
+            if let Some(dot) = code.rfind('.') {
+                if let Some(found) = find_code(&code[..dot]) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    // Prefix fallback: "E0701: ..." (no bracket).
+    let trimmed = message.trim_start();
+    if let Some(colon) = trimmed.find(|c| c == ':' || c == ' ') {
+        let head = &trimmed[..colon];
+        if head.chars().next().is_some_and(|c| c == 'E' || c == 'W') {
+            if let Some(found) = find_code(head) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_code(code: &str) -> Option<&'static ECode> {
+    REGISTRY.iter().find(|e| e.code == code)
+}
+
+/// One diagnostic, located and annotated.
+pub struct Annotated<'a> {
+    pub severity: &'static str,
+    pub file: &'a str,
+    pub line: u32,
+    pub col: u32,
+    pub message: &'a str,
+    pub code: Option<&'static ECode>,
+}
+
+fn annotate<'a>(severity: &'static str, d: &'a crate::diag::Diagnostic, files: &'a [SourceFile]) -> Annotated<'a> {
+    let file = files
+        .iter()
+        .find(|f| f.id == d.span.file)
+        .or_else(|| files.first());
+    let (line, col) = file
+        .map(|f| f.loc(d.span.start as usize))
+        .unwrap_or((0, 0));
+    Annotated {
+        severity,
+        file: file.map(|f| f.path.as_str()).unwrap_or("<unknown>"),
+        line,
+        col,
+        message: &d.message,
+        code: find_in_message(&d.message),
+    }
+}
+
+/// All diagnostics of a check report, annotated (errors first, then warnings).
+pub fn annotate_all(report: &CheckDump) -> Vec<Annotated<'_>> {
+    let mut out = Vec::new();
+    for d in &report.diag.errors {
+        out.push(annotate("error", d, &report.files));
+    }
+    for d in &report.diag.warnings {
+        out.push(annotate("warning", d, &report.files));
+    }
+    out
+}
+
+/// The result of a check-only pass (no lowering, no codegen) — the payload
+/// `snc llm-dump` renders.
+pub struct CheckDump {
+    pub files: Vec<SourceFile>,
+    pub diag: Diagnostics,
+}
+
+impl CheckDump {
+    pub fn errors(&self) -> usize {
+        self.diag.errors.len()
+    }
+    pub fn warnings(&self) -> usize {
+        self.diag.warnings.len()
+    }
+    pub fn passed(&self) -> bool {
+        self.diag.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown + JSON renderers
+// ---------------------------------------------------------------------------
+
+fn code_line(e: &ECode) -> String {
+    format!(
+        "- code `{}` — {} — {} — stable since {}",
+        e.code,
+        e.kind.as_str(),
+        e.band,
+        if e.stable_since.is_empty() { "(not yet stable; allocated)" } else { e.stable_since }
+    )
+}
+
+/// The catalog alone (`snc llm-dump` with no file).
+pub fn render_catalog_markdown(version: &str) -> String {
+    let mut out = String::new();
+    out.push_str("# snc llm-dump — SNlang stable diagnostic-code catalog\n\n");
+    out.push_str(&format!(
+        "snc version: {version} · registry version: {REGISTRY_VERSION} · stability contract: a code's meaning never changes across compiler versions; meaning changes require a registry version bump.\n\n"
+    ));
+    out.push_str("## Emitted by this compiler\n\n");
+    for e in REGISTRY.iter().filter(|e| e.status == CodeStatus::Emitted) {
+        out.push_str(&format!(
+            "### `{}` — {} — stable since {}\n\n- band: {}\n- meaning: {}\n- remedy: {}\n\n",
+            e.code,
+            e.kind.as_str(),
+            e.stable_since,
+            e.band,
+            e.summary,
+            e.remedy
+        ));
+    }
+    out.push_str("## Allocated — reserved, NOT emitted by this compiler\n\n");
+    out.push_str("Do not attach meanings to these codes in this version; they are planned bands from the E-code allocation ruling.\n\n");
+    out.push_str("| code | band | planned meaning |\n|---|---|---|\n");
+    for e in REGISTRY.iter().filter(|e| e.status == CodeStatus::Allocated) {
+        out.push_str(&format!("| `{}` | {} | {} |\n", e.code, e.band, e.summary));
+    }
+    out.push_str("\nDiagnostic shape: `file:line:col: error|warning: <message> [CODE]` — the trailing bracket marker is canonical. Runtime failures print `runtime error: <message> [CODE]` and exit 1. Uncoded diagnostics have no `[...]` marker; the E03xx-E06xx re-coding band is allocated for them.\n");
+    out
+}
+
+/// One file's diagnostics, annotated, plus the catalog.
+pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> String {
+    let mut out = String::new();
+    out.push_str("# snc llm-dump — SNlang agent primer\n\n");
+    let status = if report.passed() { "PASSED" } else { "FAILED" };
+    out.push_str(&format!(
+        "snc version: {version} · registry version: {REGISTRY_VERSION} · file: {file} · check: {status} ({} error{}, {} warning{})\n\n",
+        report.errors(),
+        if report.errors() == 1 { "" } else { "s" },
+        report.warnings(),
+        if report.warnings() == 1 { "" } else { "s" },
+    ));
+    out.push_str("## Diagnostics\n\n");
+    if report.errors() + report.warnings() == 0 {
+        out.push_str("None — the file checks clean.\n\n");
+    }
+    for a in annotate_all(report) {
+        out.push_str(&format!(
+            "### {} — {}:{}:{}\n\n`{}`\n\n",
+            a.severity, a.file, a.line, a.col, a.message
+        ));
+        match a.code {
+            Some(e) => {
+                out.push_str(&code_line(e));
+                out.push_str(&format!("\n- meaning: {}\n- remedy: {}\n\n", e.summary, e.remedy));
+            }
+            None => out.push_str("- code: none (uncoded diagnostic; the E03xx-E06xx re-coding band is allocated but not yet emitted)\n\n"),
+        }
+    }
+    out.push_str(&render_catalog_markdown(version));
+    out
+}
+
+/// The catalog as JSON (`snc llm-dump --json`, no file).
+pub fn render_catalog_json(version: &str) -> serde_json::Value {
+    let emitted: Vec<serde_json::Value> = REGISTRY
+        .iter()
+        .filter(|e| e.status == CodeStatus::Emitted)
+        .map(ejson)
+        .collect();
+    let allocated: Vec<serde_json::Value> = REGISTRY
+        .iter()
+        .filter(|e| e.status == CodeStatus::Allocated)
+        .map(ejson)
+        .collect();
+    serde_json::json!({
+        "snc_version": version,
+        "registry_version": REGISTRY_VERSION,
+        "stability_contract": "a code's meaning never changes across compiler versions; meaning changes require a registry version bump",
+        "diagnostic_shape": "file:line:col: error|warning: <message> [CODE]",
+        "catalog": { "emitted": emitted, "allocated": allocated }
+    })
+}
+
+/// One file's annotated diagnostics plus the catalog, as JSON.
+pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_json::Value {
+    let diagnostics: Vec<serde_json::Value> = annotate_all(report)
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "severity": a.severity,
+                "file": a.file,
+                "line": a.line,
+                "col": a.col,
+                "message": a.message,
+                "code": a.code.map(ejson),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "snc_version": version,
+        "registry_version": REGISTRY_VERSION,
+        "file": file,
+        "check": {
+            "passed": report.passed(),
+            "errors": report.errors(),
+            "warnings": report.warnings(),
+        },
+        "diagnostics": diagnostics,
+        "catalog": render_catalog_json(version)["catalog"],
+    })
+}
+
+fn ejson(e: &ECode) -> serde_json::Value {
+    serde_json::json!({
+        "code": e.code,
+        "kind": e.kind.as_str(),
+        "band": e.band,
+        "status": if e.status == CodeStatus::Emitted { "emitted" } else { "allocated" },
+        "stable_since": e.stable_since,
+        "meaning": e.summary,
+        "remedy": e.remedy,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_covers_every_emitted_code_with_meaning_and_remedy() {
+        let emitted: Vec<&ECode> = REGISTRY
+            .iter()
+            .filter(|e| e.status == CodeStatus::Emitted)
+            .collect();
+        assert!(emitted.len() >= 20, "expected the 2026-12-21 inventory of emitted codes, got {}", emitted.len());
+        for e in &emitted {
+            assert!(!e.summary.is_empty(), "{} needs a meaning", e.code);
+            assert!(!e.remedy.is_empty(), "{} needs a remedy", e.code);
+            assert_eq!(e.stable_since, STABLE_SINCE, "{} must be stamped stable_since", e.code);
+        }
+        // No duplicate codes.
+        let n = emitted.len();
+        let uniq = emitted.iter().map(|e| e.code).collect::<std::collections::HashSet<_>>();
+        assert_eq!(uniq.len(), n, "duplicate codes in the registry");
+    }
+
+    #[test]
+    fn find_in_message_matches_every_live_code_marker() {
+        // Every emitted code must be findable via its canonical bracket form.
+        for e in REGISTRY.iter().filter(|e| e.status == CodeStatus::Emitted) {
+            let msg = format!("some diagnostic prose here [{}]", e.code);
+            let found = find_in_message(&msg)
+                .unwrap_or_else(|| panic!("bracket marker for {} not found", e.code));
+            assert_eq!(found.code, e.code);
+        }
+        // Real message shapes.
+        assert_eq!(
+            find_in_message("E0701: the contract atom 'w * h > 0' in verified fn 'area' is never dischargeable (tier N: nonlinear product) [E0701]").unwrap().code,
+            "E0701"
+        );
+        assert_eq!(
+            find_in_message("W-CONTRACT: ensures atom 'result <= 100' of 'double' was not discharged; a typed runtime assertion now sits at every return of 'double'. [W-CONTRACT]").unwrap().code,
+            "W-CONTRACT"
+        );
+        // Dotted subcode normalizes onto the parent.
+        assert_eq!(find_in_message("runtime error: pool check failed [E0803.1]").unwrap().code, "E0803");
+        // Prefix-only fallback.
+        assert_eq!(find_in_message("E0701: prefix only, no bracket").unwrap().code, "E0701");
+        // Uncoded diagnostic.
+        assert!(find_in_message("unknown method 'foo' for type 'int'").is_none());
+    }
+
+    #[test]
+    fn allocated_entries_are_never_stable() {
+        for e in REGISTRY.iter().filter(|e| e.status == CodeStatus::Allocated) {
+            assert!(e.stable_since.is_empty(), "{} is allocated and must not claim stability", e.code);
+        }
+        assert!(find_code("E1205").is_some(), "the ruling's pinned-backstop code must be listed");
+        assert!(find_code("E0810").is_none(), "E0810 is referenced in prose only and must NOT be registered as live");
+    }
+}

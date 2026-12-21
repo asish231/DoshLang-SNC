@@ -5,6 +5,7 @@ pub mod check;
 // time only; the runtime sees just the degraded assertions).
 pub mod dbm;
 pub mod diag;
+pub mod ecodes;
 pub mod lexer;
 pub mod parser;
 pub mod span;

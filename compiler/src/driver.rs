@@ -156,6 +156,27 @@ pub fn default_triple() -> String {
     }
 }
 
+/// The front half of `compile` with no lowering or codegen: load, parse, and
+/// check a file (contracts included), returning the diagnostics context
+/// `snc llm-dump` renders. Parse/IO failures come back as `Err` exactly like
+/// `compile`'s.
+pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::CheckDump, String> {
+    let mut files = Vec::new();
+    let mut programs = Vec::new();
+    let mut loaded = std::collections::HashSet::new();
+    load_recursive(
+        input,
+        &mut files,
+        &mut programs,
+        &mut loaded,
+        input.parent().unwrap_or(Path::new(".")),
+        Vec::new(),
+    )?;
+    let mut diag = Diagnostics::default();
+    let _db = crate::check::check_programs_opts(&programs, &mut diag, freestanding);
+    Ok(crate::ecodes::CheckDump { files, diag })
+}
+
 pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     let mut files = Vec::new();
     let mut programs = Vec::new();

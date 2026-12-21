@@ -95,6 +95,19 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Emit an LLM/agent context primer: the stable diagnostic-code registry,
+    /// and (with FILE) this file's check diagnostics annotated with each
+    /// code's meaning and remedy. No codegen; nothing is linked.
+    LlmDump {
+        /// Input .sn file to check (omit to dump the code catalog alone)
+        input: Option<PathBuf>,
+        /// Emit JSON instead of markdown
+        #[arg(long)]
+        json: bool,
+        /// Check in freestanding / bare-metal mode (matches `snc --freestanding`)
+        #[arg(long)]
+        freestanding: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -237,9 +250,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Cmd::LlmDump {
+            input,
+            json,
+            freestanding,
+        }) => run_llm_dump(input, freestanding, json),
         None => {
             let Some(input) = cli.input else {
-                eprintln!("usage: snc file.sn -o app\n       snc translate --from python file.py -o out.sn\n       snc fmt file.sn ...\n       snc pkg init|add|build|list|publish");
+                eprintln!("usage: snc file.sn -o app\n       snc translate --from python file.py -o out.sn\n       snc fmt file.sn ...\n       snc pkg init|add|build|list|publish\n       snc llm-dump [file.sn] [--json]");
                 return ExitCode::FAILURE;
             };
             run_compile(CompileOptions {
@@ -256,6 +274,46 @@ fn main() -> ExitCode {
                 no_runtime: cli.no_runtime,
                 wasm_initial_memory: cli.initial_memory,
             })
+        }
+    }
+}
+
+/// `snc llm-dump [FILE] [--json]` — the P1 agent primer. The payload goes to
+/// stdout (house convention: payload to stdout, chatter to stderr); the
+/// exit code reflects the check, so scripts can gate on it.
+fn run_llm_dump(input: Option<PathBuf>, freestanding: bool, json: bool) -> ExitCode {
+    let version = env!("CARGO_PKG_VERSION");
+    let Some(input) = input else {
+        // Catalog-only mode: the stable code table agents pin against.
+        let payload = if json {
+            serde_json::to_string_pretty(&snc::ecodes::render_catalog_json(version))
+                .unwrap_or_default()
+        } else {
+            snc::ecodes::render_catalog_markdown(version)
+        };
+        println!("{payload}");
+        return ExitCode::SUCCESS;
+    };
+    match snc::driver::check_only(&input, freestanding) {
+        Ok(report) => {
+            let path = input.display().to_string();
+            let payload = if json {
+                serde_json::to_string_pretty(&snc::ecodes::render_dump_json(version, &path, &report))
+                    .unwrap_or_default()
+            } else {
+                snc::ecodes::render_dump_markdown(version, &path, &report)
+            };
+            println!("{payload}");
+            if report.passed() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            // Parse/IO failure (uncoded Err(String), same as compile's).
+            eprintln!("{e}");
+            ExitCode::FAILURE
         }
     }
 }
