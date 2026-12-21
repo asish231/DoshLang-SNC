@@ -1,0 +1,30 @@
+// A3 — extern struct + extern const (PRODUCTION_READY_UPGRADE.md):
+// C structs and constants declared inside the extern block, with
+// #[repr(C)] alignment the compiler computes and checks. Field access
+// is a checked load at the exact C offset — the `termios`/`pollfd`
+// binding class needs no hand-offset ptr arithmetic and no C shim.
+//
+// Syntax (user-approved form):
+//   extern "c" { struct Name { fields }  const NAME = value  fn ... }
+
+extern "c" {
+    struct PollFd {
+        int fd
+        i16 events
+        i16 revents
+    }
+    const POLLIN = 0x001
+    const POLLOUT = 0x004
+    fn getpid() -> i32
+}
+
+fn main() {
+    PollFd p
+    p.fd = getpid()
+    p.events = cast(POLLIN, i16)
+    p.revents = cast(POLLOUT, i16)
+    print(p.fd > 0)
+    print(p.events)
+    print(p.revents)
+    print(POLLIN + POLLOUT)      // consts fold at every use
+}

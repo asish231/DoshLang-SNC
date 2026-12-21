@@ -332,6 +332,12 @@ pub struct CheckDb {
     pub vtable_methods: Vec<String>,
     /// Libraries referenced by `extern` blocks, passed to the linker.
     pub extern_libs: Vec<String>,
+    /// A11: functions that declare own<Blueprint-with-drop> bindings —
+    /// their synthesized scope-exit releases need the defer machinery.
+    pub fns_with_owndrop: std::collections::HashSet<String>,
+    /// A3 (PRODUCTION_READY_UPGRADE.md): `const NAME = <int>` declared in
+    /// an extern block — foldable C constants (TCSAFLUSH, ICANON, ...).
+    pub extern_consts: HashMap<String, i64>,
     /// Per-type-parameter variance for each monomorphic blueprint instance,
     /// keyed by monomorphic name (e.g. "Box_Dog").
     pub mono_variance: HashMap<String, Vec<(String, crate::ast::Variance)>>,
@@ -837,6 +843,8 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
         method_slots: HashMap::new(),
         vtable_methods: Vec::new(),
         extern_libs: Vec::new(),
+        fns_with_owndrop: std::collections::HashSet::new(),
+        extern_consts: HashMap::new(),
         mono_variance: HashMap::new(),
         instantiated: HashMap::new(),
         fn_templates: HashMap::new(),
@@ -1540,6 +1548,7 @@ pub fn substitute_type(t: &TypeAst, params: &[String], args: &[TypeAst]) -> Type
         TypeAst::List(i) => TypeAst::List(Box::new(substitute_type(i, params, args))),
         TypeAst::Optional(i) => TypeAst::Optional(Box::new(substitute_type(i, params, args))),
         TypeAst::Ref(i) => TypeAst::Ref(Box::new(substitute_type(i, params, args))),
+    TypeAst::Own(i) => TypeAst::Own(Box::new(substitute_type(i, params, args))),
         TypeAst::Mut(i) => TypeAst::Mut(Box::new(substitute_type(i, params, args))),
         TypeAst::Pool(i) => TypeAst::Pool(Box::new(substitute_type(i, params, args))),
         TypeAst::Handle(i) => TypeAst::Handle(Box::new(substitute_type(i, params, args))),
@@ -1580,6 +1589,9 @@ pub fn infer_type_param(
             infer_type_param(p_inner, a_inner, type_param_names, inferred);
         }
         (TypeAst::Ref(p_inner), Type::Ref(a_inner)) => {
+            infer_type_param(p_inner, a_inner, type_param_names, inferred);
+        }
+        (TypeAst::Own(p_inner), Type::Own(a_inner)) => {
             infer_type_param(p_inner, a_inner, type_param_names, inferred);
         }
         (TypeAst::Mut(p_inner), Type::Mut(a_inner)) => {
@@ -1832,6 +1844,13 @@ fn instantiate_blueprint(db: &mut CheckDb, template: &BlueprintItem, args: &[Typ
         if let Some(r) = &mut m.ret {
             *r = substitute_type(r, &template_param_names(&template.type_params), args);
         }
+        // A8 (PRODUCTION_READY_UPGRADE.md, fixes GAPS 3.11): substitute
+        // METHOD BODIES too — the exact strategy generic *functions*
+        // already use (instantiate_fn's substitute_stmts). Without this,
+        // a generic blueprint's own T resolved to its default (int)
+        // inside method bodies at declaration-check time, so a method
+        // declaring `-> list<T>` mismatched and Set<T> could not exist.
+        substitute_stmts(&mut m.body, &template_param_names(&template.type_params), args);
     }
     db.blueprints.insert(
         mono.clone(),
@@ -2074,6 +2093,27 @@ fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
                     },
                 );
             }
+            // A3: extern-declared structs are records (the extern block
+            // is the binding; the record machinery is the type).
+            if let Item::Extern(x) = item {
+                for r in &x.structs {
+                    db.records.insert(
+                        r.name.clone(),
+                        RecordInfo {
+                            name: r.name.clone(),
+                            fields: vec![],
+                            size: 0,
+                            packed: true,
+                        },
+                    );
+                }
+                for c in &x.consts {
+                    if db.extern_consts.contains_key(&c.name) || db.globals.contains_key(&c.name) {
+                        diag.error(c.span, format!("duplicate extern const '{}'", c.name));
+                    }
+                    db.extern_consts.insert(c.name.clone(), c.value);
+                }
+            }
             if let Item::Enum(e) = item {
                 if db.enums.contains_key(&e.name) {
                     diag.error(e.span, format!("duplicate enum '{}'", e.name));
@@ -2193,6 +2233,11 @@ fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
         for item in &p.items {
             if let Item::Record(r) = item {
                 layout_record(db, r, diag);
+            }
+            if let Item::Extern(x) = item {
+                for r in &x.structs {
+                    layout_record(db, r, diag);
+                }
             }
         }
     }
@@ -4606,6 +4651,16 @@ pub fn resolve_type_ast(t: &TypeAst, db: &CheckDb) -> Type {
         TypeAst::Map(k, v) => Type::Map(Box::new(resolve_type_ast(k, db)), Box::new(resolve_type_ast(v, db))),
         TypeAst::Chan(inner) => Type::Chan(Box::new(resolve_type_ast(inner, db))),
         TypeAst::Ref(inner) => Type::Ref(Box::new(resolve_type_ast(inner, db))),
+        // A4: own<T> resolves to an owned-handle wrapper of T.
+        TypeAst::Own(inner) => Type::Own(Box::new(resolve_type_ast(inner, db))),
+        // A6: `int grid[16]` — a fixed-size stack array. The dimension
+        // must be positive and sane (the IR allocates it inline).
+        TypeAst::Array(inner, n) => {
+            if *n <= 0 || *n > (1 << 26) {
+                return Type::Any;
+            }
+            Type::Array(Box::new(resolve_type_ast(inner, db)), *n)
+        }
         TypeAst::Pool(inner) => Type::Pool(Box::new(resolve_type_ast(inner, db))),
         TypeAst::Handle(inner) => Type::Handle(Box::new(resolve_type_ast(inner, db))),
         // SWARM RABBIT HOLE — Wave 11 / DIFF-5 (Impl-P): the link's inner
@@ -4837,6 +4892,7 @@ fn sfc_pos_ident(args: &[Arg], i: usize) -> Option<String> {
 }
 
 fn layout_record(db: &mut CheckDb, r: &RecordItem, diag: &mut Diagnostics) {
+    let mut max_align: i64 = 1;
     let mut fields = Vec::new();
     let mut offset: i64 = 0;
     for f in &r.fields {
@@ -4850,6 +4906,18 @@ fn layout_record(db: &mut CheckDb, r: &RecordItem, diag: &mut Diagnostics) {
         // (Non-packed records slot every field 8-aligned already.)
         if matches!(ty, Type::Link(_)) && r.packed && offset % 2 != 0 {
             offset += 1;
+        }
+        // A3 (PRODUCTION_READY_UPGRADE.md): #[repr(C)] alignment — a
+        // packed record pads each field to its natural alignment, so an
+        // extern `struct` matches the C ABI exactly (u32 after bytes
+        // lands 4-aligned, pointers 8-aligned, ...). Non-packed records
+        // keep the existing 8-slot discipline.
+        if r.packed {
+            let al = ty.abi_align();
+            if al > 1 && offset % al != 0 {
+                offset += al - (offset % al);
+            }
+            max_align = max_align.max(al);
         }
         fields.push(FieldInfo {
             name: f.name.clone(),
@@ -4866,6 +4934,10 @@ fn layout_record(db: &mut CheckDb, r: &RecordItem, diag: &mut Diagnostics) {
         offset += sz;
     }
     if let Some(info) = db.records.get_mut(&r.name) {
+        // C rounds the struct size up to its widest member alignment.
+        if r.packed && offset % max_align != 0 {
+            offset += max_align - (offset % max_align);
+        }
         info.fields = fields;
         info.size = offset.max(8);
         info.packed = r.packed;
@@ -5459,7 +5531,31 @@ impl Checker<'_> {
                             } else {
                                 false
                             };
-                            let ok = t.assignable_from(vt, &self.db.blueprints)
+                            let array_lit_ok = match (&t, value.as_ref().map(|v| &v.kind)) {
+                                (Type::Array(el, n), Some(ExprKind::List(els))) => {
+                                    if els.len() as i64 != *n {
+                                        self.diag.error(*span, format!(
+                                            "array literal has {} elements but the declared type is {}",
+                                            els.len(),
+                                            t
+                                        ));
+                                    }
+                                    for e2 in els {
+                                        let et2 = self.check_expr(e2);
+                                        if !el.assignable_from(&et2, &self.db.blueprints) && et2 != **el {
+                                            if Self::int_lit_value(e2).is_none() || !el.is_fixed_int() {
+                                                self.diag.error(e2.span, format!(
+                                                    "cannot store {et2} in {}", t
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            };
+                            let ok = array_lit_ok
+                                || t.assignable_from(vt, &self.db.blueprints)
                                 || mut_address
                                 || *vt == Type::None
                                 || (value.as_ref().map(|v| Self::int_lit_value(v).is_some()).unwrap_or(false)
@@ -5507,6 +5603,31 @@ impl Checker<'_> {
                     }
                     let decl_ty_clone = decl_ty.clone();
                     self.declare(name, decl_ty, *is_const, *span);
+                    // A4 (PRODUCTION_READY_UPGRADE.md): declaring a new
+                    // binding from an own<T> identifier MOVES the source
+                    // (`own<ptr> h2 = h` leaves h unusable) — the Ident
+                    // read path errors on any later use until it is
+                    // re-assigned.
+                    if let Some(ExprKind::Ident(src)) = value.as_ref().map(|v| &v.kind) {
+                        if let Some((t, _)) = self.lookup(src) {
+                            if matches!(t, Type::Own(_)) {
+                                self.moved.insert(src.clone(), *span);
+                            }
+                        }
+                    }
+                    // A11: a decl of own<Blueprint> whose blueprint has
+                    // a `fn drop()` synthesizes a scope-exit release —
+                    // the IR needs the function's defer machinery
+                    // armed even without a literal `defer` statement.
+                    if let Type::Own(inner) = &decl_ty_clone {
+                        if let Type::Blueprint(bp) = inner.as_ref() {
+                            if self.db.funcs.contains_key(&format!("{bp}::drop")) {
+                                if let Some(k) = self.current_fn_key.clone() {
+                                    self.db.fns_with_owndrop.insert(k);
+                                }
+                            }
+                        }
+                    }
                     if self.scopes.len() == 1 {
                         self.db.globals.insert(name.clone(), decl_ty_clone.clone());
                         if *is_const {
@@ -5836,6 +5957,15 @@ impl Checker<'_> {
                 value,
                 span,
             } => {
+                // A4 (PRODUCTION_READY_UPGRADE.md): assigning TO a name
+                // revives it — a moved own<T> binding becomes usable
+                // again the moment it is re-assigned. This runs before
+                // the target's read-check so `a = fresh` is legal after
+                // `b = a` moved it.
+                if let ExprKind::Ident(tn) = &target.kind {
+                    self.moved.remove(tn);
+                    self.channel_moved.remove(tn);
+                }
                 if let ExprKind::Tuple(els) = &target.kind {
                     if els.len() == 2 {
                         if let Some(elem) = self.chan_recv_elem_ty(value) {
@@ -6114,6 +6244,13 @@ impl Checker<'_> {
                     if let ExprKind::Ident(n) = &value.kind {
                         if let Some((t, _)) = self.lookup(n) {
                             if Self::is_borrow_type(&t) {
+                                self.moved.insert(n.clone(), *span);
+                            }
+                            // A4 (PRODUCTION_READY_UPGRADE.md): an
+                            // own<T> binding MOVES on assignment — the
+                            // source is unusable until re-assigned
+                            // (the Ident read path already errors).
+                            if matches!(t, Type::Own(_)) {
                                 self.moved.insert(n.clone(), *span);
                             }
                         }
@@ -7198,6 +7335,16 @@ impl Checker<'_> {
                     } else if let Some((t, _)) = self.lookup(n) {
                         if Self::is_borrow_type(&t) {
                             self.diag.error(e.span, format!("use of moved ref '{n}'"));
+                        } else if matches!(t, Type::Own(_)) {
+                            // A4 (PRODUCTION_READY_UPGRADE.md): the honest
+                            // own<T> message — it moved by assignment, and
+                            // the name is usable again after re-assignment.
+                            self.diag.error(
+                                e.span,
+                                format!(
+                                    "use of moved value '{n}': own<T> moves on assignment — re-assign it to use the name again"
+                                ),
+                            );
                         } else {
                             self.diag.error(
                                 e.span,
@@ -7360,6 +7507,8 @@ impl Checker<'_> {
                     || n == "raw_init_globals"
                     || n == "raw_tls_lanes"
                     || n == "str_data_ptr"
+                    || n == "sn_clos_fn"
+                    || n == "sn_clos_env"
                     || n == "str_from_bytes"
                     || n == "any_box"
                     || n == "hton16" || n == "ntoh16"
@@ -7380,6 +7529,12 @@ impl Checker<'_> {
                     || n == "pool_is_valid"
                     || n == "pool_len"
                     || n == "zset_new"
+                    || n == "set_new"
+                    || n == "set_add"
+                    || n == "set_has"
+                    || n == "set_remove"
+                    || n == "set_len"
+                    || n == "set_keys"
                     || n == "zset_add"
                     || n == "zset_remove"
                     || n == "zset_merge"
@@ -7472,6 +7627,12 @@ impl Checker<'_> {
                     || n == "tape_rec_payload"
                 {
                     Type::Named(format!("builtin:{n}"))
+                } else if let Some(_v) = self.db.extern_consts.get(n) {
+                    // A3: an extern `const NAME = <int>` folds to its
+                    // literal value at every use (the IR emits the
+                    // constant — no storage, no init order).
+                    self.set_ty(e.span, Type::Int);
+                    Type::Int
                 } else if n == "break" {
                     self.diag.error(e.span, "unknown name 'break' (use 'stop' to exit a loop)");
                     Type::Int
@@ -7542,6 +7703,16 @@ impl Checker<'_> {
                             self.diag.error(index.span, "string index must be int");
                         }
                         Type::Str
+                    }
+                    // A6 (PRODUCTION_READY_UPGRADE.md): a fixed-size
+                    // stack array — the index is checked int and the
+                    // access is bounds-checked at runtime (the check
+                    // discharges under contracts when provable).
+                    Type::Array(el, _n) => {
+                        if it != Type::Int && !it.is_fixed_int() {
+                            self.diag.error(index.span, "array index must be int");
+                        }
+                        *el
                     }
                     other => {
                         self.diag.error(base.span, format!("cannot index {other}"));
@@ -8469,6 +8640,14 @@ impl Checker<'_> {
                 }
                 return Type::Ptr;
             }
+            // A5b (PRODUCTION_READY_UPGRADE): set_keys is the one set
+            // builtin whose type depends on the call site — the list
+            // element is the set's T, passed explicitly like pool_new's.
+            if n == "set_keys" {
+                if let Some(arg) = type_args.first() {
+                    return Type::List(Box::new(resolve_type_ast(arg, self.db)));
+                }
+            }
             // SWARM RABBIT HOLE — Wave 11 / DIFF-5 (Impl-P): the link
             // intrinsics — the runtime half of the E0801 seam closure
             // (relocate_node / relocate_range / the to_bytes scan, plus
@@ -8680,7 +8859,8 @@ impl Checker<'_> {
             "ptr_store_f64" => Type::Void,
             "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64"
             | "wasm_mem_size" | "wasm_mem_grow" => Type::Int,
-            "raw_load_ptr" | "wasm_heap_base" | "raw_tls_lanes" | "str_data_ptr" => Type::Ptr,
+            "raw_load_ptr" | "wasm_heap_base" | "raw_tls_lanes" | "str_data_ptr"
+            | "sn_clos_fn" | "sn_clos_env" => Type::Ptr,
             "str_from_bytes" => Type::Str,
             "raw_store_u8" | "raw_store_i32" | "raw_store_i64" | "raw_store_ptr"
             | "raw_mem_copy" | "raw_mem_fill" | "raw_init_globals" => Type::Void,
@@ -8729,6 +8909,20 @@ impl Checker<'_> {
             "zset_keys" => Type::List(Box::new(Type::Int)),
             "zset_add" | "zset_remove" | "zset_merge" | "zset_set_prune" => Type::Void,
             "zset_count" | "zset_total" | "zset_len" => Type::Int,
+            /* A5b (PRODUCTION_READY_UPGRADE): the std.set builtins.
+               set_keys with an explicit <T> is typed at the call site
+               above; the bare form is an honest error. */
+            "set_new" => Type::Ptr,
+            "set_add" => Type::Void,
+            "set_has" | "set_remove" => Type::Bool,
+            "set_len" => Type::Int,
+            "set_keys" => {
+                self.diag.error(
+                    span,
+                    "set_keys needs an explicit element type: set_keys<T>(raw)",
+                );
+                Type::List(Box::new(Type::Int))
+            }
             /* Tier-L join-semilattice builtins (SWARM RABBIT HOLE, Wave 9,
                Impl-M; W2C §1.1 Tier L; final report §8.1). lcell_merge
                mutates dst; lcell_inflate is the ONLY mutator on the L
@@ -10256,10 +10450,39 @@ impl Checker<'_> {
                 }
             }
             let ptr_compat = at == Type::Ptr && expected.is_ptr();
+            // A3 (PRODUCTION_READY_UPGRADE.md): a record value passed to
+            // an extern `ptr` parameter is the record's storage — the
+            // exact FFI shape for C struct arguments (the IR lowering
+            // already passes the record's pointer through).
+            let record_compat = *expected == Type::Ptr && matches!(at, Type::Record(_));
+            // A4: an own<T> unwraps to its handle at an extern boundary
+            // (and moving a handle into a call is a use, not a borrow).
+            let own_compat = matches!(&at, Type::Own(inner) if expected == inner.as_ref() || (*expected == Type::Ptr && inner.is_ptr()));
+            // B1 (PRODUCTION_READY_UPGRADE.md): a fixed array passes its
+            // inline storage slot to an extern `ptr` param — the byte
+            // buffers read()/write()/poll() fill.
+            let array_compat = *expected == Type::Ptr && matches!(at, Type::Array(_, _));
+            // B3: a list passes its heap object to an extern `ptr`
+            // param (the IR already marshals it — sn_proc_start's argv).
+            let list_compat = *expected == Type::Ptr && matches!(at, Type::List(_));
+            // A10: a closure value IS its runtime Clos object —
+            // passing it to an extern `ptr` is how the C callback
+            // pattern (fn ptr + user_data) crosses the boundary.
+            let fn_compat = *expected == Type::Ptr && matches!(at, Type::Fn { .. });
             let int_compat = expected.is_fixed_int() && (at == Type::Int || at.is_fixed_int());
             let lit_compat = (matches!(expr.kind, ExprKind::Int(_)) && expected.is_fixed_int())
                 || (matches!(expr.kind, ExprKind::Float(_)) && *expected == Type::Float);
-            if !expected.assignable_from(&at, &self.db.blueprints) && expected != &at && !int_compat && !lit_compat && !ptr_compat {
+            if !expected.assignable_from(&at, &self.db.blueprints)
+                && expected != &at
+                && !int_compat
+                && !lit_compat
+                && !ptr_compat
+                && !record_compat
+                && !own_compat
+                && !array_compat
+                && !list_compat
+                && !fn_compat
+            {
                 self.diag.error(
                     expr.span,
                     format!("argument {} for '{}' expected {}, got {}", i + 1, sig.name, expected, at),
@@ -10554,6 +10777,16 @@ impl Checker<'_> {
                 }
                 match m {
                     "length" => Type::Int,
+                    // A5a (PRODUCTION_READY_UPGRADE): display metrics.
+                    // width() is terminal columns (wide CJK/emoji = 2,
+                    // combining = 0); char_count() is codepoints.
+                    "width" | "char_count" | "grapheme_count" => {
+                        if !args.is_empty() {
+                            self.diag
+                                .error(span, format!("str.{m} takes no arguments"));
+                        }
+                        Type::Int
+                    }
                     "slice" => Type::Str,
                     "contains" => Type::Bool,
                     "find" => {
@@ -10716,6 +10949,23 @@ impl Checker<'_> {
                     let t = self.check_expr(e);
                     if !k.assignable_from(&t, &self.db.blueprints) {
                         self.diag.error(e.span, format!("cannot check key {t} in map<{k}, ...>"));
+                    }
+                }
+                Type::Bool
+            }
+            // A5b (PRODUCTION_READY_UPGRADE): exact removal — the
+            // primitive std.set is built on. Returns whether the key
+            // was present.
+            (Type::Map(k, _), "remove") => {
+                if args.len() != 1 {
+                    self.diag.error(span, "remove expects 1 arg");
+                    return Type::Bool;
+                }
+                if let Some(Arg::Pos(e)) = args.first() {
+                    let t = self.check_expr(e);
+                    if !k.assignable_from(&t, &self.db.blueprints) {
+                        self.diag
+                            .error(e.span, format!("cannot remove key {t} from map<{k}, ...>"));
                     }
                 }
                 Type::Bool
@@ -10930,6 +11180,9 @@ impl Checker<'_> {
                 self.diag.error(span, format!("'{c}' contract has no method '{m}'"));
                 Type::Void
             }
+            // A6 (PRODUCTION_READY_UPGRADE.md): the fixed array's
+            // length is the type's dimension.
+            (Type::Array(_, _), "length") => Type::Int,
             _ => {
                 self.diag.error(span, format!("unknown method '{name}'"));
                 Type::Void
@@ -10959,6 +11212,9 @@ impl Checker<'_> {
         };
         match (base_ty, name) {
             (Type::Str, "length") => Type::Int,
+            // A6: the fixed array's length is in the type.
+            (Type::Array(_, _), "length") => Type::Int,
+            (Type::Str, "width") | (Type::Str, "char_count") | (Type::Str, "grapheme_count") => Type::Int,
             (Type::List(_), "length") => Type::Int,
             (Type::Map(_, _), "length") => Type::Int,
             (Type::Chan(_), "open") => Type::Bool,

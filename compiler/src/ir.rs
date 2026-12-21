@@ -1243,6 +1243,16 @@ impl Cx<'_> {
                             }
                             _ => self.emit_alloca(&format!("{an} = alloca {}", llty(&t))),
                         }
+                        // A6 (PRODUCTION_READY_UPGRADE.md): a fixed array
+                        // is zero-initialized at declaration — no
+                        // uninitialized reads, ever.
+                        if let Type::Array(el, n) = &t {
+                            self.line(&format!(
+                                "store [{} x {}] zeroinitializer, ptr {an}",
+                                n,
+                                llty_packed(el)
+                            ));
+                        }
                         self.locals.insert(name.clone(), (an.clone(), t.clone()));
                         if !self.loops.is_empty() {
                             self.loop_locals.insert(name.clone());
@@ -1264,6 +1274,94 @@ impl Cx<'_> {
                         // carries the mode (home-thread tag / vault
                         // lock). Bare pool_new keeps the frozen
                         // default (sn_pool_new).
+                        // A6: the array's list-literal initializer —
+                        // element stores straight into the inline
+                        // storage (never a heap list).
+                        let mut array_lit_init = false;
+                        if let (Type::Array(el, n), ExprKind::List(els)) = (&t, &v.kind) {
+                            for (ai, e) in els.iter().enumerate() {
+                                let (ev, et) = self.expr(e);
+                                let (ev2, _) = self.coerce_narrow(ev, &et, el);
+                                // B2: packed element cells — narrow stores trunc.
+                                let pty = llty_packed(el);
+                                let p = self.t();
+                                self.line(&format!(
+                                    "{p} = getelementptr inbounds [{} x {}], ptr {an}, i64 0, i64 {ai}",
+                                    n, pty
+                                ));
+                                if pty == "i64" {
+                                    self.line(&format!("store i64 {ev2}, ptr {p}"));
+                                } else {
+                                    let tr = self.t();
+                                    self.line(&format!("{tr} = trunc i64 {ev2} to {pty}"));
+                                    self.line(&format!("store {pty} {tr}, ptr {p}"));
+                                }
+                            }
+                            array_lit_init = true;
+                        }
+                        // A6: value-copy from another array — the whole
+                        // inline storage moves as one aggregate.
+                        if array_lit_init == false {
+                            if let (Type::Array(el, n), ExprKind::Ident(srcn)) = (&t, &v.kind) {
+                                let src_slot = if let Some((an2, t2)) = self.locals.get(srcn).cloned() {
+                                    if matches!(t2, Type::Array(_, _)) { Some(an2) } else { None }
+                                } else if let Some(gt2) = self.db.globals.get(srcn) {
+                                    if matches!(gt2, Type::Array(_, _)) { Some(format!("@sn_g_{srcn}")) } else { None }
+                                } else { None };
+                                if let Some(slot) = src_slot {
+                                    let pty = llty_packed(el);
+                                    let val = self.t();
+                                    self.line(&format!(
+                                        "{val} = load [{} x {}], ptr {slot}",
+                                        n, pty
+                                    ));
+                                    self.line(&format!(
+                                        "store [{} x {}] {val}, ptr {an}",
+                                        n, pty
+                                    ));
+                                    array_lit_init = true;
+                                }
+                            }
+                        }
+                        // A11 (PRODUCTION_READY_UPGRADE.md): own<T>
+                        // AUTO-RELEASE — the `fn drop()` blueprint
+                        // convention. The new own binding gets a defer
+                        // whose closure captures the binding's ALLOCA
+                        // ADDRESS; at exit: load, null-check, call the
+                        // blueprint's drop method, re-null. Moves null
+                        // the source (see the general init store), so a
+                        // moved-from binding's defer is a no-op — the
+                        // destination pushed its own. Idempotent by
+                        // construction. No new syntax: `fn drop()` is a
+                        // naming convention, exactly like `create`.
+                        if let Type::Own(inner) = &t {
+                            if let Type::Blueprint(bp) = inner.as_ref() {
+                                let drop_key = format!("{bp}::drop");
+                                if let Some(ds) = self.db.funcs.get(&drop_key).cloned() {
+                                    let dsym = ds.llvm.clone();
+                                    static OWNDROP_SEQ: std::sync::atomic::AtomicUsize =
+                                        std::sync::atomic::AtomicUsize::new(0);
+                                    let seq = OWNDROP_SEQ.fetch_add(
+                                        1,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    let fname = format!("sn_owndrop_{seq}");
+                                    let env = self.t();
+                                    self.line(&format!("{env} = call ptr @sn_alloc(i64 8)"));
+                                    self.line(&format!("store ptr {an}, ptr {env}"));
+                                    let buf = format!(
+                                        "define private void @{}(ptr %env) {{\nentry:\n  %addrp = getelementptr i8, ptr %env, i64 0\n  %addr = load ptr, ptr %addrp\n  %val = load ptr, ptr %addr\n  %isnull = icmp eq ptr %val, null\n  br i1 %isnull, label %odone, label %odrop\nodrop:\n  call void @{}(ptr %val)\n  store ptr null, ptr %addr\n  ret void\nodone:\n  ret void\n}}\n",
+                                        fname, dsym
+                                    );
+                                    self.extra_fns.push(buf);
+                                    let clos = self.t();
+                                    self.line(&format!(
+                                        "{clos} = call ptr @sn_clos_new(ptr @{fname}, ptr {env})"
+                                    ));
+                                    self.line(&format!("call void @sn_defer_push(ptr {clos}, i64 0)"));
+                                }
+                            }
+                        }
                         let annotated_pool_init = matches!(t, Type::Pool(_))
                             && *mode != crate::ast::PoolMode::Frozen
                             && matches!(&v.kind, ExprKind::Call { callee, .. }
@@ -1285,6 +1383,10 @@ impl Cx<'_> {
                                 "{r} = call ptr @sn_pool_new_mode(i64 {kind}, i64 {size}, i64 {mode_int})"
                             ));
                             self.line(&format!("store ptr {r}, ptr {an}"));
+                        } else if array_lit_init {
+                            // A6: elements were stored above — the general
+                            // initializer path must not run (it would
+                            // build a heap list and mis-store it).
                         } else {
                         // SWARM RABBIT HOLE — Wave 8 (Impl-I), DIFF-1
                         // Rule 1b / W2A §1.3: the pinned-lane feed. When
@@ -1311,6 +1413,24 @@ impl Cx<'_> {
                         } else {
                             let (vr, _) = self.coerce(vr, &vt, &t);
                             self.line(&format!("store {} {vr}, ptr {an}", llty(&t)));
+                            // A11: MOVE-NULLING at the DECL general init —
+                            // `own<Handle> b = a` copies the ownership;
+                            // the source `a` is nulled so its scope-exit
+                            // defer is a no-op (the destination pushed
+                            // its own). Mirrors the Assign-arm nulling.
+                            if matches!(t, Type::Own(_)) {
+                                if let ExprKind::Ident(srcn) = &v.kind {
+                                    if let Some((src_an, src_t)) = self.locals.get(srcn).cloned() {
+                                        if matches!(src_t, Type::Own(_)) {
+                                            if llty(&src_t) == "ptr" {
+                                                self.line(&format!("store ptr null, ptr {src_an}"));
+                                            } else {
+                                                self.line(&format!("store {} 0, ptr {src_an}", llty(&src_t)));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         } // (the DIFF-4 annotated-pool init's else arm)
                     } else if matches!(t, Type::Record(_)) {
@@ -1329,6 +1449,10 @@ impl Cx<'_> {
                         self.line(&format!("store double 0.0, ptr {an}"));
                     } else if matches!(t, Type::Tuple(_)) {
                         self.line(&format!("store {} zeroinitializer, ptr {an}", llty(&t)));
+                    } else if let Type::Array(_, _) = t {
+                        // A6: already zero-initialized inline above —
+                        // an i64 store here would clobber the first
+                        // element's slot bytes.
                     } else {
                         self.line(&format!("store i64 0, ptr {an}"));
                     }
@@ -1434,6 +1558,24 @@ impl Cx<'_> {
                             self.arith_op(assign_bin(*op), cur, vr, &lt)
                         };
                         self.line(&format!("store {} {src}, ptr {an}", llty(&lt)));
+                        // A11: MOVE-NULLING — when the value came from
+                        // an own-typed binding, the copy that just
+                        // landed is THE ownership; the source's alloca
+                        // is nulled so its scope-exit defer skips (the
+                        // classic move-out nulls the moved-from slot).
+                        if matches!(lt, Type::Own(_)) {
+                            if let ExprKind::Ident(srcn) = &value.kind {
+                                if let Some((src_an, src_t)) = self.locals.get(srcn).cloned() {
+                                    if matches!(src_t, Type::Own(_)) {
+                                        if llty(&src_t) == "ptr" {
+                                            self.line(&format!("store ptr null, ptr {src_an}"));
+                                        } else {
+                                            self.line(&format!("store {} 0, ptr {src_an}", llty(&src_t)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if an.starts_with("@sn_g_") && llty(&lt) == "ptr" {
                             self.line(&format!("call void @sn_gc_register_global(ptr {src})"));
                         }
@@ -1453,6 +1595,38 @@ impl Cx<'_> {
                                 let kb = self.as_bits(i, &k);
                                 let vb = self.as_bits(vr, &v);
                                 self.line(&format!("call void @sn_map_set(ptr {b}, i64 {kb}, i64 {vb})"));
+                            }
+                            // A6/B2: bounds-checked element store into
+                            // the PACKED inline cell — the i64-resident
+                            // value truncates down for narrow elements.
+                            Type::Array(el, n) => {
+                                let ok = self.t();
+                                let l_ok = self.l("abok");
+                                let l_bad = self.l("aboob");
+                                self.line(&format!("{ok} = icmp ult i64 {i}, {n}"));
+                                self.line(&format!("br i1 {ok}, label %{l_ok}, label %{l_bad}"));
+                                self.raw(&format!("{l_bad}:"));
+                                self.panic_msg("index out of bounds (fixed array)");
+                                self.raw(&format!("br label %{l_ok}"));
+                                self.raw(&format!("{l_ok}:"));
+                                let pty = llty_packed(&el);
+                                let p = self.t();
+                                self.line(&format!(
+                                    "{p} = getelementptr inbounds [{} x {}], ptr {b}, i64 0, i64 {i}",
+                                    n, pty
+                                ));
+                                if el.is_ptr() {
+                                    self.line(&format!("store ptr {vr}, ptr {p}"));
+                                } else {
+                                    let (src2, _) = self.coerce_narrow(vr, &vt, &el);
+                                    if pty == "i64" {
+                                        self.line(&format!("store i64 {src2}, ptr {p}"));
+                                    } else {
+                                        let tr = self.t();
+                                        self.line(&format!("{tr} = trunc i64 {src2} to {pty}"));
+                                        self.line(&format!("store {pty} {tr}, ptr {p}"));
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -2468,7 +2642,11 @@ impl Cx<'_> {
     /// Record the frame's defer-stack mark at function entry (only when
     /// the body actually contains a defer/errdefer).
     fn setup_defer_mark(&mut self, body: &[Stmt]) {
-        if Self::stmts_have_defer(body) {
+        let owndrop = self
+            .db
+            .fns_with_owndrop
+            .contains(&self.fn_key);
+        if owndrop || Self::stmts_have_defer(body) {
             // A unique temp name, never `%v_<param>`: a hardcoded
             // `%v_dmark` collided with a user parameter literally named
             // `dmark` ("multiple definition of local value 'v_dmark'").
@@ -2707,13 +2885,26 @@ impl Cx<'_> {
             }
             ExprKind::Ident(n) => {
                 if let Some((an, t)) = self.locals.get(n).cloned() {
-                    if matches!(t, Type::Record(_)) {
+                    // A6: a fixed array passes its inline storage slot
+                    // (like a record) — indexing/assignment gep into it.
+                    if matches!(t, Type::Record(_) | Type::Array(_, _)) {
                         return (an, t);
                     }
                     let v = self.t();
                     self.line(&format!("{v} = load {}, ptr {an}", llty(&t)));
                     let want = self.lookup_ty(e);
-                    if want != t && want != Type::Int && (t.is_fixed_int() || t == Type::Int || matches!(t, Type::Optional(_))) {
+                    // A8 (fixes GAPS 3.11's IR half): two instances of
+                    // one generic blueprint share the template body's
+                    // expr spans, so expr_ty's want can be the OTHER
+                    // instance's type (Set<str> contaminating Set<int>'s
+                    // key). The LOCAL's alloca decides representation —
+                    // a ptr-ness disagreement is contamination, so the
+                    // local wins and no cross-family coercion runs.
+                    let want_ptrish = want.is_ptr() || matches!(want, Type::Optional(_));
+                    let t_ptrish = t.is_ptr() || matches!(t, Type::Optional(_));
+                    if want_ptrish != t_ptrish {
+                        (v, t)
+                    } else if want != t && want != Type::Int && (t.is_fixed_int() || t == Type::Int || matches!(t, Type::Optional(_))) {
                         let (v, wt) = self.coerce_narrow(v, &t, &want);
                         (v, wt)
                     } else if matches!((&t, &want), (Type::Optional(_), _)) && t != want {
@@ -2736,8 +2927,12 @@ impl Cx<'_> {
                     })
                 } else if self.db.blueprints.contains_key(n) {
                     (n.clone(), Type::Blueprint(n.clone()))
+                } else if let Some(v) = self.db.extern_consts.get(n).cloned() {
+                    // A3 (PRODUCTION_READY_UPGRADE.md): extern consts fold
+                    // to their literal — no storage, no init order.
+                    (format!("{v}"), Type::Int)
                 } else if let Some(t) = self.db.globals.get(n).cloned() {
-                    if matches!(t, Type::Record(_)) {
+                    if matches!(t, Type::Record(_) | Type::Array(_, _)) {
                         (format!("@sn_g_{n}"), t)
                     } else {
                         let v = self.t();
@@ -2791,6 +2986,41 @@ impl Cx<'_> {
                 let (b, bt) = self.expr(base);
                 let (i, _) = self.expr(index);
                 match bt {
+                    // A6 (PRODUCTION_READY_UPGRADE.md): the fixed array —
+                    // bounds-checked inline gep; the oob edge is the
+                    // fail-fast convention (sn_panic).
+                    Type::Array(el, n) => {
+                        let ok = self.t();
+                        let l_ok = self.l("abok");
+                        let l_bad = self.l("aboob");
+                        self.line(&format!("{ok} = icmp ult i64 {i}, {n}"));
+                        self.line(&format!("br i1 {ok}, label %{l_ok}, label %{l_bad}"));
+                        self.raw(&format!("{l_bad}:"));
+                        self.panic_msg("index out of bounds (fixed array)");
+                        self.raw(&format!("br label %{l_ok}"));
+                        self.raw(&format!("{l_ok}:"));
+                        // B2: elements are PACKED ([N x i8/i16/i32/i64]) —
+                        // load the packed cell, extend to the i64-resident
+                        // in-language form.
+                        let pty = llty_packed(&el);
+                        let p = self.t();
+                        self.line(&format!(
+                            "{p} = getelementptr inbounds [{} x {}], ptr {b}, i64 0, i64 {i}",
+                            n, pty
+                        ));
+                        if el.is_ptr() {
+                            let r = self.t();
+                            self.line(&format!("{r} = load ptr, ptr {p}"));
+                            return (r, *el);
+                        }
+                        let raw = self.t();
+                        self.line(&format!("{raw} = load {pty}, ptr {p}"));
+                        let ext = packed_extend(&raw, &pty, &el);
+                        let r = if ext == raw { raw } else { let t = self.t(); self.line(&format!("{t} = {ext}")); t };
+                        let want = self.lookup_ty(e);
+                        let (r2, wt) = self.coerce_narrow(r, &el, &want);
+                        (r2, wt)
+                    }
                     Type::List(el) => {
                         let r = self.t();
                         if el.is_ptr() || matches!(*el, Type::Optional(_)) {
@@ -3429,6 +3659,17 @@ impl Cx<'_> {
     /// literals (typically 0, meaning NULL) are cast.
     fn as_ptr(&mut self, v: String, t: Type) -> String {
         match t {
+            // A10: a closure value IS its Clos object pointer — pass
+            // through (sn_clos_fn / sn_clos_env take it directly).
+            Type::Fn { .. } => v,
+            // A4 (PRODUCTION_READY_UPGRADE.md): an own<T> carries T's
+            // representation — an own<ptr> passes its handle through;
+            // an own<int> converts like an integer address.
+            Type::Own(inner) => self.as_ptr(v, inner.as_ref().clone()),
+            // B1 (PRODUCTION_READY_UPGRADE.md): a fixed array passes its
+            // inline storage slot (like a record) — the byte buffers
+            // read()/write() fill.
+            Type::Array(_, _) => v,
             Type::Ptr | Type::List(_) | Type::Map(_, _) | Type::Blueprint(_)
             | Type::Record(_) | Type::Contract(_) | Type::Any | Type::Optional(_)
             | Type::Ref(_) | Type::Chan(_) | Type::Json | Type::Named(_)
@@ -3448,6 +3689,26 @@ impl Cx<'_> {
     }
 
     /// Call an `extern` C symbol, marshalling SN values to the C ABI.
+    /// A2: narrow an i64-resident argument into its C ABI width for an
+    /// extern call (`i32`/`i16`/`i8` for the signed/unsigned/bool/byte
+    /// families). Wide types pass through untouched.
+    fn ffi_arg_narrow(&mut self, v: &str, want: &Type) -> String {
+        let w = match want {
+            Type::I32 | Type::U32 => Some("i32"),
+            Type::I16 | Type::U16 => Some("i16"),
+            Type::I8 | Type::U8 | Type::Bool | Type::Byte => Some("i8"),
+            _ => None,
+        };
+        match w {
+            Some(w) => {
+                let p = self.t();
+                self.line(&format!("{p} = trunc i64 {v} to {w}"));
+                p
+            }
+            None => v.to_string(),
+        }
+    }
+
     fn ffi_call(&mut self, sig: &FuncSig, vs: &[(String, Type)]) -> (String, Type) {
         let mut argv = Vec::new();
         for (i, (v, t)) in vs.iter().enumerate() {
@@ -3497,6 +3758,11 @@ impl Cx<'_> {
                         format!("double {v2}")
                     } else {
                         let (v2, _) = self.coerce_narrow(v.clone(), t, &want_ty);
+                        // A2 (PRODUCTION_READY_UPGRADE): narrow C params take
+                        // their C width, but in-language narrow ints live in
+                        // i64 registers — truncate on the way out so the
+                        // module never hands C an i64 register typed `i32`.
+                        let v2 = self.ffi_arg_narrow(&v2, &want_ty);
                         format!("{} {v2}", ffi_param_ty(&want_ty))
                     }
                 }
@@ -3513,6 +3779,25 @@ impl Cx<'_> {
             sig.llvm,
             argv.join(", ")
         ));
+        // A2 (PRODUCTION_READY_UPGRADE): narrow C returns arrive in their
+        // C ABI width — C `int` is i32, `_Bool`/`byte` are i8 — and the
+        // callee only defines those bits. Extend into the in-language i64
+        // representation so a C `-1` reads as -1, not 4294967295 (the bug
+        // that forced doshvibe's 1001+ sentinel workaround). `int`/`u64`
+        // externs stay i64: the runtime's sn_* ABI is int64_t.
+        let r = match &sig.ret {
+            Type::I32 | Type::I16 | Type::I8 => {
+                let e = self.t();
+                self.line(&format!("{e} = sext {rty} {r} to i64"));
+                e
+            }
+            Type::U32 | Type::U16 | Type::U8 | Type::Byte | Type::Bool => {
+                let e = self.t();
+                self.line(&format!("{e} = zext {rty} {r} to i64"));
+                e
+            }
+            _ => r,
+        };
         // A C function returning `char *` hands back a raw string; adopt it
         // into the SN heap so the value is refcounted like any other.
         if sig.ret == Type::Str {
@@ -3532,10 +3817,46 @@ impl Cx<'_> {
                 if let Some(gt) = self.db.globals.get(nm).cloned() {
                     return (format!("@sn_g_{nm}"), gt);
                 }
+                // A3 (PRODUCTION_READY_UPGRADE.md): extern consts fold
+                // to their literal — no storage, no init order.
+                if let Some(v) = self.db.extern_consts.get(nm) {
+                    return (format!("{v}"), Type::Int);
+                }
             }
             ExprKind::Index { base, index } => {
                 let (b, bt) = self.expr(base);
                 let (i, _) = self.expr(index);
+                // A6 (PRODUCTION_READY_UPGRADE.md): the fixed array —
+                // bounds-checked, inline gep. The oob edge is the
+                // fail-fast convention (sn_panic), the same contract as
+                // the list elem runtime check.
+                if let Type::Array(el, n) = bt {
+                    let ok = self.t();
+                    let l_ok = self.l("abok");
+                    let l_bad = self.l("aboob");
+                    self.line(&format!("{ok} = icmp ult i64 {i}, {n}"));
+                    self.line(&format!("br i1 {ok}, label %{l_ok}, label %{l_bad}"));
+                    self.raw(&format!("{l_bad}:"));
+                    self.panic_msg("index out of bounds (fixed array)");
+                    self.raw(&format!("br label %{l_ok}"));
+                    self.raw(&format!("{l_ok}:"));
+                    let p = self.t();
+                    self.line(&format!(
+                        "{p} = getelementptr inbounds [{} x {}], ptr {b}, i64 0, i64 {i}",
+                        n,
+                        llty(&el)
+                    ));
+                    if llty(&el) == "ptr" {
+                        let r = self.t();
+                        self.line(&format!("{r} = load ptr, ptr {p}"));
+                        return (r, *el);
+                    }
+                    let r = self.t();
+                    self.line(&format!("{r} = load {}, ptr {p}", llty(&el)));
+                    let want = self.lookup_ty(e);
+                    let (r, wt) = self.coerce_narrow(r, &el, &want);
+                    return (r, wt);
+                }
                 if let Type::List(elem) = bt {
                     let r = self.t();
                     self.line(&format!("{r} = call ptr @sn_list_elem_addr(ptr {b}, i64 {i})"));
@@ -4522,6 +4843,16 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call ptr @sn_str_cstr(ptr {s})"));
                 (r, Type::Ptr)
             }
+            // A10 (PRODUCTION_READY_UPGRADE.md): the closure halves —
+            // fn slot (the C-ABI callback) and env (the user_data).
+            "sn_clos_fn" | "sn_clos_env" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let fnm = if n == "sn_clos_fn" { "sn_clos_fn" } else { "sn_clos_env" };
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @{fnm}(ptr {p})"));
+                (r, Type::Ptr)
+            }
             "str_from_bytes" => {
                 let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
                 let base = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
@@ -5000,6 +5331,54 @@ impl Cx<'_> {
                 let r = self.t();
                 self.line(&format!("{r} = call ptr @sn_zset_keys(ptr {p})"));
                 (r, Type::List(Box::new(Type::Int)))
+            }
+/* A5b (PRODUCTION_READY_UPGRADE): the std.set builtins — the map
+               table with a unit value; the typed surface is stdlib
+               set.sn's Set<T>. */
+            "set_new" => {
+                let kk = vs.first().map(|x| x.0.clone()).unwrap_or("0".into());
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_set_new(i64 {kk})"));
+                (r, Type::Ptr)
+            }
+            "set_add" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let key = vs.get(1).cloned().unwrap_or(("0".into(), Type::Int));
+                let kb = self.as_bits(key.0, &key.1);
+                self.line(&format!("call void @sn_set_add(ptr {p}, i64 {kb})"));
+                ("0".into(), Type::Void)
+            }
+            "set_has" | "set_remove" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let key = vs.get(1).cloned().unwrap_or(("0".into(), Type::Int));
+                let kb = self.as_bits(key.0, &key.1);
+                let fnm = if n == "set_has" { "sn_set_has" } else { "sn_set_remove" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{fnm}(ptr {p}, i64 {kb})"));
+                (r, Type::Bool)
+            }
+            "set_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_set_len(ptr {p})"));
+                (r, Type::Int)
+            }
+            "set_keys" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_set_keys(ptr {p})"));
+                // The element type rides the explicit <T> (checker's
+                // pool_new precedent); the value is a list object ptr.
+                let elem = if type_args.is_empty() {
+                    Type::Int
+                } else {
+                    resolve_type_ast(&type_args[0], self.db)
+                };
+                (r, Type::List(Box::new(elem)))
             }
             "zset_set_prune" => {
                 let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
@@ -5940,6 +6319,25 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call i64 @sn_str_len(ptr {b})"));
                 (r, Type::Int)
             }
+            // A5a (PRODUCTION_READY_UPGRADE): display metrics — terminal
+            // columns (wcwidth table in the runtime) and codepoint count.
+            (Type::Str, "width") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_str_width(ptr {b})"));
+                (r, Type::Int)
+            }
+            (Type::Str, "char_count") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_str_char_count(ptr {b})"));
+                (r, Type::Int)
+            }
+            // A7 (PRODUCTION_READY_UPGRADE.md): user-perceived
+            // characters — clusters, not codepoints.
+            (Type::Str, "grapheme_count") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_str_grapheme_count(ptr {b})"));
+                (r, Type::Int)
+            }
             (Type::Str, "slice") => {
                 let r = self.t();
                 self.line(&format!(
@@ -6033,6 +6431,8 @@ impl Cx<'_> {
                 self.line(&format!("call void @sn_list_clear(ptr {b})"));
                 ("0".into(), Type::Void)
             }
+            // A6: the fixed array's length is the type's dimension.
+            (Type::Array(_, n), "length") => (format!("{n}"), Type::Int),
             (Type::List(_), "length") | (Type::Map(_, _), "length") => {
                 let r = self.t();
                 let fnm = if matches!(base_ty, Type::List(_)) {
@@ -6058,6 +6458,26 @@ impl Cx<'_> {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_map_has(ptr {b}, i64 {kb})"));
                 (r, Type::Bool)
+            }
+            // A5b: exact removal (backward-shift hash delete in the
+            // runtime, ARC-aware for owned keys/values).
+            (Type::Map(_, _), "remove") => {
+                let kb = self.as_bits(vs[0].0.clone(), &vs[0].1);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_map_remove(ptr {b}, i64 {kb})"));
+                (r, Type::Bool)
+            }
+            // Pre-existing checker/IR asymmetry fix: the checker has
+            // accepted map.insert(k, v) since the E0801 insert-twin arm,
+            // but no lowering existed — the call silently fell through
+            // to the method-call default ("0", Void), a silent no-op.
+            // Index assignment (m[k] = v) always worked; this makes the
+            // method form honest.
+            (Type::Map(_, _), "insert") => {
+                let kb = self.as_bits(vs[0].0.clone(), &vs[0].1);
+                let vb = self.as_bits(vs[1].0.clone(), &vs[1].1);
+                self.line(&format!("call void @sn_map_set(ptr {b}, i64 {kb}, i64 {vb})"));
+                ("0".into(), Type::Void)
             }
             (Type::Chan(_), "send") => {
                 let bits = self.as_bits(vs[0].0.clone(), &vs[0].1);
@@ -7519,8 +7939,37 @@ fn link_arg_label(args: &[Arg], k: usize) -> String {
     }
 }
 
+/// B2 (PRODUCTION_READY_UPGRADE.md): the PACKED representation for a
+/// fixed array's inline elements — `byte b[8]` really is `[8 x i8]` at
+/// the ABI (FFI byte buffers), unlike locals where narrow ints live
+/// i64-resident. Loads extend to the in-language i64 form; stores
+/// truncate down — the boundaries are explicit and checked.
+fn llty_packed(t: &Type) -> String {
+    match t {
+        Type::I8 | Type::U8 | Type::Byte | Type::Bool => "i8".into(),
+        Type::I16 | Type::U16 => "i16".into(),
+        Type::I32 | Type::U32 => "i32".into(),
+        _ => llty(t),
+    }
+}
+
+/// Extend a packed-array load to the in-language i64 form (narrow ints
+/// are i64-resident: signed narrow sext, unsigned narrow zext).
+fn packed_extend(cmp: &str, pty: &str, t: &Type) -> String {
+    match t {
+        Type::I8 | Type::I16 | Type::I32 => format!("sext {pty} {cmp} to i64"),
+        Type::U8 | Type::Byte | Type::U16 | Type::U32 => format!("zext {pty} {cmp} to i64"),
+        _ => cmp.to_string(),
+    }
+}
+
 fn llty(t: &Type) -> String {
     match t {
+        // A4 (PRODUCTION_READY_UPGRADE.md): an own<T> has the inner
+        // type's representation — the ownership is a compile-time
+        // discipline, not a runtime wrapper.
+        Type::Own(inner) => llty(inner),
+        Type::Array(el, n) => format!("[{n} x {}]", llty_packed(el)),
         Type::Record(_) => "ptr".into(),
         Type::Named(n) if n == "future" => "ptr".into(),
         Type::Float => "double".into(),
@@ -7579,6 +8028,16 @@ fn walk_stmt(s: &Stmt, out: &mut Vec<String>) {
         Stmt::Assign { target, value, .. } => {
             walk_expr(target, out);
             walk_expr(value, out);
+        }
+        // Fixed (2026-12-21, found by the A10 callback work): RETURN
+        // was never walked, so an identifier used only in a lambda's
+        // `return expr` was never captured — its raw name leaked into
+        // the lambda body (invalid IR). Every other value-bearing
+        // statement shape was covered but this one.
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                walk_expr(v, out);
+            }
         }
         Stmt::If {
             cond,

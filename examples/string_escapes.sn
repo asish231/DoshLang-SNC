@@ -1,0 +1,29 @@
+// A1 — string escapes (PRODUCTION_READY_UPGRADE.md): \xHH byte escapes
+// (0x00..=0x7F, Rust semantics — the range ANSI control codes live in) and
+// \u{XXXX} Unicode scalars (surrogates and >U+10FFFF rejected at lex time).
+// This is what makes terminal/ANSI output writable in SNlang itself —
+// the first row of the term.c replacement.
+
+fn main() {
+    // ANSI SGR red + reset, written in-language (no C shim, no chr() helper):
+    str red_on = "\x1b[31m"
+    str red_off = "\x1b[0m"
+    print(red_on.length())        // 5: ESC [ 3 1 m
+    print(red_off.length())       // 4: ESC [ 0 m
+
+    // Unicode scalars by codepoint:
+    str euro = "\u{20AC}"
+    print(euro.length())          // 3 UTF-8 bytes
+    print(euro == "€")            // same string
+
+    // Astral plane:
+    str grin = "\u{1F600}"
+    print(grin.length())          // 4 UTF-8 bytes
+
+    // Combining with ordinary characters:
+    str combined = "a\x1bb\u{1F600}c"
+    print(combined.length())      // 1 + 1 + 1 + 4 + 1 = 8
+
+    // The classic usage this unlocks — colored output, zero C:
+    print("\x1b[32mok\x1b[0m string_escapes ran")
+}

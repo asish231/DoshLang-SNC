@@ -1,0 +1,209 @@
+// std.term — the terminal, in SNlang (B2, PRODUCTION_READY_UPGRADE.md).
+//
+// This is the module doshvibe's 1,738-line native/term.c exists for:
+// raw mode, terminal size, non-blocking key decode with the 30ms Esc
+// window, ANSI helpers. Everything here is SNlang over std.sys's libc
+// declarations — the decoder, the buffers (fixed arrays), the ANSI
+// strings (escapes) are compiler-checked code, not C.
+//
+//   use std.term
+//   Termios saved = raw_on()
+//   defer { raw_off(saved) }
+//   int rows = 0
+//   int cols = 0
+//   rows, cols = size()
+//   str k = read_key(50)      // "" on timeout; "\x1b[A" = Up
+//   alt_on()
+//   emit("\x1b[2J")           // clear
+//   cursor(1, 1)
+//   print_at(row, col, "hello")
+//   alt_off()
+
+use std.sys
+
+// ---- raw mode -------------------------------------------------------------
+
+// Enter raw mode; returns the SAVED state to hand to raw_off later.
+// Zeroed struct = the "not a tty" answer (raw_off on it is a no-op).
+fn raw_on() -> Termios {
+    Termios t
+    memset(t, 0, 72)
+    Termios saved
+    memset(saved, 0, 72)
+    if (tcgetattr(0, t) != 0) {
+        return saved
+    }
+    saved = t
+    cfmakeraw(t)
+    if (tcsetattr(0, TCSANOW, t) != 0) {
+        return saved
+    }
+    return saved
+}
+
+// Restore the saved state (the defer pattern in the header).
+fn raw_off(Termios saved) {
+    if (saved.c_iflag == 0 && saved.c_oflag == 0 && saved.c_lflag == 0) {
+        return
+    }
+    tcsetattr(0, TCSANOW, saved)
+}
+
+// ---- geometry -------------------------------------------------------------
+
+// The terminal size in rows, cols — (24, 80) when not a tty.
+fn size() -> (int, int) {
+    Winsize ws
+    memset(ws, 0, 8)
+    if (ioctl(0, TIOCGWINSZ, ws) != 0 || ws.ws_row == 0) {
+        return (24, 80)
+    }
+    return (ws.ws_row, ws.ws_col)
+}
+
+// ---- readiness + bytes ----------------------------------------------------
+
+// Is fd readable within timeout_ms? (poll — fd-agnostic: tty, pipe, file)
+fn ready(int fd, int timeout_ms) -> bool {
+    PollFd p
+    memset(p, 0, 8)
+    p.fd = cast(fd, i32)
+    p.events = cast(POLLIN, i16)
+    int r = poll(p, 1, timeout_ms)
+    return r > 0 && (p.revents & cast(POLLIN, i16)) != 0
+}
+
+// One byte, or -1 on timeout/EOF/error.
+fn read_byte_timeout(int timeout_ms) -> int {
+    if (!ready(0, timeout_ms)) {
+        return -1
+    }
+    byte buf[1]
+    int n = read(0, buf, 1)
+    if (n != 1) {
+        return -1
+    }
+    return cast(buf[0], int)
+}
+
+// ---- the key decoder ------------------------------------------------------
+
+// The whole window contract from term.c, in .sn: 27 alone within 30ms is
+// Esc; 27 '[' ... is a CSI sequence (arrows, Home/End, SGR mouse ending
+// 'M' + two bytes, bracketed paste ending '~'); 27 'O' is an SS3
+// function key; a lead byte >= 0xC0 collects its UTF-8 continuations;
+// everything else is a single-char key. Returns "" on timeout.
+fn read_key(int timeout_ms) -> str {
+    byte seq[24]
+    int n = 0
+    int b = read_byte_timeout(timeout_ms)
+    if (b < 0) {
+        return ""
+    }
+    seq[0] = cast(b, byte)
+    n = 1
+
+    if (b == 27) {
+        // The Esc window: 30ms to see whether more follows.
+        int b2 = read_byte_timeout(30)
+        if (b2 == 91) {          // '[' — CSI
+            seq[1] = cast(b2, byte)
+            n = 2
+            // Parameters until a final byte 0x40..0x7E.
+            while (n < 22) {
+                int c = read_byte_timeout(10)
+                if (c < 0) { stop }
+                seq[n] = cast(c, byte)
+                n = n + 1
+                if (c == 77) {            // 'M': SGR mouse payload
+                    int m1 = read_byte_timeout(10)
+                    int m2 = read_byte_timeout(10)
+                    if (m1 >= 0 && n < 22) {
+                        seq[n] = cast(m1, byte)
+                        n = n + 1
+                    }
+                    if (m2 >= 0 && n < 22) {
+                        seq[n] = cast(m2, byte)
+                        n = n + 1
+                    }
+                    stop
+                }
+                if (c >= 64) { stop }     // final byte
+            }
+        } else if (b2 == 79) {  // 'O' — SS3 function key
+            seq[1] = cast(b2, byte)
+            n = 2
+            int f = read_byte_timeout(10)
+            if (f >= 0 && n < 22) {
+                seq[n] = cast(f, byte)
+                n = n + 1
+            }
+        } else if (b2 >= 0) {   // a real Esc then another key: report Esc
+            return "\x1b"
+        }
+        return str_from_bytes(seq, n)
+    }
+
+    if (b >= 192) {             // UTF-8 lead: collect continuations.
+        while (n < 8) {
+            int c = read_byte_timeout(1)
+            if (c < 128 || c > 191) { stop }
+            seq[n] = cast(c, byte)
+            n = n + 1
+        }
+        return str_from_bytes(seq, n)
+    }
+
+    return str_from_bytes(seq, n)
+}
+
+// Convenience decoders over the raw sequence.
+fn key_up(str k) -> bool { return k == "\x1b[A" }
+fn key_down(str k) -> bool { return k == "\x1b[B" }
+fn key_right(str k) -> bool { return k == "\x1b[C" }
+fn key_left(str k) -> bool { return k == "\x1b[D" }
+fn key_esc(str k) -> bool { return k == "\x1b" }
+fn key_enter(str k) -> bool { return k == "\n" || k == "\r" }
+
+// ---- ANSI output ----------------------------------------------------------
+
+// Unbuffered write to stdout (control sequences must not sit in stdio).
+fn emit(str s) {
+    write(1, str_data_ptr(s), s.length())
+}
+
+fn alt_on() { emit("\x1b[?1049h") }
+fn alt_off() { emit("\x1b[?1049l") }
+fn cursor_show() { emit("\x1b[?25h") }
+fn cursor_hide() { emit("\x1b[?25l") }
+fn clear() { emit("\x1b[2J\x1b[H") }
+
+fn cursor(int row, int col) {
+    emit("\x1b[" + int_str(row) + ";" + int_str(col) + "H")
+}
+
+// Draw at a 1-based row/col. SGR red for the demo palette.
+fn print_at(int row, int col, str s) {
+    cursor(row, col)
+    emit(s)
+}
+
+fn int_str(int v) -> str {
+    if (v == 0) { return "0" }
+    str out = ""
+    if (v < 0) {
+        return "-" + int_str(0 - v)
+    }
+    while (v > 0) {
+        int d = v % 10
+        out = chr_byte(48 + d) + out
+        v = v / 10
+    }
+    return out
+}
+
+fn chr_byte(int b) -> str {
+    byte one[1]
+    one[0] = cast(b, byte)
+    return str_from_bytes(one, 1)
+}

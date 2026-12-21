@@ -1,0 +1,140 @@
+// std.set — Set<T>: ONE generic typed hash set (A8, PRODUCTION_READY_UPGRADE.md).
+//
+// The carrier is the runtime's map table with a unit value — the shape
+// CPython's set uses (a dict whose values are all 1). Reuse, not
+// duplication: one proven hash table (backward-shift delete, ARC-owned
+// keys, KIND guard) serves both. The set ALGEBRA is real SNlang policy:
+// union / intersect / difference / subset / copy are written here and
+// checked by the compiler, not hand-rolled C.
+//
+// This became possible with the checker fix (GAPS 3.11, closed
+// 2026-12-21): instantiate_blueprint now substitutes method bodies
+// exactly like generic functions always did, so a generic blueprint's
+// own T stays honest inside its methods.
+//
+//   use std.set
+//
+//   Set<int> seen = new_set<int>()
+//   seen.add(10)
+//   seen.add(10)                 // idempotent
+//   print(seen.has(10))          // true
+//   print(seen.remove(10))       // true (exact removal)
+//   Set<int> u = a.union_with(b) // pure: returns a new Set
+//
+// Key kinds: `new_set<T>()` for int-like keys (kind 0),
+// `new_str_set<T>()` for str keys (kind 1: ARC-owned).
+
+blueprint Set<T> {
+    ptr raw
+    int kind
+
+    fn add(T key) {
+        set_add(self.raw, key)
+    }
+
+    fn has(T key) -> bool {
+        return set_has(self.raw, key)
+    }
+
+    fn remove(T key) -> bool {
+        return set_remove(self.raw, key)
+    }
+
+    fn len() -> int {
+        return set_len(self.raw)
+    }
+
+    fn keys() -> list<T> {
+        return set_keys<T>(self.raw)
+    }
+
+    fn copy() -> Set<T> {
+        new Set<T> out()
+        out.raw = set_new(self.kind)
+        out.kind = self.kind
+        list<T> ks = self.keys()
+        int i = 0
+        while (i < ks.length()) {
+            out.add(ks[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    fn union_with(Set<T> other) -> Set<T> {
+        new Set<T> out()
+        out.raw = set_new(self.kind)
+        out.kind = self.kind
+        list<T> ks = self.keys()
+        int i = 0
+        while (i < ks.length()) {
+            out.add(ks[i])
+            i = i + 1
+        }
+        list<T> ko = other.keys()
+        i = 0
+        while (i < ko.length()) {
+            out.add(ko[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    fn intersect_with(Set<T> other) -> Set<T> {
+        new Set<T> out()
+        out.raw = set_new(self.kind)
+        out.kind = self.kind
+        list<T> ks = self.keys()
+        int i = 0
+        while (i < ks.length()) {
+            if (other.has(ks[i])) {
+                out.add(ks[i])
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    fn diff_from(Set<T> other) -> Set<T> {
+        new Set<T> out()
+        out.raw = set_new(self.kind)
+        out.kind = self.kind
+        list<T> ks = self.keys()
+        int i = 0
+        while (i < ks.length()) {
+            if (!other.has(ks[i])) {
+                out.add(ks[i])
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    fn subset_of(Set<T> other) -> bool {
+        list<T> ks = self.keys()
+        int i = 0
+        while (i < ks.length()) {
+            if (!other.has(ks[i])) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// Factory for int-like keys (the runtime's key kind 0).
+fn new_set<T>() -> Set<T> {
+    new Set<T> p()
+    p.raw = set_new(0)
+    p.kind = 0
+    return p
+}
+
+// Factory for str keys (the runtime's key kind 1: ARC-owned).
+fn new_str_set<T>() -> Set<T> {
+    new Set<T> p()
+    p.raw = set_new(1)
+    p.kind = 1
+    return p
+}

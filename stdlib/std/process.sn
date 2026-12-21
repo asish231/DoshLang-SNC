@@ -1,0 +1,81 @@
+// std.process — live child processes (B3, PRODUCTION_READY_UPGRADE.md).
+//
+// The runtime's shim is posix_spawn (never fork — the runtime has
+// threads) with stdin/stdout pipes; this module is the typed surface:
+// write to the child, read its stdout with timeouts, wait/kill with a
+// budget. The doshvibe/term.c dv_exec + dv_mcp_* family, done honestly.
+//
+//   use std.process
+//   Proc p = spawn("/bin/cat", [])
+//   p.write_str("hello\n")
+//   p.close_stdin()             // the EOF that makes cat finish
+//   print(p.read_line(1000))    // poll-driven, timeout in ms
+//   print(p.wait(2000))          // exit status; SIGKILL after the budget
+
+extern "c" {
+    fn sn_proc_start(str cmd, ptr argv) -> ptr
+    fn sn_proc_write(ptr p, ptr buf, u64 n) -> int
+    fn sn_proc_close_stdin(ptr p)
+    fn sn_proc_read(ptr p, ptr buf, u64 n, int timeout_ms) -> int
+    fn sn_proc_wait(ptr p, int timeout_ms) -> int
+    fn sn_proc_kill(ptr p)
+}
+
+blueprint Proc {
+    ptr raw
+
+    fn write_str(str s) -> int {
+        return sn_proc_write(self.raw, str_data_ptr(s), s.length())
+    }
+
+    fn close_stdin() {
+        sn_proc_close_stdin(self.raw)
+    }
+
+    // Read up to n bytes (timeout_ms; 0 on timeout, -1 on EOF).
+    fn read_bytes(int n, int timeout_ms) -> str {
+        byte buf[4096]
+        int want = n
+        if (want > 4096) { want = 4096 }
+        int got = sn_proc_read(self.raw, buf, want, timeout_ms)
+        if (got <= 0) { return "" }
+        return str_from_bytes(buf, got)
+    }
+
+    // Read until newline or timeout; returns "" when nothing arrived.
+    fn read_line(int timeout_ms) -> str {
+        str acc = ""
+        bool had_any = false
+        while (acc.length() < 65536) {
+            str chunk = self.read_bytes(1, timeout_ms)
+            if (chunk.length() == 0) {
+                if (!had_any) { return "" }
+                return acc
+            }
+            had_any = true
+            if (chunk == "\n") { return acc }
+            acc = acc + chunk
+        }
+        return acc
+    }
+
+    // Wait up to timeout_ms for exit (SIGTERM->SIGKILL discipline in
+    // the shim); returns the exit status.
+    fn wait(int timeout_ms) -> int {
+        return sn_proc_wait(self.raw, timeout_ms)
+    }
+
+    fn kill() {
+        sn_proc_kill(self.raw)
+    }
+}
+
+fn start_proc(str cmd, list<str> argv) -> Proc {
+    new Proc p()
+    p.raw = sn_proc_start(cmd, argv)
+    return p
+}
+
+fn proc_ok(Proc p) -> bool {
+    return p.raw != none
+}

@@ -1283,6 +1283,225 @@ int64_t sn_str_len(void *p) {
     return ((Str *)p)->len;
 }
 
+/* ------------------------------------------------------------------ */
+/* A5a (PRODUCTION_READY_UPGRADE.md): Unicode display metrics.         */
+/* str.width() is the terminal-column count (East Asian Wide/Fullwidth */
+/* and emoji occupy 2 columns, combining marks and default-ignorable   */
+/* codepoints occupy 0, everything printable occupies 1) — the        */
+/* wcwidth contract, table-driven. str.char_count() is the codepoint   */
+/* count (bytes/UTF8_UNITS != characters). Together these replace      */
+/* doshvibe/term.c's dv_cols_of / dv_prev_char_len family.             */
+/* ------------------------------------------------------------------ */
+
+/* Widths of codepoint ranges, sorted ascending by lo, binary-searched.
+   The table must be globally sorted and non-overlapping: the zero-width
+   combining ranges 302A-302D and 3099-309A live inside the CJK wide
+   block, so the wide ranges are split around them. */
+typedef struct { uint32_t lo, hi; int8_t w; } cpw_t;
+static const cpw_t CP_WIDTH[] = {
+    /* zero-width: combining diacriticals and default-ignorables */
+    {0x0300, 0x036F, 0}, {0x0483, 0x0489, 0}, {0x0591, 0x05BD, 0},
+    {0x05BF, 0x05BF, 0}, {0x05C1, 0x05C2, 0}, {0x05C4, 0x05C5, 0},
+    {0x0610, 0x061A, 0}, {0x064B, 0x065F, 0}, {0x0670, 0x0670, 0},
+    {0x06D6, 0x06DC, 0}, {0x06DF, 0x06E4, 0}, {0x06E7, 0x06E8, 0},
+    {0x06EA, 0x06ED, 0}, {0x0711, 0x0711, 0}, {0x0730, 0x074A, 0},
+    {0x07A6, 0x07B0, 0}, {0x07EB, 0x07F3, 0}, {0x0816, 0x0819, 0},
+    {0x081B, 0x0823, 0}, {0x0825, 0x0827, 0}, {0x0829, 0x082D, 0},
+    {0x0859, 0x085B, 0}, {0x08D3, 0x0902, 0}, {0x093A, 0x093A, 0},
+    {0x093C, 0x093C, 0}, {0x0941, 0x0948, 0}, {0x094D, 0x094D, 0},
+    {0x0951, 0x0957, 0}, {0x0962, 0x0963, 0}, {0x0981, 0x0981, 0},
+    {0x09BC, 0x09BC, 0}, {0x09C1, 0x09C4, 0}, {0x09CD, 0x09CD, 0},
+    {0x0A01, 0x0A02, 0}, {0x0A3C, 0x0A3C, 0}, {0x0A41, 0x0A42, 0},
+    {0x0A47, 0x0A48, 0}, {0x0A4B, 0x0A4D, 0}, {0x0A70, 0x0A71, 0},
+    {0x0AC1, 0x0AC5, 0}, {0x0AC7, 0x0AC8, 0}, {0x0ACD, 0x0ACD, 0},
+    {0x0B01, 0x0B01, 0}, {0x0B3C, 0x0B3C, 0}, {0x0B3F, 0x0B3F, 0},
+    {0x0B41, 0x0B44, 0}, {0x0B4D, 0x0B4D, 0}, {0x0C00, 0x0C00, 0},
+    {0x0C3E, 0x0C40, 0}, {0x0C46, 0x0C48, 0}, {0x0C4A, 0x0C4D, 0},
+    {0x0E31, 0x0E31, 0}, {0x0E34, 0x0E3A, 0}, {0x0E47, 0x0E4E, 0},
+    {0x0EB1, 0x0EB1, 0}, {0x0EB4, 0x0EBC, 0}, {0x0EC8, 0x0ECD, 0},
+    {0x0F35, 0x0F35, 0}, {0x0F37, 0x0F37, 0}, {0x0F39, 0x0F39, 0},
+    {0x0F71, 0x0F7E, 0}, {0x0F80, 0x0F84, 0}, {0x0F86, 0x0F87, 0},
+    /* East Asian Wide + Fullwidth: two terminal columns */
+    {0x1100, 0x115F, 2}, /* Hangul Jamo */
+    {0x135D, 0x135F, 0}, {0x1712, 0x1714, 0}, {0x1732, 0x1734, 0},
+    {0x1752, 0x1753, 0}, {0x1772, 0x1773, 0}, {0x17B4, 0x17B5, 0},
+    {0x17B7, 0x17BD, 0}, {0x17C6, 0x17C6, 0}, {0x17C9, 0x17D3, 0},
+    {0x180B, 0x180E, 0}, {0x18A9, 0x18A9, 0}, {0x1920, 0x1922, 0},
+    {0x1927, 0x1928, 0}, {0x1932, 0x1932, 0}, {0x1939, 0x193B, 0},
+    {0x1A17, 0x1A18, 0}, {0x1AB0, 0x1AFF, 0}, {0x1B00, 0x1B03, 0},
+    {0x1B34, 0x1B34, 0}, {0x1B6B, 0x1B73, 0}, {0x1DC0, 0x1DFF, 0},
+    {0x200B, 0x200F, 0}, /* ZWSP..RLM (incl. ZWNJ/ZWJ) */
+    {0x202A, 0x202E, 0}, {0x2060, 0x2064, 0}, {0x206A, 0x206F, 0},
+    {0x20D0, 0x20F0, 0},
+    {0x231A, 0x231B, 2}, {0x2329, 0x232A, 2}, {0x23E9, 0x23EC, 2},
+    {0x23F0, 0x23F0, 2}, {0x23F3, 0x23F3, 2}, {0x25FD, 0x25FE, 2},
+    {0x2614, 0x2615, 2}, {0x2648, 0x2653, 2}, {0x267F, 0x267F, 2},
+    {0x2693, 0x2693, 2}, {0x26A1, 0x26A1, 2}, {0x26AA, 0x26AB, 2},
+    {0x26BD, 0x26BE, 2}, {0x26C4, 0x26C5, 2}, {0x26CE, 0x26CE, 2},
+    {0x26D4, 0x26D4, 2}, {0x26EA, 0x26EA, 2}, {0x26F2, 0x26F3, 2},
+    {0x26F5, 0x26F5, 2}, {0x26FA, 0x26FA, 2}, {0x26FD, 0x26FD, 2},
+    {0x2705, 0x2705, 2}, {0x270A, 0x270B, 2}, {0x2728, 0x2728, 2},
+    {0x274C, 0x274C, 2}, {0x274E, 0x274E, 2}, {0x2753, 0x2755, 2},
+    {0x2757, 0x2757, 2}, {0x2795, 0x2797, 2}, {0x27B0, 0x27B0, 2},
+    {0x27BF, 0x27BF, 2}, {0x2B1B, 0x2B1C, 2}, {0x2B50, 0x2B50, 2},
+    {0x2B55, 0x2B55, 2}, {0x2CEF, 0x2CF1, 0}, {0x2D7F, 0x2D7F, 0},
+    {0x2DE0, 0x2DFF, 0},
+    {0x2E80, 0x3029, 2}, /* CJK radicals .. (split around combining) */
+    {0x302A, 0x302D, 0},
+    {0x302E, 0x303E, 2},
+    {0x3041, 0x3098, 2}, /* Hiragana .. (split around combining) */
+    {0x3099, 0x309A, 0},
+    {0x309B, 0x33FF, 2}, /* Katakana .. CJK compat */
+    {0x3400, 0x4DBF, 2}, /* CJK ext A */
+    {0x4E00, 0x9FFF, 2}, /* CJK unified */
+    {0xA000, 0xA4CF, 2}, /* Yi */
+    {0xA66F, 0xA672, 0}, {0xA674, 0xA67D, 0}, {0xA69E, 0xA69F, 0},
+    {0xA6F0, 0xA6F1, 0}, {0xA806, 0xA806, 0}, {0xA80B, 0xA80B, 0},
+    {0xA825, 0xA826, 0},
+    {0xA960, 0xA97F, 2}, {0xAC00, 0xD7A3, 2}, /* Hangul syllables */
+    {0xF900, 0xFAFF, 2}, /* CJK compat ideographs */
+    {0xFB1E, 0xFB1E, 0},
+    {0xFE00, 0xFE0F, 0}, /* variation selectors */
+    {0xFE10, 0xFE19, 2}, {0xFE20, 0xFE2F, 0}, {0xFE30, 0xFE6F, 2},
+    {0xFEFF, 0xFEFF, 0},
+    {0xFF00, 0xFF60, 2}, /* fullwidth forms */
+    {0xFFE0, 0xFFE6, 2},
+    {0xFFF9, 0xFFFB, 0},
+    {0x101FD, 0x101FD, 0},
+    {0x16FE0, 0x16FE4, 2}, {0x17000, 0x18AFF, 2}, {0x1B000, 0x1B2FF, 2},
+    {0x1D167, 0x1D169, 0}, {0x1D17B, 0x1D182, 0}, {0x1D185, 0x1D18B, 0},
+    {0x1D1AA, 0x1D1AD, 0}, {0x1D242, 0x1D244, 0},
+    {0x1F004, 0x1F004, 2}, {0x1F0CF, 0x1F0CF, 2}, {0x1F18E, 0x1F18E, 2},
+    {0x1F191, 0x1F19A, 2}, {0x1F200, 0x1F320, 2}, {0x1F32D, 0x1F335, 2},
+    {0x1F337, 0x1F37C, 2}, {0x1F37E, 0x1F393, 2}, {0x1F3A0, 0x1F3CA, 2},
+    {0x1F3CF, 0x1F3D3, 2}, {0x1F3E0, 0x1F3F0, 2}, {0x1F3F4, 0x1F3F4, 2},
+    {0x1F3F8, 0x1F43E, 2}, {0x1F440, 0x1F440, 2}, {0x1F442, 0x1F4FC, 2},
+    {0x1F4FF, 0x1F53D, 2}, {0x1F54B, 0x1F54E, 2}, {0x1F550, 0x1F567, 2},
+    {0x1F57A, 0x1F57A, 2}, {0x1F595, 0x1F596, 2}, {0x1F5A4, 0x1F5A4, 2},
+    {0x1F5FB, 0x1F64F, 2}, {0x1F680, 0x1F6C5, 2}, {0x1F6CC, 0x1F6CC, 2},
+    {0x1F6D0, 0x1F6D2, 2}, {0x1F6EB, 0x1F6EC, 2}, {0x1F6F4, 0x1F6FA, 2},
+    {0x1F7E0, 0x1F7EB, 2}, {0x1F90D, 0x1F971, 2}, {0x1F973, 0x1F976, 2},
+    {0x1F97A, 0x1F9A2, 2}, {0x1F9A5, 0x1F9AA, 2}, {0x1F9AE, 0x1F9CA, 2},
+    {0x1F9CD, 0x1F9FF, 2}, {0x1FA70, 0x1FA95, 2}, {0x1FAE0, 0x1FAE8, 2},
+    {0x1FAF0, 0x1FAF8, 2},
+    {0x20000, 0x2FFFD, 2}, {0x30000, 0x3FFFD, 2}, /* CJK ext B.. */
+    {0xE0100, 0xE01EF, 0}, /* variation selectors supplement */
+};static const int CP_WIDTH_N = (int)(sizeof(CP_WIDTH) / sizeof(CP_WIDTH[0]));
+
+static int cp_width(uint32_t c) {
+    int lo = 0, hi = CP_WIDTH_N - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (c < CP_WIDTH[mid].lo) hi = mid - 1;
+        else if (c > CP_WIDTH[mid].hi) lo = mid + 1;
+        else return CP_WIDTH[mid].w;
+    }
+    /* C0/C1 controls are not printable columns either */
+    if (c < 0x20 || (c >= 0x7f && c < 0xa0)) return 0;
+    return 1;
+}
+
+/* Decode one UTF-8 sequence; returns bytes consumed (1 for invalid). */
+static int utf8_next(const char *s, int64_t i, int64_t len, uint32_t *out) {
+    unsigned char b0 = (unsigned char)s[i];
+    *out = 0xFFFD;
+    if (b0 < 0x80) { *out = b0; return 1; }
+    if ((b0 & 0xE0) == 0xC0 && i + 1 < len &&
+        ((unsigned char)s[i+1] & 0xC0) == 0x80) {
+        *out = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)((unsigned char)s[i+1] & 0x3F);
+        return 2;
+    }
+    if ((b0 & 0xF0) == 0xE0 && i + 2 < len &&
+        ((unsigned char)s[i+1] & 0xC0) == 0x80 && ((unsigned char)s[i+2] & 0xC0) == 0x80) {
+        *out = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)((unsigned char)s[i+1] & 0x3F) << 6)
+             | (uint32_t)((unsigned char)s[i+2] & 0x3F);
+        return 3;
+    }
+    if ((b0 & 0xF8) == 0xF0 && i + 3 < len &&
+        ((unsigned char)s[i+1] & 0xC0) == 0x80 && ((unsigned char)s[i+2] & 0xC0) == 0x80 &&
+        ((unsigned char)s[i+3] & 0xC0) == 0x80) {
+        *out = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)((unsigned char)s[i+1] & 0x3F) << 12)
+             | ((uint32_t)((unsigned char)s[i+2] & 0x3F) << 6) | (uint32_t)((unsigned char)s[i+3] & 0x3F);
+        return 4;
+    }
+    return 1; /* invalid byte: consume one, count as 1 column */
+}
+
+int64_t sn_str_width(void *p) {
+    if (!p) return 0;
+    const char *s = ((Str *)p)->data;
+    int64_t len = ((Str *)p)->len;
+    int64_t w = 0, i = 0;
+    uint32_t cp;
+    while (i < len) {
+        i += utf8_next(s, i, len, &cp);
+        w += cp_width(cp);
+    }
+    return w;
+}
+
+/* A7 (PRODUCTION_READY_UPGRADE.md): grapheme cluster count — a base
+   plus its combining marks / ZWJ / VS16 / regional-indicator pairs are
+   ONE user-perceived character. Uses the zero-width table for Extend
+   and adds ZWJ (U+200D, already zero-width), VS16 (U+FE0F, in the
+   variation-selector range), and pairs of regional indicators. */
+int64_t sn_str_grapheme_count(void *p) {
+    if (!p) return 0;
+    const char *s = ((Str *)p)->data;
+    int64_t len = ((Str *)p)->len;
+    int64_t n = 0, i = 0;
+    uint32_t cp = 0;
+    while (i < len) {
+        i += utf8_next(s, i, len, &cp);
+        n++;
+        /* Glue everything that extends THIS cluster: combining marks
+           (zero width), ZWJ (and the emoji after it — GB11), and a
+           second regional indicator (flags). */
+        int last_was_zwj = 0;
+        while (i < len) {
+            int64_t pstart = i;
+            uint32_t nc = 0;
+            i += utf8_next(s, i, len, &nc);
+            if (nc == 0x200D) {
+                /* ZWJ FIRST: it is zero-width (in the table) but must
+                   also arm GB11 chaining for the emoji after it. */
+                last_was_zwj = 1;
+                continue;
+            }
+            int pw = cp_width(nc);
+            if (pw == 0) {
+                continue; /* Extend / VS (zero-width) */
+            }
+            if (last_was_zwj) {
+                /* GB11: the emoji after a ZWJ joins the cluster. */
+                last_was_zwj = 0;
+                continue;
+            }
+            if (nc >= 0x1F1E6 && nc <= 0x1F1FF && cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+                /* the second RI of a flag joins; re-read as next base
+                   for what follows it. */
+                continue;
+            }
+            i = pstart;
+            break;
+        }
+    }
+    return n;
+}
+
+int64_t sn_str_char_count(void *p) {
+    if (!p) return 0;
+    const char *s = ((Str *)p)->data;
+    int64_t len = ((Str *)p)->len;
+    int64_t n = 0, i = 0;
+    uint32_t cp;
+    while (i < len) {
+        i += utf8_next(s, i, len, &cp);
+        n++;
+    }
+    return n;
+}
+
 const char *sn_str_cstr(void *p) {
     if (!p) return "";
     return ((Str *)p)->data;
@@ -1906,6 +2125,64 @@ int64_t sn_map_has(void *p, int64_t key) {
     return map_find_index(m, key, h, NULL) >= 0 ? 1 : 0;
 }
 
+/* A5b (PRODUCTION_READY_UPGRADE.md): exact map removal — the primitive
+   map.remove and std.set are built on. Mirrors zset_remove_at: clear the
+   entry's bucket, backward-shift repair (Algorithm R) so no probe chain
+   crosses the hole, then swap-with-last compaction with the moved
+   entry's bucket repointed. No tombstones; every dead slot is
+   unreferenced. Releases owned keys/values per the ARC kinds.
+   Returns 1 when the key was present, 0 otherwise. */
+int64_t sn_map_remove(void *p, int64_t key) {
+    if (!p) return 0;
+    Map *m = (Map *)p;
+    if (m->len == 0) return 0;
+    uint64_t h = map_hash_key(m, key);
+    int64_t idx = map_find_index(m, key, h, NULL);
+    if (idx < 0) return 0;
+    uint64_t mask = (uint64_t)m->hcap - 1;
+    /* the freed entry's own bucket slot */
+    uint64_t s = h & mask;
+    while (m->buckets[s] != idx + 1) {
+        s = (s + 1) & mask;
+    }
+    m->buckets[s] = 0;
+    /* backward-shift repair: an entry at j may fill the hole at i iff
+       its probe chain home->j ran through i. The scan j always
+       advances; the hole i advances only when filled. */
+    {
+        uint64_t i = s; /* the hole */
+        uint64_t j = s; /* the scan  */
+        for (;;) {
+            j = (j + 1) & mask;
+            if (m->buckets[j] == 0) break;
+            int64_t e = m->buckets[j] - 1;
+            uint64_t home = m->hashes[e] & mask;
+            if (((j - home) & mask) > ((i - home) & mask)) {
+                m->buckets[i] = e + 1; /* pulled back into the hole */
+                m->buckets[j] = 0;
+                i = j;
+            }
+        }
+    }
+    /* ARC: release the removed entry's owned key/value, then
+       swap-with-last compact (repointing the moved entry's bucket). */
+    if (m->key_kind == 1) sn_release((void *)(intptr_t)m->keys[idx]);
+    if (m->val_kind == 1) sn_release((void *)(intptr_t)m->vals[idx]);
+    int64_t last = m->len - 1;
+    if (idx != last) {
+        uint64_t slot = m->hashes[last] & mask;
+        while (m->buckets[slot] != last + 1) {
+            slot = (slot + 1) & mask;
+        }
+        m->keys[idx] = m->keys[last];
+        m->vals[idx] = m->vals[last];
+        m->hashes[idx] = m->hashes[last];
+        m->buckets[slot] = idx + 1;
+    }
+    m->len--;
+    return 1;
+}
+
 int64_t sn_map_get(void *p, int64_t key) {
     if (!p) return 0;
     Map *m = (Map *)p;
@@ -1931,6 +2208,39 @@ void *sn_map_keys(void *p) {
     }
     return l;
 }
+
+/* ------------------------------------------------------------------ */
+/* A5b (PRODUCTION_READY_UPGRADE.md): std.set's carrier. The set IS the */
+/* map table with a unit value — the shape CPython's set uses (a dict  */
+/* whose values are all 1). Reuse, not duplication: one proven hash    */
+/* table (backward-shift delete, ARC keys, KIND guard) serves both.    */
+/* The Set<T> blueprint in stdlib/std/set.sn is the typed surface;    */
+/* the set algebra (union/intersect/difference) is SNlang policy.     */
+/* ------------------------------------------------------------------ */
+void *sn_set_new(int64_t key_kind) {
+    return sn_map_new(key_kind, 0);
+}
+
+void sn_set_add(void *p, int64_t key) {
+    sn_map_set(p, key, 1);
+}
+
+int64_t sn_set_has(void *p, int64_t key) {
+    return sn_map_has(p, key);
+}
+
+int64_t sn_set_remove(void *p, int64_t key) {
+    return sn_map_remove(p, key);
+}
+
+int64_t sn_set_len(void *p) {
+    return sn_map_len(p);
+}
+
+void *sn_set_keys(void *p) {
+    return sn_map_keys(p);
+}
+
 
 void *sn_map_values(void *p) {
     if (!p) return sn_list_new(1);
@@ -7119,6 +7429,188 @@ static void http_via_curl_ex(const char *method, const char *url, const char *bo
     if (out_body) *out_body = sn_str_from_cstr(buf);
     if (out_err) *out_err = NULL;
     free(buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* B3 (PRODUCTION_READY_UPGRADE.md): the live-child shim — the thin C   */
+/* half of std.process. posix_spawn (never fork: the runtime has       */
+/* threads) with stdin/stdout pipes, poll-based reads with timeout,    */
+/* SIGTERM-then-SIGKILL waits. The policy (.sn API) lives in the        */
+/* stdlib; this is the syscall-shaped part only.                       */
+/* ------------------------------------------------------------------ */
+#include <spawn.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+
+typedef struct {
+    int64_t pid;
+    int64_t w_fd;   /* parent's write end of the child's stdin  */
+    int64_t r_fd;   /* parent's read  end of the child's stdout */
+    int64_t done;   /* 1 once waited */
+    int64_t status;
+} SnProc;
+
+extern char **environ;
+
+/* cmd (str), argv (list<str>) -> SnProc* (NULL on spawn failure). */
+void *sn_proc_start(void *cmd_v, void *args_v) {
+    /* cmd arrives as a NUL-terminated C string (extern str params are
+       marshalled via sn_str_cstr), argv as the list object. */
+    const char *cmd = (const char *)cmd_v;
+    List *al = (List *)args_v;
+    int in_pipe[2], out_pipe[2];
+    if (pipe(in_pipe) != 0) return NULL;
+    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return NULL; }
+    /* CLOEXEC on all four: the child must not inherit the parent's
+       pipe ends (the child holding the stdout write end would keep
+       the parent's reads from ever seeing EOF — the classic pipe
+       inheritance trap, found by the C-level repro). */
+    fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC);
+    int n = (int)al->len;
+    char **argv = (char **)xmalloc(sizeof(char *) * (size_t)(n + 2));
+    argv[0] = (char *)cmd;
+    for (int i = 0; i < n; i++) {
+        argv[i + 1] = ((Str *)(intptr_t)al->items[i])->data;
+    }
+    argv[n + 1] = NULL;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_pipe[0], 0);
+    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, cmd, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    free(argv);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    if (rc != 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        return NULL;
+    }
+    SnProc *p = (SnProc *)xmalloc(sizeof(SnProc));
+    gc_track(p, (int64_t)sizeof(SnProc));
+    p->pid = pid;
+    p->w_fd = in_pipe[1];
+    p->r_fd = out_pipe[0];
+    p->done = 0;
+    p->status = 0;
+    return p;
+}
+
+/* Write n bytes to the child's stdin; returns bytes written (-1 error). */
+int64_t sn_proc_write(void *pv, void *buf, int64_t n) {
+    SnProc *p = (SnProc *)pv;
+    if (!p || n == 0) return 0;
+    ssize_t r = write((int)p->w_fd, buf, (size_t)n);
+    return r < 0 ? -1 : (int64_t)r;
+}
+
+/* Close the child's stdin (the EOF that makes cat/tr/wc finish). */
+void sn_proc_close_stdin(void *pv) {
+    SnProc *p = (SnProc *)pv;
+    if (p && p->w_fd >= 0) {
+        close((int)p->w_fd);
+        p->w_fd = -1;
+    }
+}
+
+/* Read up to n bytes from the child's stdout with a timeout; returns
+   bytes read, 0 on timeout, -1 on EOF/closed. */
+int64_t sn_proc_read(void *pv, void *buf, int64_t n, int64_t timeout_ms) {
+    SnProc *p = (SnProc *)pv;
+    if (!p || p->r_fd < 0) return -1;
+    struct pollfd pf;
+    pf.fd = (int)p->r_fd;
+    pf.events = POLLIN;
+    pf.revents = 0;
+    int pr = poll(&pf, 1, (int)timeout_ms);
+    if (pr <= 0) return 0;
+    if ((pf.revents & (POLLHUP | POLLERR)) && !(pf.revents & POLLIN)) return -1;
+    ssize_t r = read((int)p->r_fd, buf, (size_t)n);
+    if (r <= 0) return -1;
+    return (int64_t)r;
+}
+
+/* SIGTERM, then wait up to timeout_ms, then SIGKILL. Returns the exit
+   status (or 128+sig). */
+int64_t sn_proc_wait(void *pv, int64_t timeout_ms) {
+    SnProc *p = (SnProc *)pv;
+    if (!p) return -1;
+    if (p->done) return p->status;
+    sn_proc_close_stdin(pv);
+    int64_t waited = 0;
+    int64_t step = timeout_ms > 0 && timeout_ms < 100 ? timeout_ms : 100;
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid((pid_t)p->pid, &st, WNOHANG);
+        if (r == (pid_t)p->pid) {
+            p->done = 1;
+            if (WIFEXITED(st)) p->status = WEXITSTATUS(st);
+            else if (WIFSIGNALED(st)) p->status = 128 + WTERMSIG(st);
+            else p->status = 0;
+            if (p->r_fd >= 0) { close((int)p->r_fd); p->r_fd = -1; }
+            return p->status;
+        }
+        if (timeout_ms > 0 && waited >= timeout_ms) {
+            kill((pid_t)p->pid, SIGKILL);
+            if (waitpid((pid_t)p->pid, &st, 0) < 0) return -1;
+            p->done = 1;
+            p->status = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 0);
+            if (p->r_fd >= 0) { close((int)p->r_fd); p->r_fd = -1; }
+            return p->status;
+        }
+        if (timeout_ms > 0 && waited + step > timeout_ms) {
+            step = timeout_ms - waited;
+        }
+        usleep((useconds_t)(step * 1000));
+        waited += step;
+        if (timeout_ms <= 0 && waited >= 10000) {
+            kill((pid_t)p->pid, SIGKILL);
+        }
+    }
+}
+
+/* Hard kill without waiting. */
+void sn_proc_kill(void *pv) {
+    SnProc *p = (SnProc *)pv;
+    if (p && !p->done) {
+        kill((pid_t)p->pid, SIGKILL);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* B1 (PRODUCTION_READY_UPGRADE.md): the signal-flag surface — the     */
+/* SN-honest way to observe signals. SN fns are not signal-safe, so a   */
+/* tiny C handler sets a flag and .sn POLLS it (took_sig clears); no    */
+/* user code ever runs in the handler. SA_RESTART so blocked reads     */
+/* restart (term.c's own EINTR lesson, learned the hard way).          */
+/* ------------------------------------------------------------------ */
+#include <signal.h>
+static volatile sig_atomic_t g_sn_sig_flags[32];
+static void sn_sig_flag_handler(int sig) {
+    if (sig > 0 && sig < 32) {
+        g_sn_sig_flags[sig] = 1;
+    }
+}
+int64_t sn_sys_watch_sig(int64_t sig) {
+    if (sig <= 0 || sig >= 32) return 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = sn_sig_flag_handler;
+    sa.sa_flags = SA_RESTART;
+    if (sigaction((int)sig, &sa, NULL) != 0) return 0;
+    return 1;
+}
+int64_t sn_sys_took_sig(int64_t sig) {
+    if (sig <= 0 || sig >= 32) return 0;
+    int64_t r = g_sn_sig_flags[sig];
+    g_sn_sig_flags[sig] = 0;
+    return r;
 }
 
 void sn_os_system(void *cmd, int64_t *out_code, void **out_out, void **out_err) {

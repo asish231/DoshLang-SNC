@@ -1,0 +1,62 @@
+// std.stream — streaming line reads over a live child (B4,
+// PRODUCTION_READY_UPGRADE.md). The doshvibe/term.c dv_stream_* family
+// done with the right layering: the child (curl, tail -f, whatever)
+// is a std.process Proc; this module is the incremental reader —
+// lines arrive as they're written, poll-driven, timeout-budgeted.
+//
+//   use std.stream
+//   LineStream s = stream_lines("/usr/bin/curl", ["-sN", "https://example.com/events"])
+//   str line = s.next_line(2000)
+
+use std.process
+
+blueprint LineStream {
+    Proc child
+    str carry
+
+    // Poll-driven line reader. Timeout: 0 = nothing arrived in time;
+    // returns "" only when nothing arrived at all (EOF -> done()).
+    fn next_line(int timeout_ms) -> str {
+        str acc = self.carry
+        self.carry = ""
+        bool had_any = acc.length() > 0
+        int waited = 0
+        while (waited < timeout_ms || acc.length() > 0) {
+            str chunk = self.child.read_bytes(256, 10)
+            if (chunk.length() == 0) {
+                waited = waited + 10
+                if (had_any) {
+                    // We have partial data; give it a little more time
+                    // for a newline, then hand it over.
+                    if (waited >= timeout_ms) { return acc }
+                }
+                skip
+            }
+            int i = 0
+            while (i < chunk.length()) {
+                if (chunk.slice(i, i + 1) == "\n") {
+                    str line = acc + chunk.slice(0, i)
+                    self.carry = chunk.slice(i + 1, chunk.length())
+                    return line
+                }
+                i = i + 1
+            }
+            acc = acc + chunk
+            had_any = true
+        }
+        return acc
+    }
+
+    // Close the child's stdin and reap it (the defer pattern).
+    fn close(int timeout_ms) -> int {
+        self.child.close_stdin()
+        return self.child.wait(timeout_ms)
+    }
+}
+
+fn stream_lines(str cmd, list<str> argv) -> LineStream {
+    new LineStream s()
+    s.child = start_proc(cmd, argv)
+    s.carry = ""
+    return s
+}

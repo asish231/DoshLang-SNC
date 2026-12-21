@@ -1,0 +1,43 @@
+// A6 — fixed-size stack arrays (PRODUCTION_READY_UPGRADE.md), the
+// user-approved C-style form: `int grid[16]`. Zero-initialized at
+// declaration (no uninitialized reads), bounds-checked at every index
+// (the check discharges under contracts once the index is provably in
+// range), value-copied on assignment, length in the type. This is the
+// natural type for the terminal cell grid — term.c's 512x512 buffer.
+
+fn main() {
+    int grid[16]
+    print(grid.length())     // 16
+    grid[0] = 10
+    grid[15] = 20
+    print(grid[0])           // 10
+    print(grid[15])          // 20
+    print(grid[1])           // 0 (zero-initialized)
+
+    int base[3] = [7, 8, 9]
+    print(base[0])
+    print(base[1])
+    print(base[2])
+    print(base.length())
+
+    // value copy: whole-array assignment
+    int copy[3] = base
+    copy[0] = 100
+    print(base[0])           // 7 (independent copy)
+    print(copy[0])            // 100
+
+    // a loop sum
+    int sum = 0
+    int i = 0
+    while (i < grid.length()) {
+        sum = sum + grid[i]
+        i = i + 1
+    }
+    print(sum)               // 30
+
+    // nested: array of arrays? keep simple: byte array
+    byte flags[4]
+    flags[2] = cast(255, byte)
+    print(flags[2])          // 255
+    print("arrays ok")
+}

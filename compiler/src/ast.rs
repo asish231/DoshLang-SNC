@@ -25,6 +25,20 @@ pub struct ExternItem {
     /// Library passed to the linker as `-l<name>`, or a bare object file.
     pub lib: String,
     pub funcs: Vec<FnItem>,
+    /// A3 (PRODUCTION_READY_UPGRADE.md): `struct Name { fields }` declared
+    /// inside the extern block — C-layout records (#[repr(C)] alignment),
+    /// so `termios`/`pollfd` bindings are checker-visible.
+    pub structs: Vec<RecordItem>,
+    /// `const NAME = <int literal>` — C constants imported from headers
+    /// (TCSAFLUSH, ICANON, ...) as foldable values.
+    pub consts: Vec<ExternConst>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternConst {
+    pub name: String,
+    pub value: i64,
     pub span: Span,
 }
 
@@ -229,6 +243,10 @@ pub enum TypeAst {
     Map(Box<TypeAst>, Box<TypeAst>),
     Chan(Box<TypeAst>),
     Ref(Box<TypeAst>),
+    Own(Box<TypeAst>),
+    /// A6 (PRODUCTION_READY_UPGRADE.md): `int grid[16]` — the C-style
+    /// fixed-size stack array (the dimension rides the declarator).
+    Array(Box<TypeAst>, i64),
     Pool(Box<TypeAst>),
     Handle(Box<TypeAst>),
     /// SWARM RABBIT HOLE — Wave 11 / DIFF-5 (Impl-P): the self-relative

@@ -1,0 +1,90 @@
+// std.sys — the thin syscall layer (B1, PRODUCTION_READY_UPGRADE.md).
+//
+// The Rust model: declarations over PREBUILT libc — zero C source of our
+// own on this path. The one shim is the signal-flag surface in the
+// runtime: SN fns are not signal-safe, so a tiny C handler sets a flag
+// and `.sn` polls it — no user code ever runs in the handler.
+//
+// Struct layouts are the platform's real ones (macOS-first, verified
+// against C's own sizeof/offsetof: termios=72B with 8-byte tcflag_t,
+// winsize=8B, pollfd=8B); Linux differences (tcflag_t=u32, NCCS=32) get
+// their own fork when Linux builds land.
+//
+//   use std.sys
+//   if (is_tty(0)) { ... }
+//   watch_sig(SIGWINCH)
+//   if (took_sig(SIGWINCH)) { ... }
+
+extern "c" {
+    // descriptors / tty
+    fn isatty(int fd) -> i32
+    fn tcgetattr(int fd, ptr t) -> i32
+    fn tcsetattr(int fd, int actions, ptr t) -> i32
+    fn cfmakeraw(ptr t)
+    fn ioctl(int fd, u64 request, ptr arg) -> i32
+    // readiness + byte IO
+    fn poll(ptr fds, u64 nfds, i32 timeout_ms) -> i32
+    fn read(int fd, ptr buf, u64 n) -> int
+    fn write(int fd, ptr buf, u64 n) -> int
+    fn memset(ptr p, int c, u64 n) -> ptr
+    // the runtime's signal-flag shim (watch + poll, never handlers)
+    fn sn_sys_watch_sig(int sig) -> i32
+    fn sn_sys_took_sig(int sig) -> i32
+
+    // struct termios (macOS: tcflag_t = unsigned long; cc_t = u8 x 20;
+    // speed_t = unsigned long). cc is a 20-byte blob nobody reads from
+    // SNlang — five u32 slots are the same bytes at the same offsets.
+    // Verified against C: size 72, fields at 0/8/16/24, cc at 32..52,
+    // speeds at 56/64.
+    struct Termios {
+        u64 c_iflag
+        u64 c_oflag
+        u64 c_cflag
+        u64 c_lflag
+        u32 cc0
+        u32 cc1
+        u32 cc2
+        u32 cc3
+        u32 cc4
+        u64 c_ispeed
+        u64 c_ospeed
+    }
+
+    // struct winsize: 2-byte rows/cols then pixel dims.
+    struct Winsize {
+        u16 ws_row
+        u16 ws_col
+        u16 ws_xpixel
+        u16 ws_ypixel
+    }
+
+    // struct pollfd — NOTE: C's fd is a 4-byte int, which is SNlang's
+    // i32 (A2's rule: `int` here is i64; C `int` = i32).
+    struct PollFd {
+        i32 fd
+        i16 events
+        i16 revents
+    }
+
+    // macOS values (Linux: TIOCGWINSZ=0x5413; SIGWINCH=28 on both).
+    const TCSANOW = 0
+    const TIOCGWINSZ = 1073922168
+    const POLLIN = 1
+    const SIGWINCH = 28
+    const SIGTERM = 15
+    const SIGINT = 2
+}
+
+fn is_tty(int fd) -> bool {
+    return isatty(fd) != 0
+}
+
+// Install the flag observer for a signal; took_sig(sig) polls (and
+// clears) it. The honest signal surface: watch, then poll.
+fn watch_sig(int sig) -> bool {
+    return sn_sys_watch_sig(sig) != 0
+}
+
+fn took_sig(int sig) -> bool {
+    return sn_sys_took_sig(sig) != 0
+}

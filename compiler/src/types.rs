@@ -24,6 +24,14 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     Chan(Box<Type>),
     Ref(Box<Type>),
+    /// A4 (PRODUCTION_READY_UPGRADE.md): an owned handle — moved on
+    /// assignment (use-after-move is a checked error), released by
+    /// `defer` or scope exit. Representation is the inner type's.
+    Own(Box<Type>),
+    /// A6 (PRODUCTION_READY_UPGRADE.md): a fixed-size stack array —
+    /// `[N x T]`, value-copied on assignment, bounds-checked at every
+    /// index (the check discharges under contracts when provable).
+    Array(Box<Type>, i64),
     /// Exclusive borrow (`mut<T>`).
     Mut(Box<Type>),
     /// Generational slot vault (`pool<T>`).
@@ -109,6 +117,12 @@ impl Type {
     }
 
     pub fn is_ptr(&self) -> bool {
+        // A4 (PRODUCTION_READY_UPGRADE.md): an own<T> carries the inner
+        // type's representation — an own<ptr> is a pointer at every
+        // marshalling boundary (defer/spawn captures, FFI args).
+        if let Type::Own(inner) = self {
+            return inner.is_ptr();
+        }
         matches!(
             self,
             Type::Str
@@ -168,6 +182,8 @@ impl Type {
             Type::Map(k, v) => TypeAst::Map(Box::new(k.to_type_ast()), Box::new(v.to_type_ast())),
             Type::Chan(inner) => TypeAst::Chan(Box::new(inner.to_type_ast())),
             Type::Ref(inner) => TypeAst::Ref(Box::new(inner.to_type_ast())),
+            Type::Own(inner) => TypeAst::Own(Box::new(inner.to_type_ast())),
+            Type::Array(inner, n) => TypeAst::Array(Box::new(inner.to_type_ast()), *n),
             Type::Mut(inner) => TypeAst::Mut(Box::new(inner.to_type_ast())),
             Type::Pool(inner) => TypeAst::Pool(Box::new(inner.to_type_ast())),
             Type::Handle(inner) => TypeAst::Handle(Box::new(inner.to_type_ast())),
@@ -207,6 +223,14 @@ impl Type {
         }
         if matches!(other, Type::Any) {
             return matches!(self, Type::Any);
+        }
+        // A4 (PRODUCTION_READY_UPGRADE.md): an own<T> is created by
+        // adopting a plain T (`own<ptr> h = open(..)`) and moved only
+        // between owns (`own<ptr> h2 = h` moves h). A plain T never
+        // silently absorbs an own — unwrapping is deliberate.
+        if let (Type::Own(want), got) = (self, other) {
+            return got == want.as_ref()
+                || matches!(got, Type::Own(g2) if want.assignable_from(g2, bps));
         }
         // list is invariant: list<Cat> cannot be used as list<Animal> (heap type safety)
         if let (Type::List(ta), Type::List(tb)) = (self, other) {
@@ -381,7 +405,26 @@ impl Type {
             _ => None,
         }
     }
+    /// A3 (PRODUCTION_READY_UPGRADE.md): the C natural alignment of the
+    /// type — what #[repr(C)] pads fields to. Scalars align to their
+    /// width; everything pointer-sized aligns 8. Records align to their
+    /// widest member (computed during layout).
+    pub fn abi_align(&self) -> i64 {
+        if let Type::Array(el, _) = self {
+            return el.abi_align();
+        }
+        match self {
+            Type::I8 | Type::U8 | Type::Byte | Type::Bool => 1,
+            Type::I16 | Type::U16 | Type::Link(_) => 2,
+            Type::I32 | Type::U32 | Type::Float => 4,
+            _ => 8,
+        }
+    }
+
     pub fn abi_size(&self) -> i64 {
+        if let Type::Array(el, n) = self {
+            return el.abi_size().max(1) * (*n).max(1);
+        }
         match self {
             Type::I8|Type::U8|Type::Byte|Type::Bool => 1,
             Type::I16|Type::U16 => 2,
@@ -462,6 +505,8 @@ impl fmt::Display for Type {
             Type::Map(k, v) => write!(f, "map<{k}, {v}>"),
             Type::Chan(t) => write!(f, "chan<{t}>"),
             Type::Ref(t) => write!(f, "ref<{t}>"),
+            Type::Own(t) => write!(f, "own<{t}>"),
+            Type::Array(t, n) => write!(f, "{t}[{n}]"),
             Type::Optional(t) => write!(f, "{t}?"),
             Type::Tuple(ts) => {
                 let s: Vec<_> = ts.iter().map(|t| t.to_string()).collect();
@@ -537,6 +582,8 @@ pub fn ast_to_type(t: &TypeAst) -> Type {
         TypeAst::Map(k, v) => Type::Map(Box::new(ast_to_type(k)), Box::new(ast_to_type(v))),
         TypeAst::Chan(i) => Type::Chan(Box::new(ast_to_type(i))),
         TypeAst::Ref(i) => Type::Ref(Box::new(ast_to_type(i))),
+        TypeAst::Own(i) => Type::Own(Box::new(ast_to_type(i))),
+        TypeAst::Array(i, n) => Type::Array(Box::new(ast_to_type(i)), *n),
         TypeAst::Pool(i) => Type::Pool(Box::new(ast_to_type(i))),
         TypeAst::Handle(i) => Type::Handle(Box::new(ast_to_type(i))),
         TypeAst::Link(i) => Type::Link(Box::new(ast_to_type(i))),

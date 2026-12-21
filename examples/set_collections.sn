@@ -1,0 +1,59 @@
+use std.set
+
+
+fn main() {
+    Set<int> seen = new_set<int>()
+    seen.add(10)
+    seen.add(20)
+    seen.add(10)
+    print(seen.len())          // 2
+    print(seen.has(10))         // true
+    print(seen.remove(10))      // true
+    print(seen.has(10))         // false
+    print(seen.len())           // 1
+
+    Set<str> words = new_str_set<str>()
+    words.add("a")
+    words.add("b")
+    words.add("a")
+    print(words.len())          // 2
+    print(words.has("b"))       // true
+    print(words.remove("a"))    // true
+    print(words.len())          // 1
+
+    Set<int> a = new_set<int>()
+    a.add(1)
+    a.add(2)
+    a.add(3)
+    Set<int> b = new_set<int>()
+    b.add(2)
+    b.add(3)
+    b.add(4)
+
+    Set<int> u = a.union_with(b)
+    print(u.len())              // 4
+    print(u.has(4))             // true
+
+    Set<int> i = a.intersect_with(b)
+    print(i.len())              // 2
+    print(i.has(1))             // false
+    print(i.has(2))             // true
+
+    Set<int> d = a.diff_from(b)
+    print(d.len())              // 1
+    print(d.has(1))             // true
+
+    print(a.subset_of(u))       // true
+    print(b.subset_of(a))       // false
+
+    Set<int> c = a.copy()
+    a.remove(1)
+    print(c.has(1))             // true (copy is independent)
+
+    list<int> ks = u.keys()
+    print(ks.length())          // 4
+
+    Set<str> w2 = words.union_with(words)
+    print(w2.len())            // 1
+    print("ok")
+}

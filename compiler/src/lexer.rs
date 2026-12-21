@@ -307,6 +307,68 @@ impl<'a> Lexer<'a> {
                     return Err(self.err(start, "unterminated string"));
                 }
                 let e = self.bytes[self.pos];
+                // A1 (PRODUCTION_READY_UPGRADE): \xHH byte escape (Rust
+                // semantics — 0x00..=0x7F only; above that, UTF-8 needs
+                // \u{XXXX}) and \u{XXXX} Unicode scalar escape. Handled
+                // before the single-char match because both consume more
+                // than one byte and manage `self.pos` themselves.
+                if e == b'x' {
+                    self.pos += 1;
+                    let mut v: u8 = 0;
+                    for _ in 0..2 {
+                        if self.pos >= self.bytes.len() {
+                            return Err(self.err(start, "unterminated string"));
+                        }
+                        let d = self.bytes[self.pos];
+                        let dv = (d as char)
+                            .to_digit(16)
+                            .ok_or_else(|| self.err(self.pos, "\\xHH needs two hex digits"))?;
+                        v = v * 16 + dv as u8;
+                        self.pos += 1;
+                    }
+                    if v > 0x7f {
+                        return Err(self.err(
+                            start,
+                            "\\xHH above 0x7F is not a character escape (use \\u{XXXX} for codepoints)",
+                        ));
+                    }
+                    out.push(v as char);
+                    continue;
+                }
+                if e == b'u' {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'{' {
+                        return Err(self.err(self.pos, "\\u{XXXX} needs an opening brace"));
+                    }
+                    self.pos += 1;
+                    let hstart = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'}' {
+                        // A string terminator inside the escape means it was
+                        // never closed — report unterminated, not bad hex.
+                        if self.bytes[self.pos] == b'"' || self.bytes[self.pos] == b'\n' {
+                            return Err(self.err(start, "unterminated \\u{...} escape"));
+                        }
+                        self.pos += 1;
+                    }
+                    if self.pos >= self.bytes.len() {
+                        return Err(self.err(start, "unterminated \\u{...} escape"));
+                    }
+                    let hex = &self.src[hstart..self.pos];
+                    if hex.is_empty() {
+                        return Err(self.err(hstart, "\\u{} needs at least one hex digit"));
+                    }
+                    let cp = u32::from_str_radix(hex, 16)
+                        .map_err(|_| self.err(hstart, "invalid \\u{XXXX} hex digits"))?;
+                    self.pos += 1;
+                    let ch = char::from_u32(cp).ok_or_else(|| {
+                        self.err(
+                            hstart,
+                            "invalid Unicode scalar (surrogates U+D800..U+DFFF and above U+10FFFF are rejected)",
+                        )
+                    })?;
+                    out.push(ch);
+                    continue;
+                }
                 match e {
                     b'n' => out.push('\n'),
                     b't' => out.push('\t'),

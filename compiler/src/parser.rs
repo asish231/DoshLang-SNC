@@ -442,7 +442,51 @@ impl Parser {
         };
         self.eat(TokenKind::LBrace)?;
         let mut funcs = Vec::new();
+        let mut structs = Vec::new();
+        let mut consts = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            // A3 (PRODUCTION_READY_UPGRADE.md): the extern block also
+            // accepts `struct Name { fields }` (a C-layout record) and
+            // `const NAME = <int literal>` (a C constant), the two
+            // things every OS binding needs — declared inside the same
+            // block the user approved.
+            if self.peek().kind == TokenKind::Ident && self.peek().text == "struct" {
+                let s_start = self.peek().span;
+                self.bump();
+                let name = self.expect_ident()?;
+                self.eat(TokenKind::LBrace)?;
+                let mut fields = Vec::new();
+                while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                    fields.push(self.parse_field()?);
+                }
+                self.eat(TokenKind::RBrace)?;
+                structs.push(RecordItem {
+                    name,
+                    fields,
+                    packed: true,
+                    span: s_start.merge(self.prev_span()),
+                });
+                continue;
+            }
+            if self.at(TokenKind::Const) {
+                let c_start = self.peek().span;
+                self.bump();
+                let name = self.expect_ident()?;
+                self.eat(TokenKind::Eq)?;
+                let tok = self.bump();
+                if tok.kind != TokenKind::Int {
+                    return Err(format!(
+                        "{}: extern const '{}' needs an integer literal",
+                        c_start, name
+                    ));
+                }
+                consts.push(ExternConst {
+                    name,
+                    value: tok.int,
+                    span: c_start.merge(self.prev_span()),
+                });
+                continue;
+            }
             let (exp, sym) = self.parse_fn_attrs()?;
             let mut f = self.parse_extern_fn()?;
             f.export_name = exp;
@@ -455,6 +499,8 @@ impl Parser {
         Ok(ExternItem {
             lib,
             funcs,
+            structs,
+            consts,
             span: start.merge(self.prev_span()),
         })
     }
@@ -683,6 +729,17 @@ impl Parser {
                 let inner = self.parse_type()?;
                 self.eat_gt()?;
                 Ok(TypeAst::Ref(Box::new(inner)))
+            }
+            // A4 (PRODUCTION_READY_UPGRADE.md): `own<T>` — an owned
+            // handle, moved on assignment. Parsed as a soft keyword
+            // (no TokenKind — programs using 'own' as a type name
+            // keep working).
+            TokenKind::Ident if self.peek().text == "own" => {
+                self.bump();
+                self.eat(TokenKind::Lt)?;
+                let inner = self.parse_type()?;
+                self.eat_gt()?;
+                Ok(TypeAst::Own(Box::new(inner)))
             }
             TokenKind::Fn => {
                 self.bump();
@@ -1332,6 +1389,18 @@ impl Parser {
         let mut types = vec![first_ty];
         let mut has_per_var_types = false;
         let mut names = vec![self.expect_ident()?];
+        // A6 (PRODUCTION_READY_UPGRADE.md): the C-style fixed-array
+        // declarator — `int grid[16]` puts the dimension on the name,
+        // desugared into the declared type.
+        if self.at(TokenKind::LBracket) {
+            self.bump();
+            let dim = self.bump();
+            if dim.kind != TokenKind::Int {
+                return Err(format!("{}: array dimension must be an integer literal", dim.span));
+            }
+            self.eat(TokenKind::RBracket)?;
+            types[0] = TypeAst::Array(Box::new(types[0].clone()), dim.int);
+        }
         while self.eat_if(TokenKind::Comma) {
             let save = self.pos;
             if is_type_start(self.peek_kind()) {

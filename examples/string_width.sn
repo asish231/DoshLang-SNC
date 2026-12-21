@@ -1,0 +1,39 @@
+// A5a — Unicode display metrics (PRODUCTION_READY_UPGRADE.md):
+//   str.width()      — terminal columns (wide CJK/emoji = 2, combining = 0)
+//   str.char_count() — codepoints (bytes != characters)
+// These replace doshvibe/term.c's dv_cols_of / dv_prev_char_len family:
+// wrapping, alignment and cursor math are now doable in SNlang itself.
+
+fn main() {
+    str plain = "hello"
+    str wide = "漢字"
+    str emoji = "😀!"
+    str combo = "e\u{0301}"     // e + combining acute
+    str mixed = "a漢b😀"
+
+    print(plain.width())        // 5
+    print(plain.char_count())   // 5
+    print(wide.width())         // 4 — two CJK chars, two columns each
+    print(wide.char_count())    // 2
+    print(emoji.width())        // 3 — emoji is two columns
+    print(combo.width())        // 1 — the combining accent adds no column
+    print(combo.char_count())   // 2
+    print(mixed.width())        // 6 — 1+2+1+2
+    print(plain.length())       // 5 bytes; byte length stays available
+
+    // The practical shape: pad a string to a display width (what every
+    // TUI column layout needs), written in SNlang, not C:
+    str label = "配置😀"
+    print(pad_to(label, 10) + "|")
+}
+
+fn pad_to(str s, int want) -> str {
+    int w = s.width()
+    str out = s
+    int i = 0
+    while (i < want - w) {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
