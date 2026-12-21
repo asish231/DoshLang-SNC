@@ -175,7 +175,9 @@ struct Cx<'a> {
     terminated: bool,
     cur_block: String,
     current_fn_ret: Type,
-    defers: Vec<(Vec<Stmt>, bool)>,
+    /// Alloca holding this frame's defer-stack mark (`sn_defer_mark`),
+    /// set up only when the body contains at least one defer/errdefer.
+    defer_mark: Option<String>,
     current_nursery: Option<String>,
     active_locks: Vec<String>,
     active_nurseries: Vec<String>,
@@ -666,7 +668,7 @@ fn lower_init_globals(
         terminated: false,
         cur_block: "entry".into(),
         current_fn_ret: Type::Void,
-        defers: Vec::new(),
+        defer_mark: None,
         current_nursery: None,
         active_locks: Vec::new(),
         active_nurseries: Vec::new(),
@@ -823,7 +825,7 @@ fn lower_fn(
         terminated: false,
         cur_block: "entry".into(),
         current_fn_ret: ret_ty.clone(),
-        defers: Vec::new(),
+        defer_mark: None,
         current_nursery: None,
         active_locks: Vec::new(),
         active_nurseries: Vec::new(),
@@ -839,10 +841,14 @@ fn lower_fn(
         // is compile-time only — the runtime sees just these.
         contract_entry: db
             .contract_entry_checks
-            .get(&fn_key)
+            .get(&crate::check::contract_key(f.span.file, bp.as_deref(), &f.name))
             .cloned()
             .unwrap_or_default(),
-        contract_exit: db.contract_exit_checks.get(&fn_key).cloned().unwrap_or_default(),
+        contract_exit: db
+            .contract_exit_checks
+            .get(&crate::check::contract_key(f.span.file, bp.as_deref(), &f.name))
+            .cloned()
+            .unwrap_or_default(),
     };
     let mut params_ll = Vec::new();
     if bp.is_some() && !f.is_static {
@@ -907,6 +913,7 @@ fn lower_fn(
     // Module-scope initializers run in `sn_init_globals()`, called from
     // the C entry wrapper `@main` (or via `raw_init_globals()` in reactor
     // modules) so `sn_fn_main` begins directly on user source line 1.
+    cx.setup_defer_mark(&f.body);
     for s in &f.body {
         cx.stmt(s);
     }
@@ -1798,6 +1805,18 @@ impl Cx<'_> {
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
                     let (r, t) = self.expr(v);
+                    // A void function may `return <void expr>` (e.g.
+                    // `return super.m()` where the parent method is void):
+                    // evaluate the expression, then leave like a bare return.
+                    if self.current_fn_ret == Type::Void {
+                        let _ = (r, t);
+                        if !self.contract_exit.is_empty() {
+                            self.contract_exit_check(None);
+                        }
+                        self.exit_active_scopes_with_err(None);
+                        self.line("ret void");
+                        return;
+                    }
                     // SWARM RABBIT HOLE — Wave 15 (Impl-T): the fn-exit
                     // degraded-ensures assertions — evaluated at the
                     // return point, result bound to the (coerced)
@@ -1808,8 +1827,7 @@ impl Cx<'_> {
                         let (rc, _) = self.coerce(r.clone(), &t, &rt);
                         self.contract_exit_check(Some((rc, rt)));
                     }
-                    let has_errdefers = self.defers.iter().any(|(_, is_err)| *is_err);
-                    let err_cond = if has_errdefers {
+                    let err_cond = if self.defer_mark.is_some() {
                         match &t {
                             Type::Error => {
                                 let is_err = self.t();
@@ -1970,13 +1988,70 @@ impl Cx<'_> {
                         self.line(&format!("store {} {vr}, ptr {fp}", llty(&f.ty)));
                     }
                 }
-                let mut pos = 0usize;
+                // Evaluate every argument exactly once, in source order. An
+                // argument that binds an `inout` `create` parameter is
+                // evaluated as an lvalue address, not a value.
+                enum CtorArg {
+                    Named(String, String, Type, bool),
+                    Pos(String, Type, bool),
+                }
+                let create_sig = self.db.funcs.get(&format!("{resolved}::create")).cloned();
+                let has_create = create_sig.is_some();
+                let mut evald: Vec<CtorArg> = Vec::new();
+                let mut epos = 0usize;
                 for a in args {
                     match a {
                         Arg::Named { name: fnm, value } => {
+                            let is_inout = create_sig
+                                .as_ref()
+                                .and_then(|s| s.params.iter().position(|p| p.0 == *fnm))
+                                .and_then(|i| {
+                                    create_sig.as_ref().and_then(|s| s.inout_params.get(i).copied())
+                                })
+                                .unwrap_or(false);
+                            let (v, t) = if is_inout {
+                                self.lvalue_addr(value)
+                            } else {
+                                self.expr(value)
+                            };
+                            evald.push(CtorArg::Named(fnm.clone(), v, t, is_inout));
+                        }
+                        Arg::Pos(value) => {
+                            let is_inout = create_sig
+                                .as_ref()
+                                .and_then(|s| s.inout_params.get(epos).copied())
+                                .unwrap_or(false);
+                            let (v, t) = if is_inout {
+                                self.lvalue_addr(value)
+                            } else {
+                                self.expr(value)
+                            };
+                            evald.push(CtorArg::Pos(v, t, is_inout));
+                            epos += 1;
+                        }
+                        Arg::Inout(value) => {
+                            let (v, t) = self.lvalue_addr(value);
+                            evald.push(CtorArg::Pos(v, t, true));
+                            epos += 1;
+                        }
+                    }
+                }
+                // Field initialisation: named args match fields by name;
+                // positional args match fields in declaration order only
+                // when there is no create (with a create they are its args).
+                let mut pos_idx = 0usize;
+                for a in &evald {
+                    match a {
+                        CtorArg::Named(fnm, v, vt, is_addr) => {
                             if let Some(f) = info.fields.iter().find(|f| f.name == *fnm) {
-                                let (vr, vt) = self.expr(value);
-                                let (vr, _) = self.coerce(vr, &vt, &f.ty);
+                                let src = if *is_addr {
+                                    let r = self.t();
+                                    self.line(&format!("{r} = load {}, ptr {v}", llty(vt)));
+                                    r
+                                } else {
+                                    v.clone()
+                                };
+                                let (vr, _) = self.coerce(src, vt, &f.ty);
                                 let fp = self.t();
                                 self.line(&format!(
                                     "{fp} = getelementptr i8, ptr {obj}, i64 {}",
@@ -1985,24 +2060,92 @@ impl Cx<'_> {
                                 self.line(&format!("store {} {vr}, ptr {fp}", llty(&f.ty)));
                             }
                         }
-                        Arg::Pos(value) | Arg::Inout(value) => {
-                            if let Some(f) = info.fields.get(pos) {
-                                let (vr, vt) = self.expr(value);
-                                let (vr, _) = self.coerce(vr, &vt, &f.ty);
-                                let fp = self.t();
-                                self.line(&format!(
-                                    "{fp} = getelementptr i8, ptr {obj}, i64 {}",
-                                    f.offset
-                                ));
-                                self.line(&format!("store {} {vr}, ptr {fp}", llty(&f.ty)));
+                        CtorArg::Pos(v, vt, is_addr) => {
+                            if !has_create {
+                                if let Some(f) = info.fields.get(pos_idx) {
+                                    let src = if *is_addr {
+                                        let r = self.t();
+                                        self.line(&format!("{r} = load {}, ptr {v}", llty(vt)));
+                                        r
+                                    } else {
+                                        v.clone()
+                                    };
+                                    let (vr, _) = self.coerce(src, vt, &f.ty);
+                                    let fp = self.t();
+                                    self.line(&format!(
+                                        "{fp} = getelementptr i8, ptr {obj}, i64 {}",
+                                        f.offset
+                                    ));
+                                    self.line(&format!("store {} {vr}, ptr {fp}", llty(&f.ty)));
+                                }
                             }
-                            pos += 1;
+                            pos_idx += 1;
                         }
+                    }
+                }
+                // Constructor: an instance `create` runs on the new object
+                // with the supplied arguments; a static `create` is a
+                // factory whose returned object becomes the binding (only
+                // invoked when arguments were supplied, so a no-arg `new T
+                // t()` never recurses into the factory).
+                let mut obj_final = obj.clone();
+                if let Some(sig) = create_sig.as_ref() {
+                    let mut bound: Vec<Option<(String, Type)>> = vec![None; sig.params.len()];
+                    let mut ppos = 0usize;
+                    for a in &evald {
+                        match a {
+                            CtorArg::Pos(v, t, _) => {
+                                if ppos < sig.params.len() {
+                                    bound[ppos] = Some((v.clone(), t.clone()));
+                                }
+                                ppos += 1;
+                            }
+                            CtorArg::Named(fnm, v, t, _) => {
+                                if let Some(i) = sig.params.iter().position(|p| p.0 == *fnm) {
+                                    bound[i] = Some((v.clone(), t.clone()));
+                                }
+                            }
+                        }
+                    }
+                    let supplied = bound.iter().any(|b| b.is_some());
+                    let mut argv: Vec<String> = Vec::new();
+                    for (i, p) in sig.params.iter().enumerate() {
+                        let is_inout = sig.inout_params.get(i).copied().unwrap_or(false);
+                        if let Some((v, t)) = bound[i].take() {
+                            if is_inout {
+                                // Already an lvalue address from evaluation.
+                                argv.push(format!("ptr {v}"));
+                            } else {
+                                let (v2, _) = self.coerce(v, &t, &p.1);
+                                argv.push(format!("{} {v2}", llty(&p.1)));
+                            }
+                        } else if let Some(Some(dflt)) = sig.defaults.get(i) {
+                            let (dv, dt) = self.expr(dflt);
+                            let (dv2, _) = self.coerce(dv, &dt, &p.1);
+                            argv.push(format!("{} {dv2}", llty(&p.1)));
+                        } else if is_inout || p.1.is_ptr() || matches!(p.1, Type::Optional(_)) {
+                            argv.push("ptr null".into());
+                        } else if p.1 == Type::Float {
+                            argv.push("double 0.0".into());
+                        } else if matches!(p.1, Type::Tuple(_)) {
+                            argv.push(format!("{} zeroinitializer", llty(&p.1)));
+                        } else {
+                            argv.push(format!("{} 0", llty(&p.1)));
+                        }
+                    }
+                    if !sig.is_static {
+                        let mut full = vec![format!("ptr {obj}")];
+                        full.extend(argv);
+                        self.line(&format!("call void @{}({})", sig.llvm, full.join(", ")));
+                    } else if supplied {
+                        let r = self.t();
+                        self.line(&format!("{r} = call ptr @{}({})", sig.llvm, argv.join(", ")));
+                        obj_final = r;
                     }
                 }
                 let an = format!("%v_{name}");
                 self.emit_alloca(&format!("{an} = alloca ptr"));
-                self.line(&format!("store ptr {obj}, ptr {an}"));
+                self.line(&format!("store ptr {obj_final}, ptr {an}"));
                 self.locals
                     .insert(name.clone(), (an, Type::Blueprint(resolved.clone())));
                 self.concrete_types.insert(name.clone(), resolved.clone());
@@ -2011,17 +2154,19 @@ impl Cx<'_> {
                     // anything after the loop.
                     self.loop_locals.insert(name.clone());
                 }
-                if let Some(sig) = self.db.funcs.get(&format!("{resolved}::create")) {
-                    if !sig.is_static {
-                        self.line(&format!("call void @sn_m_{resolved}_create(ptr {obj})"));
-                    }
-                }
             }
             Stmt::Defer { body, .. } => {
-                self.defers.push((body.clone(), false));
+                // Function-scoped, dynamic defer: capture the referenced
+                // locals by value into a closure and register it on the
+                // runtime defer stack at the point control reaches this
+                // statement. It runs at function exit only if it was
+                // actually reached (once per iteration inside a loop).
+                let clos = self.lower_closure(&[], &Type::Void, body, None);
+                self.line(&format!("call void @sn_defer_push(ptr {clos}, i64 0)"));
             }
             Stmt::ErrDefer { body, .. } => {
-                self.defers.push((body.clone(), true));
+                let clos = self.lower_closure(&[], &Type::Void, body, None);
+                self.line(&format!("call void @sn_defer_push(ptr {clos}, i64 1)"));
             }
             Stmt::Region { body, .. } => {
                 // SWARM RABBIT HOLE — D0 gap #2/#3 (Impl-B, Wave 5): the
@@ -2252,7 +2397,7 @@ impl Cx<'_> {
     }
 
     fn exit_active_scopes_with_err(&mut self, err_cond: Option<&str>) {
-        self.emit_defers(err_cond);
+        self.unwind_defers(err_cond);
         self.release_active_locks();
         let regions = self.active_regions.clone();
         for wm in regions.iter().rev() {
@@ -2264,40 +2409,95 @@ impl Cx<'_> {
         }
     }
 
-    fn emit_defers(&mut self, err_cond: Option<&str>) {
-        let has_errdefers = self.defers.iter().any(|(_, is_err)| *is_err);
-        let ds = self.defers.clone();
-        for (body, is_errdefer) in ds.iter().rev() {
-            if !*is_errdefer {
-                for s in body {
-                    self.stmt(s);
-                }
-            } else if has_errdefers {
-                match err_cond {
-                    None => {
-                        // Clean success return: do not run errdefer.
+    /// True when any statement in the tree (outside nested fns) is a
+    /// defer / errdefer. Frames without one pay nothing: no mark, no
+    /// unwind call.
+    fn stmts_have_defer(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Defer { .. } | Stmt::ErrDefer { .. } => return true,
+                Stmt::If { then_body, else_ifs, else_body, .. } => {
+                    if Self::stmts_have_defer(then_body) {
+                        return true;
                     }
-                    Some("1") | Some("true") => {
-                        for s in body {
-                            self.stmt(s);
-                        }
+                    if else_ifs.iter().any(|(_, b)| Self::stmts_have_defer(b)) {
+                        return true;
                     }
-                    Some(cond) => {
-                        let run = self.l("errdef_run");
-                        let cont = self.l("errdef_cont");
-                        self.line(&format!("br i1 {cond}, label %{run}, label %{cont}"));
-                        self.raw(&format!("{run}:"));
-                        for s in body {
-                            self.stmt(s);
+                    if let Some(b) = else_body {
+                        if Self::stmts_have_defer(b) {
+                            return true;
                         }
-                        if !self.terminated {
-                            self.line(&format!("br label %{cont}"));
-                        }
-                        self.raw(&format!("{cont}:"));
                     }
                 }
+                Stmt::While { body, .. }
+                | Stmt::ForCount { body, .. }
+                | Stmt::ForIn { body, .. }
+                | Stmt::Region { body, .. }
+                | Stmt::NurseryBlock { body, .. }
+                | Stmt::Frozen { body, .. }
+                | Stmt::Unfrozen { body, .. }
+                | Stmt::LockBlock { body, .. }
+                | Stmt::SpawnBlock { body, .. }
+                | Stmt::GoroutineBlock { body, .. }
+                | Stmt::Wave { body, .. } => {
+                    if Self::stmts_have_defer(body) {
+                        return true;
+                    }
+                }
+                Stmt::Match { arms, default, .. } => {
+                    if arms.iter().any(|(_, b)| Self::stmts_have_defer(b)) {
+                        return true;
+                    }
+                    if let Some(b) = default {
+                        if Self::stmts_have_defer(b) {
+                            return true;
+                        }
+                    }
+                }
+                Stmt::Guard { else_body, .. } => {
+                    if Self::stmts_have_defer(else_body) {
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
+        false
+    }
+
+    /// Record the frame's defer-stack mark at function entry (only when
+    /// the body actually contains a defer/errdefer).
+    fn setup_defer_mark(&mut self, body: &[Stmt]) {
+        if Self::stmts_have_defer(body) {
+            // A unique temp name, never `%v_<param>`: a hardcoded
+            // `%v_dmark` collided with a user parameter literally named
+            // `dmark` ("multiple definition of local value 'v_dmark'").
+            let an = self.t();
+            self.emit_alloca(&format!("{an} = alloca i64"));
+            let m = self.t();
+            self.line(&format!("{m} = call i64 @sn_defer_mark()"));
+            self.line(&format!("store i64 {m}, ptr {an}"));
+            self.defer_mark = Some(an);
+        }
+    }
+
+    /// Run every defer/errdefer registered since this frame's mark, LIFO,
+    /// and pop them. errdefer entries run only when `err_cond` says the
+    /// frame is exiting with an error.
+    fn unwind_defers(&mut self, err_cond: Option<&str>) {
+        let Some(mark) = self.defer_mark.clone() else { return };
+        let m = self.t();
+        self.line(&format!("{m} = load i64, ptr {mark}"));
+        let e = match err_cond {
+            None => "0".to_string(),
+            Some("1") | Some("true") => "1".to_string(),
+            Some(c) => {
+                let z = self.t();
+                self.line(&format!("{z} = zext i1 {c} to i64"));
+                z
+            }
+        };
+        self.line(&format!("call void @sn_defer_unwind(i64 {m}, i64 {e})"));
     }
 
     fn if_chain(
@@ -2343,7 +2543,16 @@ impl Cx<'_> {
         caps.retain(|n| self.locals.contains_key(n));
         caps.sort();
         caps.dedup();
-        let id = self.l("sp");
+        // Function-level label counters restart per function, so the
+        // spawn-body symbol must come from a module-global sequence (the
+        // same trap that made two functions each emit `sn_spawn_sp1`).
+        static SPAWN_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let id = format!(
+            "{}_{}",
+            self.fn_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+            SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let fname = format!("sn_spawn_{id}");
         let env = self.t();
         let nursery_extra = if active_nursery.is_some() { 1 } else { 0 };
@@ -2402,7 +2611,7 @@ impl Cx<'_> {
                 terminated: false,
                 cur_block: "entry".into(),
                 current_fn_ret: Type::Void,
-                defers: Vec::new(),
+                defer_mark: None,
                 current_nursery: None,
                 active_locks: Vec::new(),
                 active_nurseries: Vec::new(),
@@ -2441,10 +2650,11 @@ impl Cx<'_> {
             } else {
                 None
             };
+            child.setup_defer_mark(body);
             for s in body {
                 child.stmt(s);
             }
-            child.emit_defers(None);
+            child.unwind_defers(None);
             child.release_active_locks();
             child.release_active_locks();
             if !child.terminated {
@@ -2726,7 +2936,11 @@ impl Cx<'_> {
                     .and_then(|bp| self.db.blueprints.get(bp))
                     .and_then(|b| b.parent.clone())
                     .unwrap_or_default();
-                let llvm = format!("sn_m_{parent}_{method}");
+                let sig = self.db.funcs.get(&format!("{parent}::{method}")).cloned();
+                let llvm = sig
+                    .as_ref()
+                    .map(|s| s.llvm.clone())
+                    .unwrap_or_else(|| format!("sn_m_{parent}_{method}"));
                 let self_val = if let Some((an, _)) = self.locals.get("self").cloned() {
                     if an.starts_with("%p_") {
                         an
@@ -2740,25 +2954,79 @@ impl Cx<'_> {
                     self.line(&format!("{r} = load ptr, ptr %v_self"));
                     r
                 };
-                let mut argv = vec![format!("ptr {self_val}")];
-                let mut vs = Vec::new();
+                // Bind arguments to the parent signature the same way a
+                // direct method call does: positional by index, named by
+                // name, defaults materialised for the rest, `inout`
+                // parameters passed as addresses. Emitting only the written
+                // arguments produced a call with the wrong arity whenever
+                // the parent declared a defaulted parameter.
+                let mut bound: Vec<Option<(String, Type)>> =
+                    vec![None; sig.as_ref().map(|s| s.params.len()).unwrap_or(0)];
+                let mut ppos = 0usize;
                 for a in args {
                     match a {
                         Arg::Pos(e) | Arg::Inout(e) => {
-                            let (v, t) = self.expr(e);
-                            vs.push((v, t));
+                            let is_inout = sig
+                                .as_ref()
+                                .and_then(|s| s.inout_params.get(ppos).copied())
+                                .unwrap_or(false)
+                                || matches!(a, Arg::Inout(_));
+                            let (v, t) = if is_inout {
+                                self.lvalue_addr(e)
+                            } else {
+                                self.expr(e)
+                            };
+                            if ppos < bound.len() {
+                                bound[ppos] = Some((v, t));
+                            }
+                            ppos += 1;
                         }
-                        Arg::Named { value, .. } => {
-                            let (v, t) = self.expr(value);
-                            vs.push((v, t));
+                        Arg::Named { name, value } => {
+                            let idx = sig
+                                .as_ref()
+                                .and_then(|s| s.params.iter().position(|p| p.0 == *name));
+                            let is_inout = idx
+                                .and_then(|i| sig.as_ref().and_then(|s| s.inout_params.get(i).copied()))
+                                .unwrap_or(false);
+                            let (v, t) = if is_inout {
+                                self.lvalue_addr(value)
+                            } else {
+                                self.expr(value)
+                            };
+                            if let Some(i) = idx {
+                                bound[i] = Some((v, t));
+                            }
                         }
                     }
                 }
-                for (v, t) in &vs {
-                    argv.push(format!("{} {v}", llty(t)));
+                let mut argv = Vec::new();
+                if !sig.as_ref().map(|s| s.is_static).unwrap_or(false) {
+                    argv.push(format!("ptr {self_val}"));
                 }
-                let sig = self.db.funcs.get(&format!("{parent}::{method}")).cloned();
-                if let Some(sig) = sig {
+                if let Some(sig) = sig.as_ref() {
+                    for (i, p) in sig.params.iter().enumerate() {
+                        let is_inout = sig.inout_params.get(i).copied().unwrap_or(false);
+                        if let Some((v, t)) = bound[i].take() {
+                            if is_inout {
+                                argv.push(format!("ptr {v}"));
+                            } else {
+                                let (v2, _) = self.coerce(v, &t, &p.1);
+                                argv.push(format!("{} {v2}", llty(&p.1)));
+                            }
+                        } else if let Some(Some(dflt)) = sig.defaults.get(i) {
+                            let (dv, dt) = self.expr(dflt);
+                            let (dv2, _) = self.coerce(dv, &dt, &p.1);
+                            argv.push(format!("{} {dv2}", llty(&p.1)));
+                        } else if is_inout || p.1.is_ptr() || matches!(p.1, Type::Optional(_)) {
+                            argv.push("ptr null".into());
+                        } else if p.1 == Type::Float {
+                            argv.push("double 0.0".into());
+                        } else if matches!(p.1, Type::Tuple(_)) {
+                            argv.push(format!("{} zeroinitializer", llty(&p.1)));
+                        } else {
+                            argv.push(format!("{} 0", llty(&p.1)));
+                        }
+                    }
                     if sig.ret == Type::Void {
                         self.line(&format!("call void @{llvm}({})", argv.join(", ")));
                         ("0".into(), Type::Void)
@@ -2769,7 +3037,7 @@ impl Cx<'_> {
                             llty_ret(&sig.ret),
                             argv.join(", ")
                         ));
-                        (r, sig.ret)
+                        (r, sig.ret.clone())
                     }
                 } else {
                     ("0".into(), Type::Void)
@@ -6968,7 +7236,15 @@ impl Cx<'_> {
         caps.retain(|n| self.locals.contains_key(n) && !pnames.contains(n) && self_name != Some(n.as_str()));
         caps.sort();
         caps.dedup();
-        let id = self.l("lam");
+        // Function-level label counters restart per function, so lambda
+        // symbol names must come from a module-global sequence instead.
+        static LAMBDA_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let id = format!(
+            "{}_{}",
+            self.fn_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+            LAMBDA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let fname = format!("sn_lambda_{id}");
         let env = self.t();
         let nbytes = (caps.len() * 8) as i64;
@@ -7017,7 +7293,7 @@ impl Cx<'_> {
                 terminated: false,
                 cur_block: "entry".into(),
                 current_fn_ret: ret.clone(),
-                defers: Vec::new(),
+                defer_mark: None,
                 current_nursery: None,
                 active_locks: Vec::new(),
                 active_nurseries: Vec::new(),
@@ -7067,10 +7343,11 @@ impl Cx<'_> {
                 };
                 child.locals.insert(sn.to_string(), (an, ty));
             }
+            child.setup_defer_mark(body);
             for s in body {
                 child.stmt(s);
             }
-            child.emit_defers(None);
+            child.unwind_defers(None);
             child.release_active_locks();
             if matches!(ret, Type::Void) {
                 child.line("ret void");
@@ -7148,7 +7425,7 @@ fn lower_ext_fn(
         terminated: false,
         cur_block: "entry".into(),
         current_fn_ret: ret_ty.clone(),
-        defers: Vec::new(),
+        defer_mark: None,
         current_nursery: None,
         active_locks: Vec::new(),
         active_nurseries: Vec::new(),
@@ -7183,6 +7460,7 @@ fn lower_ext_fn(
         }
         cx.locals.insert(p.name.clone(), (an, t));
     }
+    cx.setup_defer_mark(&f.body);
     for s in &f.body {
         cx.stmt(s);
     }
@@ -7408,6 +7686,31 @@ fn walk_expr(e: &Expr, out: &mut Vec<String>) {
             walk_expr(index, out);
         }
         ExprKind::Member { base, .. } => walk_expr(base, out),
+        ExprKind::Interpolate { parts } => {
+            for p in parts {
+                if let crate::ast::InterpPart::Expr(e) = p {
+                    walk_expr(e, out);
+                }
+            }
+        }
+        ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+            for x in xs {
+                walk_expr(x, out);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                walk_expr(k, out);
+                walk_expr(v, out);
+            }
+        }
+        ExprKind::SuperCall { args, .. } => {
+            for a in args {
+                match a {
+                    Arg::Pos(e) | Arg::Inout(e) | Arg::Named { value: e, .. } => walk_expr(e, out),
+                }
+            }
+        }
         _ => {}
     }
 }

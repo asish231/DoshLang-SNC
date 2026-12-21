@@ -322,6 +322,12 @@ declare void @sn_panic(ptr)
 ; runtime — only the atoms it could not discharge do). The message is
 ; the raw @.str global (already NUL-terminated for the fprintf).
 declare void @sn_contract_assert(i64, ptr)
+; Function-scoped dynamic defer stack (runtime.c): mark on frame entry,
+; push a closure when a defer/errdefer statement is reached, unwind to
+; the mark on every exit path (LIFO; errdefer only when err != 0).
+declare i64 @sn_defer_mark()
+declare void @sn_defer_push(ptr, i64)
+declare void @sn_defer_unwind(i64, i64)
 declare ptr @sn_alloc(i64)
 declare void @sn_free(ptr)
 declare ptr @sn_box_i64(i64)

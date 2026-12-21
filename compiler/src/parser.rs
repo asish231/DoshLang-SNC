@@ -2267,6 +2267,7 @@ impl Parser {
                 | TokenKind::False
                 | TokenKind::None
                 | TokenKind::SelfKw
+                | TokenKind::Super
                 | TokenKind::LParen
                 | TokenKind::LBracket
                 | TokenKind::LBrace

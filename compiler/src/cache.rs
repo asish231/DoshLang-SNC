@@ -100,6 +100,20 @@ pub fn fingerprint(
     }
     for lib in libs {
         h = mix(h, lib);
+        // A linked object/archive (e.g. `extern "native/build/term.o"`) is a
+        // build input: fold its bytes in so rebuilding the shim invalidates
+        // the cached binary. Without this a changed .o kept serving the old
+        // executable from the cache (the "stale shim" trap for CLI tools).
+        // Only hash regular files: `std::fs::read` on a FIFO/char device
+        // blocks forever on open, and a linked "lib" that is not a plain
+        // file has no stable byte content to key on anyway.
+        let is_regular = std::fs::metadata(lib).map(|m| m.is_file()).unwrap_or(false);
+        if is_regular {
+            if let Ok(bytes) = std::fs::read(lib) {
+                h = fnv(h, &bytes);
+                h = mix(h, &format!(";len={}", bytes.len()));
+            }
+        }
     }
     format!("{h:016x}")
 }
@@ -227,6 +241,19 @@ mod tests {
         runtime: &[u8],
     ) -> String {
         fingerprint(files, "triple", opt, libs, coverage, "clang", runtime)
+    }
+
+    #[test]
+    fn fingerprint_covers_linked_object_contents() {
+        let dir = std::env::temp_dir();
+        let p = dir.join(format!("snc_fp_test_{}.o", std::process::id()));
+        std::fs::write(&p, b"shim-v1").unwrap();
+        let libs = vec![p.to_string_lossy().to_string()];
+        let a = fp(&files(), "2", &libs, false, b"rt");
+        std::fs::write(&p, b"shim-v2").unwrap();
+        let b = fp(&files(), "2", &libs, false, b"rt");
+        let _ = std::fs::remove_file(&p);
+        assert_ne!(a, b, "changing a linked object must change the fingerprint");
     }
 
     #[test]

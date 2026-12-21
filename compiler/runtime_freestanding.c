@@ -311,3 +311,69 @@ void *sn_obj_new(int64_t sz, int64_t kind, void *vtable) {
     return NULL;
 }
 int64_t sn_enum_eq(void *a, void *b) { return a == b ? 1 : 0; }
+
+/* Closures ---------------------------------------------------------------
+ * `defer`/`errdefer` lower to zero-arg closures pushed on a runtime stack,
+ * and lambdas use the same closure representation, so freestanding builds
+ * need these three symbols too (they used to be needed only by lambdas,
+ * which is why their absence only surfaced once defer became dynamic). */
+typedef struct Clos {
+    int64_t rc;
+    int64_t kind;
+    void *fn;
+    void *env;
+} Clos;
+
+#define KIND_CLOS 9
+
+void *sn_clos_new(void *fn, void *env) {
+    Clos *c = (Clos *)calloc(1, sizeof(Clos));
+    if (!c) return NULL;
+    c->rc = 1;
+    c->kind = KIND_CLOS;
+    c->fn = fn;
+    c->env = env;
+    return c;
+}
+
+void *sn_clos_fn(void *p) { return p ? ((Clos *)p)->fn : NULL; }
+void *sn_clos_env(void *p) { return p ? ((Clos *)p)->env : NULL; }
+
+/* Defer stack ------------------------------------------------------------
+ * Function-scoped, dynamic defers: each frame takes a mark on entry and
+ * unwinds to it on every exit path, LIFO. errdefer entries only run when
+ * the exiting frame reports an error. Single-threaded here (freestanding
+ * has no pthreads), so a plain static stack is enough. */
+typedef struct {
+    void *clos;
+    int64_t is_err;
+} SnDeferEnt;
+
+static SnDeferEnt *g_dstack_items = NULL;
+static int64_t g_dstack_len = 0;
+static int64_t g_dstack_cap = 0;
+
+int64_t sn_defer_mark(void) { return g_dstack_len; }
+
+void sn_defer_push(void *clos, int64_t is_err) {
+    if (g_dstack_len == g_dstack_cap) {
+        int64_t ncap = g_dstack_cap ? g_dstack_cap * 2 : 8;
+        SnDeferEnt *ni = (SnDeferEnt *)realloc(g_dstack_items, (size_t)ncap * sizeof(SnDeferEnt));
+        if (!ni) return;
+        g_dstack_items = ni;
+        g_dstack_cap = ncap;
+    }
+    g_dstack_items[g_dstack_len].clos = clos;
+    g_dstack_items[g_dstack_len].is_err = is_err;
+    g_dstack_len++;
+}
+
+void sn_defer_unwind(int64_t mark, int64_t is_err) {
+    while (g_dstack_len > mark) {
+        SnDeferEnt e = g_dstack_items[--g_dstack_len];
+        if (e.is_err && !is_err) continue;
+        void *fn = sn_clos_fn(e.clos);
+        void *env = sn_clos_env(e.clos);
+        if (fn) ((void (*)(void *))(uintptr_t)fn)(env);
+    }
+}

@@ -6524,6 +6524,59 @@ static void *sn_clos_call1(void *clos, void *arg) {
     return fn(c->env, arg);
 }
 
+/* ---- defer stack -------------------------------------------------------
+ * Function-scoped, dynamic defers (Go-style): a `defer` statement pushes a
+ * zero-arg closure at the point control actually reaches it (capturing the
+ * referenced locals by value in the closure env). Each function frame takes
+ * a mark on entry and unwinds to it on every exit path; entries run LIFO.
+ * errdefer entries only run when the exiting frame reports an error.
+ * This makes `if (false) { defer ... }` a no-op and makes a defer inside a
+ * loop run once per iteration with that iteration's captured values. */
+typedef struct {
+    void *clos;
+    int64_t is_err;
+} SnDeferEnt;
+
+typedef struct {
+    SnDeferEnt *items;
+    int64_t len;
+    int64_t cap;
+} SnDeferStack;
+
+static SN_TLS SnDeferStack *sn_dstack = NULL;
+
+int64_t sn_defer_mark(void) {
+    return sn_dstack ? sn_dstack->len : 0;
+}
+
+void sn_defer_push(void *clos, int64_t is_err) {
+    if (!sn_dstack) {
+        sn_dstack = (SnDeferStack *)calloc(1, sizeof(SnDeferStack));
+        if (!sn_dstack) return;
+    }
+    if (sn_dstack->len == sn_dstack->cap) {
+        int64_t ncap = sn_dstack->cap ? sn_dstack->cap * 2 : 8;
+        SnDeferEnt *ni = (SnDeferEnt *)realloc(sn_dstack->items, (size_t)ncap * sizeof(SnDeferEnt));
+        if (!ni) return;
+        sn_dstack->items = ni;
+        sn_dstack->cap = ncap;
+    }
+    sn_dstack->items[sn_dstack->len].clos = clos;
+    sn_dstack->items[sn_dstack->len].is_err = is_err;
+    sn_dstack->len++;
+}
+
+void sn_defer_unwind(int64_t mark, int64_t is_err) {
+    if (!sn_dstack) return;
+    while (sn_dstack->len > mark) {
+        SnDeferEnt e = sn_dstack->items[--sn_dstack->len];
+        if (e.is_err && !is_err) continue;
+        void *fn = sn_clos_fn(e.clos);
+        void *env = sn_clos_env(e.clos);
+        if (fn) ((void (*)(void *))(uintptr_t)fn)(env);
+    }
+}
+
 /* JSON: [rc, kind, tag, ival, pval] */
 enum { J_NULL = 0, J_BOOL = 1, J_INT = 2, J_STR = 3, J_ARR = 4, J_OBJ = 5 };
 

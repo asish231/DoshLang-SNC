@@ -575,6 +575,10 @@ struct Checker<'a> {
     /// (module-level statements, extension-method walks) so nothing is
     /// misattributed to a stale caller.
     current_fn_key: Option<String>,
+    /// The checked function's contract-table key (see `contract_key`);
+    /// None outside a function body. Kept separate from `current_fn_key`
+    /// because the summary key does not qualify module functions by file.
+    current_contract_key: Option<String>,
     /// This function's own inout params: (name, sig-space index).
     current_inout_params: Vec<(String, usize)>,
     // --- SWARM RABBIT HOLE — Wave 10 (Impl-O): DIFF-4, the global-pool
@@ -910,6 +914,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
             lane_of: HashMap::new(),
             gc_managed: HashSet::new(),
             current_fn_key: None,
+            current_contract_key: None,
             current_inout_params: Vec::new(),
             handle_home: HashMap::new(),
             unfrozen_stack: Vec::new(),
@@ -1003,6 +1008,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
             lane_of: HashMap::new(),
             gc_managed: HashSet::new(),
             current_fn_key: None,
+            current_contract_key: None,
             current_inout_params: Vec::new(),
             handle_home: HashMap::new(),
             unfrozen_stack: Vec::new(),
@@ -1049,6 +1055,18 @@ pub fn fn_summary_key(bp: Option<&str>, name: &str) -> String {
 /// The same key, derived from a callee's FuncSig.
 fn summary_key_of(sig: &FuncSig) -> String {
     fn_summary_key(sig.blueprint.as_deref(), &sig.name)
+}
+
+/// Contract-table key: unique per function DEFINITION. Blueprint methods
+/// use `{Blueprint}::{method}`; module functions (stdlib modules, sibling
+/// modules, and the main file) use the same `__mod_{file}::{name}` key
+/// that `db.funcs` / `resolved_calls` already use, so two modules that
+/// define a function with the same name never share contract clauses.
+pub fn contract_key(file: u32, bp: Option<&str>, name: &str) -> String {
+    match bp {
+        Some(b) => format!("{b}::{name}"),
+        None => format!("__mod_{file}::{name}"),
+    }
 }
 
 /// SWARM RABBIT HOLE — Wave 6 (Impl-E), DIFF-1 Rule 1a: Tarjan's
@@ -2321,17 +2339,18 @@ fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
                         // the local-facts pre-walk) and run the
                         // ensures exit pass.
                         if !f.requires.is_empty() || !f.ensures.is_empty() {
-                            contract_collect_fn(f, db, diag);
+                            contract_collect_fn(f, p.file, db, diag);
                         }
-                        contract_build_ctx(f, db);
-                        if db.fn_contracts.contains_key(&f.name)
+                        contract_build_ctx(f, p.file, db);
+                        let ckey = contract_key(p.file, None, &f.name);
+                        if db.fn_contracts.contains_key(&ckey)
                             && db
                                 .fn_contracts
-                                .get(&f.name)
+                                .get(&ckey)
                                 .map(|c| !c.ensures.is_empty())
                                 .unwrap_or(false)
                         {
-                            contract_ensures_pass(f, db, diag);
+                            contract_ensures_pass(f, p.file, db, diag);
                         }
                     }
                 }
@@ -2805,7 +2824,8 @@ fn contract_e0701(atom: &ContractAtom, fn_name: &str) -> String {
 /// Collect one function's contract: validate the clauses against the
 /// fn's signature, split to atoms, stamp the tiers, fire E0701 for
 /// Tier N in a verified fn, and record the fn table entry.
-fn contract_collect_fn(f: &FnItem, db: &mut CheckDb, diag: &mut Diagnostics) {
+fn contract_collect_fn(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Diagnostics) {
+    let ckey = contract_key(file, None, &f.name);
     if f.is_abstract {
         diag.error(
             f.span,
@@ -2895,13 +2915,14 @@ fn contract_collect_fn(f: &FnItem, db: &mut CheckDb, diag: &mut Diagnostics) {
             }
         }
     }
-    db.fn_contracts.insert(f.name.clone(), contract);
+    db.fn_contracts.insert(ckey, contract);
 }
 
 /// The per-fn context build: the local-facts pre-walk, the return set,
 /// the fall-through flag, and (for contracted fns) the entry zone —
 /// the caller-side fast path every call site inside the fn reads.
-fn contract_build_ctx(f: &FnItem, db: &mut CheckDb) {
+fn contract_build_ctx(f: &FnItem, file: u32, db: &mut CheckDb) {
+    let ckey = contract_key(file, None, &f.name);
     let mut int_params = HashSet::new();
     let mut list_params = HashSet::new();
     for p in &f.params {
@@ -2931,7 +2952,7 @@ fn contract_build_ctx(f: &FnItem, db: &mut CheckDb) {
     // not per atom per call site).
     let mut entry_zone = None;
     let mut vertices: HashMap<String, usize> = HashMap::new();
-    if let Some(contract) = db.fn_contracts.get(&f.name).cloned() {
+    if let Some(contract) = db.fn_contracts.get(&ckey).cloned() {
         if !contract.requires.is_empty() {
             let mut sv = SiteSolver::new(None, &HashMap::new(), &int_params, &list_params, false);
             for atom in &contract.requires {
@@ -2944,7 +2965,7 @@ fn contract_build_ctx(f: &FnItem, db: &mut CheckDb) {
         }
     }
     db.fn_contract_ctx.insert(
-        f.name.clone(),
+        ckey,
         FnContractCtx {
             entry_zone,
             vertices,
@@ -3882,12 +3903,13 @@ fn form_edge(f: &NormForm, op: BinOp) -> Option<(String, String, i64)> {
 /// discharged atoms). Each ensures atom then discharges, refutes, or
 /// degrades against the joined zone — the degraded atoms lower to the
 /// typed runtime assertion at every return.
-fn contract_ensures_pass(f: &FnItem, db: &mut CheckDb, diag: &mut Diagnostics) {
-    let Some(contract) = db.fn_contracts.get(&f.name).cloned() else { return };
+fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Diagnostics) {
+    let ckey = contract_key(file, None, &f.name);
+    let Some(contract) = db.fn_contracts.get(&ckey).cloned() else { return };
     if contract.ensures.is_empty() {
         return;
     }
-    let Some(ctx) = db.fn_contract_ctx.get(&f.name).cloned() else { return };
+    let Some(ctx) = db.fn_contract_ctx.get(&ckey).cloned() else { return };
     let entry = ctx.entry_zone.clone().unwrap_or_else(|| Dbm::top(1));
     let entry_vmap = ctx.vertices.clone();
     // ONE solver for the whole pass: every ensures atom and every
@@ -4022,7 +4044,7 @@ fn contract_ensures_pass(f: &FnItem, db: &mut CheckDb, diag: &mut Diagnostics) {
         }
     }
     if !degraded.is_empty() {
-        db.contract_exit_checks.insert(f.name.clone(), degraded);
+        db.contract_exit_checks.insert(ckey, degraded);
     }
 }
 
@@ -5173,8 +5195,10 @@ impl Checker<'_> {
         // after all functions are checked. Save/restore so a nested or
         // monomorphized check never leaks its key into the caller.
         let prev_fn_key = self.current_fn_key.take();
+        let prev_contract_key = self.current_contract_key.take();
         let prev_inout_params = std::mem::take(&mut self.current_inout_params);
         self.current_fn_key = Some(fn_summary_key(self.current_bp.as_deref(), &f.name));
+        self.current_contract_key = Some(contract_key(f.span.file, self.current_bp.as_deref(), &f.name));
         self.push();
         if let Some(bp) = &self.current_bp {
             if !f.is_static {
@@ -5226,6 +5250,7 @@ impl Checker<'_> {
         self.pop();
         self.in_static = prev_static;
         self.current_fn_key = prev_fn_key;
+        self.current_contract_key = prev_contract_key;
         self.current_inout_params = prev_inout_params;
     }
 
@@ -6644,7 +6669,7 @@ impl Checker<'_> {
                         ),
                     );
                 }
-                self.check_ctor_args(&bp, args, *span);
+                self.check_ctor_args(&bp, &resolved, args, *span);
                 self.declare(name, Type::Blueprint(resolved.clone()), false, *span);
                 // SWARM RABBIT HOLE — Wave 8 (Impl-L): D0 gap #6 / W2A
                 // §1.4 — `new` is the GC-heap constructor path
@@ -6956,7 +6981,27 @@ impl Checker<'_> {
         }
     }
 
-    fn check_ctor_args(&mut self, bp: &BlueprintInfo, args: &[Arg], span: Span) {
+    fn check_ctor_args(&mut self, bp: &BlueprintInfo, resolved: &str, args: &[Arg], span: Span) {
+        // Constructor model:
+        //   - named args always name a field (assigned by name) and/or a
+        //     `create` parameter (passed to create);
+        //   - positional args are arguments to `create` when the blueprint
+        //     declares one (instance create runs on the new object; a
+        //     static create acts as a factory), otherwise they initialize
+        //     fields in declaration order;
+        //   - `create` arity is checked per parameter: every parameter that
+        //     has no default must receive a value, a parameter may not be
+        //     bound twice, and a positional argument may not run past the
+        //     end of the parameter list.
+        let create = self.db.funcs.get(&format!("{resolved}::create")).cloned();
+        let has_create = create.is_some();
+        let create_params: Vec<(String, Type, bool)> = create
+            .as_ref()
+            .map(|s| s.params.clone())
+            .unwrap_or_default();
+        let mut pos_idx = 0usize;
+        // Which `create` parameters received a value, by parameter index.
+        let mut bound: Vec<bool> = vec![false; create_params.len()];
         for a in args {
             let val_expr = match a {
                 Arg::Pos(e) | Arg::Inout(e) => e,
@@ -6972,11 +7017,70 @@ impl Checker<'_> {
             }
             match a {
                 Arg::Pos(e) | Arg::Inout(e) => {
-                    self.check_expr(e);
+                    let vt = self.check_expr(e);
+                    if has_create {
+                        if let Some(p) = create_params.get(pos_idx) {
+                            let int_compat = p.1.is_fixed_int() && matches!(e.kind, ExprKind::Int(_));
+                            if !p.1.assignable_from(&vt, &self.db.blueprints) && !int_compat {
+                                self.diag.error(
+                                    e.span,
+                                    format!(
+                                        "constructor argument type mismatch: '{resolved}.create' parameter '{}' expects {}, got {vt}",
+                                        p.0, p.1
+                                    ),
+                                );
+                            }
+                            if bound[pos_idx] {
+                                self.diag.error(
+                                    e.span,
+                                    format!(
+                                        "constructor argument for '{resolved}.create' parameter '{}' given twice",
+                                        p.0
+                                    ),
+                                );
+                            }
+                            bound[pos_idx] = true;
+                        } else {
+                            self.diag.error(
+                                e.span,
+                                format!(
+                                    "too many constructor arguments for '{resolved}.create': {} parameter(s)",
+                                    create_params.len()
+                                ),
+                            );
+                        }
+                    } else if let Some(f) = bp.fields.get(pos_idx) {
+                        let int_compat = f.ty.is_fixed_int() && matches!(e.kind, ExprKind::Int(_));
+                        if !f.ty.assignable_from(&vt, &self.db.blueprints) && !int_compat {
+                            self.diag.error(
+                                e.span,
+                                format!(
+                                    "constructor field type mismatch: field '{}' expects {}, got {vt}",
+                                    f.name, f.ty
+                                ),
+                            );
+                        }
+                    } else {
+                        self.diag.error(
+                            e.span,
+                            format!(
+                                "too many constructor arguments for blueprint '{resolved}': {} field(s) and no create method",
+                                bp.fields.len()
+                            ),
+                        );
+                    }
+                    pos_idx += 1;
                 }
                 Arg::Named { name, value } => {
                     let vt = self.check_expr(value);
-                    if let Some(f) = bp.fields.iter().find(|f| f.name == *name) {
+                    // A name may match a field, a `create` parameter, or
+                    // both (the common `fn create(str name)` + `str name`
+                    // shape). Both bindings are applied, so both types
+                    // must accept the value — checking only the field let
+                    // an ill-typed `create` argument reach clang.
+                    let field_hit = bp.fields.iter().find(|f| f.name == *name);
+                    let param_idx = create_params.iter().position(|p| p.0 == *name);
+                    if let Some(f) = field_hit {
                         if matches!(f.ty, Type::List(_)) {
                             if let ExprKind::List(els) = &value.kind {
                                 if els.is_empty() {
@@ -6997,10 +7101,63 @@ impl Checker<'_> {
                         }
                         let int_compat = f.ty.is_fixed_int() && matches!(value.kind, ExprKind::Int(_));
                         if !f.ty.assignable_from(&vt, &self.db.blueprints) && !int_compat {
-                            self.diag.error(value.span, "constructor field type mismatch");
+                            self.diag.error(
+                                value.span,
+                                format!(
+                                    "constructor field type mismatch: field '{}' expects {}, got {vt}",
+                                    f.name, f.ty
+                                ),
+                            );
                         }
-                    } else {
+                    }
+                    if let Some(i) = param_idx {
+                        let p = &create_params[i];
+                        let int_compat = p.1.is_fixed_int() && matches!(value.kind, ExprKind::Int(_));
+                        if !p.1.assignable_from(&vt, &self.db.blueprints) && !int_compat {
+                            self.diag.error(
+                                value.span,
+                                format!(
+                                    "constructor argument type mismatch: '{resolved}.create' parameter '{}' expects {}, got {vt}",
+                                    p.0, p.1
+                                ),
+                            );
+                        }
+                        if bound[i] {
+                            self.diag.error(
+                                value.span,
+                                format!(
+                                    "constructor argument for '{resolved}.create' parameter '{}' given twice",
+                                    p.0
+                                ),
+                            );
+                        }
+                        bound[i] = true;
+                    }
+                    if field_hit.is_none() && param_idx.is_none() {
                         self.diag.error(span, format!("unknown field '{name}'"));
+                    }
+                }
+            }
+        }
+        if let Some(sig) = &create {
+            // A static `create` is a factory: it only runs when arguments
+            // bind one of its parameters, so `new T t()` stays legal
+            // without them (and must not recurse into the factory that
+            // builds the T). Every parameter without a default must have
+            // received a value — counting arguments was not enough, since
+            // `new T t(y: 9)` left a required `x` silently zero-filled.
+            let any_bound = bound.iter().any(|b| *b);
+            let arity_applies = !sig.is_static || any_bound;
+            if arity_applies {
+                for (i, p) in sig.params.iter().enumerate() {
+                    if !bound[i] && !p.2 {
+                        self.diag.error(
+                            span,
+                            format!(
+                                "missing argument for '{resolved}.create' parameter '{}'",
+                                p.0
+                            ),
+                        );
                     }
                 }
             }
@@ -8087,10 +8244,10 @@ impl Checker<'_> {
                     return Type::Void;
                 };
                 let mkey = format!("__mod_{target_file}::{name}");
-                self.db.resolved_calls.insert((span.file, span.start, span.end), mkey);
+                self.db.resolved_calls.insert((span.file, span.start, span.end), mkey.clone());
                 self.check_arity(&sig, args, span);
-                if self.db.fn_contracts.contains_key(name) {
-                    self.contract_check_call_site(name, &sig, args, span);
+                if self.db.fn_contracts.contains_key(&mkey) {
+                    self.contract_check_call_site(&mkey, &sig, args, span);
                 }
                 if sig.is_extern {
                     self.check_extern_args(&sig, args, span);
@@ -8373,7 +8530,7 @@ impl Checker<'_> {
             self.db.funcs.get(n).cloned().map(|sig| (n.to_string(), sig))
         };
         if let Some((key, sig)) = resolved {
-            self.db.resolved_calls.insert((span.file, span.start, span.end), key);
+            self.db.resolved_calls.insert((span.file, span.start, span.end), key.clone());
             self.check_arity(&sig, args, span);
             // SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt
             // ε's call-site discharge walk — every requires atom of a
@@ -8381,8 +8538,8 @@ impl Checker<'_> {
             // HERE, per site (the caller's facts are the proof
             // context; a contracted fn with no requires atoms costs
             // nothing).
-            if self.db.fn_contracts.contains_key(n) {
-                self.contract_check_call_site(n, &sig, args, span);
+            if self.db.fn_contracts.contains_key(&key) {
+                self.contract_check_call_site(&key, &sig, args, span);
             }
             if sig.is_extern {
                 self.check_extern_args(&sig, args, span);
@@ -9863,8 +10020,9 @@ impl Checker<'_> {
     ///                 assertion at the call site (or the fn entry,
     ///                 for atoms over defaulted-out params).
     /// Never silently dropped — priced per atom.
-    fn contract_check_call_site(&mut self, callee: &str, sig: &FuncSig, args: &[Arg], span: Span) {
-        let Some(contract) = self.db.fn_contracts.get(callee).cloned() else { return };
+    fn contract_check_call_site(&mut self, callee_key: &str, sig: &FuncSig, args: &[Arg], span: Span) {
+        let callee: &str = &sig.name;
+        let Some(contract) = self.db.fn_contracts.get(callee_key).cloned() else { return };
         if contract.requires.is_empty() {
             return;
         }
@@ -9872,7 +10030,7 @@ impl Checker<'_> {
         // statements, methods, generic bodies: no facts, so every
         // atom degrades — sound).
         let ctx = self
-            .current_fn_key
+            .current_contract_key
             .as_ref()
             .and_then(|k| self.db.fn_contract_ctx.get(k).cloned());
         let (context, facts, int_params, list_params) = match ctx {
@@ -10040,7 +10198,7 @@ impl Checker<'_> {
                 .insert((span.file, span.start, span.end), site_checks);
         }
         if !entry_checks.is_empty() {
-            let list = self.db.contract_entry_checks.entry(callee.to_string()).or_default();
+            let list = self.db.contract_entry_checks.entry(callee_key.to_string()).or_default();
             for ck in entry_checks {
                 if !list.iter().any(|c| c.message == ck.message) {
                     list.push(ck);
