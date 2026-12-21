@@ -34,7 +34,7 @@ SNlang enforces strict typing. Every variable must declare its type.
 | `dec(X)`   | Decimal with X digits precision      | `dec(2) price = 99.50`   |
 | `str`      | Text / string of characters          | `str name = "Alice"`     |
 | `bool`     | True or false                        | `bool active = true`     |
-| `byte`     | Single byte (0–255)                  | `byte flag = 0xFF`       |
+| `byte`     | Single byte (0–255)                  | `byte flag = cast(0xFF, byte)` |
 
 ### Collection Types
 
@@ -51,7 +51,13 @@ SNlang enforces strict typing. Every variable must declare its type.
 
 > **`any`** — MVP in v0.2: `any_box(value)`, `.as_int()`, `.as_str()`, `.type_name()`. Boxed int/str/bool tags only.
 
-> **`record`** — copy-by-value stack struct: `record Point { int x; int y }`.
+> **`record`** — copy-by-value stack struct, fields newline-separated (no semicolons):
+> ```text
+> record Point {
+>     int x
+>     int y
+> }
+> ```
 
 ---
 
@@ -519,7 +525,7 @@ SNlang does **not** provide built-in complex data structures. The programmer bui
 ```text
 blueprint Node {
     int data
-    ref<Node>? next = none
+    int next = -1
 
     fn create(int data) {
         self.data = data
@@ -527,18 +533,23 @@ blueprint Node {
 }
 
 fn main() {
-    object a = Node(10)
-    object b = Node(20)
-    object c = Node(30)
+    new Node a(10)
+    new Node b(20)
+    new Node c(30)
 
-    a.next = address(b)
-    b.next = address(c)
+    // `new` is a statement: nodes are bound to typed locals and linked
+    // by index (ref<Node> addresses cannot escape to a heap object).
+    list<Node> nodes = []
+    a.next = 1
+    b.next = 2
+    nodes.push(a)
+    nodes.push(b)
+    nodes.push(c)
 
-    // Walk the list
-    ref<Node>? current = address(a)
-    while (current != none) {
-        print(value(current).data)
-        current = value(current).next
+    int current = 0
+    while (current != -1) {
+        print(nodes[current].data)
+        current = nodes[current].next
     }
     // Output: 10, 20, 30
 }
@@ -1235,7 +1246,7 @@ fn main() {
 | Write to ptr     | `set(p, 100)`                    | `*p = 100`                 |
 | Allocate         | `alloc(1024)`                    | `malloc(1024)`             |
 | Free             | `free(p)`                        | `free(p)`                  |
-| Thread           | `thread fn work() {`            | `new Thread(...)`          |
+| Thread           | `spawn { work() }`               | `new Thread(...)`          |
 | Null check       | `str? x = none`                  | `String x = null;`        |
 | Null fallback    | `x otherwise "default"`          | `x ?? "default"`           |
 | Cast             | `cast(x, str)`                   | `(String) x`               |
@@ -1285,11 +1296,11 @@ print(name?.length())               // optional chaining
 fn apply(fn(int) -> int f, int x) -> int { return f(x) }
 ```
 
-`defer` is **function-scoped** (like Go): it runs on return / function exit, not at the end of an `if` block.
+`defer` is **function-scoped** (like Go) and dynamic: it runs on return / function exit only if the `defer` statement was actually executed (so a `defer` inside `if (false) { ... }` never runs, and one inside a loop runs once per iteration, LIFO, with that iteration's captured values). It does not run at the end of an `if` block.
 
 `match` on `T?` / `error` must be exhaustive (`none` + another arm, or `default`).
 
-Nested `fn` and `fn(int x) -> int { ... }` lambdas are values (limited captures, copied like `spawn`). There is no goroutine scheduler and no borrow checker.
+Nested `fn` and `fn(int x) -> int { ... }` lambdas are values (limited captures, copied like `spawn`). Green tasks are scheduled with `spawn` / `nursery { }`, and the compiler enforces a static borrow checker (`ref<T>` / `mut<T>` rules, see `docs/MEMORY_SAFETY.md`).
 
 ## 26. Packages
 

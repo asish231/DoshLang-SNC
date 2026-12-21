@@ -108,7 +108,7 @@ int final_peak = read_J(peak)     // Observe folded result
 ```
 
 ### 4. Contract-Driven Static Verification
-Preconditions (`requires`) and postconditions (`ensures`) are discharged at compile time via Difference Bound Matrix (DBM) zone analysis with zero runtime cost:
+Preconditions (`requires`) and postconditions (`ensures`) are discharged at compile time via Difference Bound Matrix (DBM) zone analysis — zero runtime cost for the atoms the solver proves (the engine is sound, but not complete). Atoms it cannot prove degrade to typed runtime assertions (`W-CONTRACT` → `[E-0702]`, fail-fast), and `verified fn` turns any undischarged atom into a hard `E0701` instead:
 
 ```snlang
 fn safe_lookup(list<int> xs, int i) -> int 
@@ -154,7 +154,7 @@ irq fn keyboard_isr() {
 | **Null Safety** | Nullable types `T?`, null coalescence `otherwise`, non-null assertion `x!!`, smart unwrapping |
 | **Error Handling** | Go/Zig-style value tuples `(T, error)`, early-return `try expr`, panic fail-fasts |
 | **OOP** | `blueprint`, inheritance, `closed` / `guarded` access modifiers, monomorphized generics |
-| **Tooling** | Native compiler (`snc`), package manager (`snc pkg`), LSP (`snc lsp`), translator (`snc translate`) |
+| **Tooling** | Native compiler (`snc`), package manager (`snc pkg`), LSP (`snc lsp`), translator (`snc translate`), agent primer (`snc llm-dump`) |
 
 ---
 
@@ -201,7 +201,7 @@ Commit `sn.lock.toml` in apps. Registry `index.json` format and recipes: [docs/P
 | **Regional Memory & Scoped Arenas** | **Stable** | Thread-local bump allocators, `region { }` rollbacks, and poison safety. |
 | **Space-Filling Collections** | **Stable** | 2D Morton lists and Hilbert spatial maps with hardware BMI2 dispatch. |
 | **Confluent Concurrency & Waves** | **Stable** | Monotonic semilattices (`lcell`), wave blocks (`wave`), and join confluence. |
-| **Contract-Driven Verification** | **Stable** | DBM linear range discharge, remainder axioms, and typed runtime boundaries. |
+| **Contract-Driven Verification** | **Stable (sound, not complete)** | DBM discharge for linear/mod-range atoms; unprovable atoms degrade to `[E-0702]` runtime assertions (`W-CONTRACT`); `verified fn` strict mode (`E0701`). |
 | **Differential State & Tapes** | **Stable** | $\mathbb{Z}$-set deltas, bounded fixpoint loops (`zfix`), and append-only tapes. |
 | **Relocatable Links & Pools** | **Stable** | Self-relative displacements (`link<T, u16>`) and generational handle vaults. |
 | **Bare-Metal & Freestanding Mode** | **Stable (v0.3.1)** | `--freestanding` compilation with zero GC symbols, `runtime_freestanding.c`, and `[E-NO-GC-IN-FREESTANDING]`. |

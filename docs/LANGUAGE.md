@@ -85,8 +85,8 @@ for (fruit in fruits) {
     print(fruit)
 }
 
-// Parentheses are optional for collection iterators:
-for fruit in fruits {
+// Parentheses are mandatory for collection iterators:
+for (fruit in fruits) {
     print(fruit)
 }
 ```
