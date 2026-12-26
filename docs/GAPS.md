@@ -294,6 +294,21 @@ want and local is cross-instance contamination and the local wins.
 `stdlib/std/set.sn` is now ONE generic `Set<T>` (was Set/StrSet).
 ---
 
+### 3.12 Variadic C functions cannot be called via extern — Missing (found 2026-12-22)
+
+`ioctl(2)` (and friends like `open` with mode) are variadic in C, and
+Apple's arm64 varargs ABI passes variadic arguments ON THE STACK — a
+plain `extern` declaration passes arg3 in x2, where the real callee never
+looks: the call "succeeds" (rc=0) while writing its payload to whatever
+address the stack slot happens to hold. Found by the doshvibe port
+(TIOCGWINSZ wrote the winsize elsewhere; rc=0 lied).
+**Current honest workaround:** `sn_sys_ioctl` in the runtime syscall shim
+(std.sys routes through it). **What to build:** a `@variadic(n)` extern
+attribute so ffi_call emits the varargs stack-passing sequence for the
+args past n; until then, variadic syscalls stay in the runtime layer.
+
+---
+
 ## 4. Errors
 
 ### 4.1 Errors carry one string — Partial

@@ -7440,6 +7440,7 @@ static void http_via_curl_ex(const char *method, const char *url, const char *bo
 /* ------------------------------------------------------------------ */
 #include <spawn.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 
@@ -7597,6 +7598,18 @@ static void sn_sig_flag_handler(int sig) {
         g_sn_sig_flags[sig] = 1;
     }
 }
+/* B-port (2026-12-22): ioctl is VARIADIC in C (int ioctl(int, unsigned
+   long, ...)) and Apple's arm64 varargs ABI passes variadic args on the
+   stack — a plain extern declaration from SNlang puts arg3 in x2, where
+   the real ioctl never looks (found by the doshvibe port: TIOCGWINSZ
+   returned rc=0 but wrote the winsize to a random address). Variadic
+   syscalls are syscall-shaped code: they live HERE, in the thin shim
+   layer, like every other sn_sys_* — the stdlib declares this symbol
+   instead of libc's ioctl. */
+int64_t sn_sys_ioctl(int64_t fd, int64_t req, void *arg) {
+    return (int64_t)ioctl((int)fd, (unsigned long)req, arg);
+}
+
 int64_t sn_sys_watch_sig(int64_t sig) {
     if (sig <= 0 || sig >= 32) return 0;
     struct sigaction sa;

@@ -79,7 +79,7 @@ fn read_byte_timeout(int timeout_ms) -> int {
         return -1
     }
     byte buf[1]
-    int n = read(0, buf, 1)
+    int n = sys_read(0, buf, 1)
     if (n != 1) {
         return -1
     }
@@ -169,7 +169,7 @@ fn key_enter(str k) -> bool { return k == "\n" || k == "\r" }
 
 // Unbuffered write to stdout (control sequences must not sit in stdio).
 fn emit(str s) {
-    write(1, str_data_ptr(s), s.length())
+    sys_write(1, str_data_ptr(s), s.length())
 }
 
 fn alt_on() { emit("\x1b[?1049h") }

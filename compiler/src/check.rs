@@ -2300,7 +2300,16 @@ fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
                 Item::Extern(x) => {
                     for f in &x.funcs {
                         let mut sig = fn_sig(f, None, db);
-                        sig.llvm = f.name.clone();
+                        // B-port fix: honor @symbol("...") on extern decls —
+                        // the attribute existed for regular fns but externs
+                        // hardcoded the declared name, so a renamed binding
+                        // (e.g. std.sys's sys_read to avoid a bare-name
+                        // collision with std.file's `read`) linked against
+                        // the wrong symbol.
+                        sig.llvm = f
+                            .symbol_name
+                            .clone()
+                            .unwrap_or_else(|| f.name.clone());
                         sig.is_extern = true;
                         if sig.params.iter().any(|p| p.2) {
                             diag.error(

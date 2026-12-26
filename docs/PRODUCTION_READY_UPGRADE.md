@@ -141,13 +141,15 @@ the checklist for the port that deletes term.c.
 | `dv_stream_*` (curl -sN SSE) | `std.stream` over a `Proc` curl child (policy in `.sn`) | ✅ shipped |
 | `dv_watch_signals`, SIGTERM/SIGHUP teardown | `std.sys.watch_sig/take_sig` + `defer` blocks | ✅ shipped |
 | `dv_chr`, `dv_str_find`, `dv_is_digits`, `dv_parse_int` | `chr_byte` (std.term) / `str.find` (exists) / `.sn` helpers | ✅ shipped |
-| `dv_chmod`, `dv_mkdir`, `dv_file_size`, `dv_cwd`, `dv_hostname` | std.file/std.os surface (mostly exists; the port adds what's missing) | port work |
-| `dv_clipboard_copy/image` | `std.process` + `pbcopy`/`osascript` children (policy in `.sn`) | port work |
-| `dv_sleep_ms`, `dv_timer_*`, `dv_tune_http` | std.time + std.process/std.stream knobs | port work |
+| `dv_chmod`, `dv_mkdir`, `dv_file_size`, `dv_cwd`, `dv_hostname` | shim externs over libc (chmod/mkdir/getcwd/gethostname/lseek) | ✅ ported |
+| `dv_clipboard_copy/image` | `std.process` children (`pbcopy`, `pbpaste`, `osascript`) — policy in `.sn` | ✅ ported |
+| `dv_sleep_ms`, `dv_timer_*`, `dv_tune_http` | usleep extern + time_now_ms timers + the shim's http timeout knob | ✅ ported |
 
-**The port itself** (doshvibe's tui.sn/shim.sn on std.term) is the
-follow-on project; every primitive it needs is now compiler-checked
-`.sn`.
+**The port itself is DONE (2026-12-22):** doshvibe's shim.sn is pure
+SNlang, `native/term.c` is deleted, and its PTY gate (pty_edit 7/7,
+pty_panel 12/12, pty_select 3/3) plus `make check` pass with zero C.
+See VERIFIED_USAGE_NOTES sixth pass for the four compiler bugs the
+port flushed out.
 
 ## 10. Phase B evidence (2026-12-21)
 

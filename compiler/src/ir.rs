@@ -469,14 +469,30 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
             if db.global_pools.contains_key(name) || db.lcell_globals.contains_key(name) {
                 globals.push(format!("@sn_g_{name} = internal global ptr null"));
             } else if let Some(t) = db.globals.get(name) {
-                let lt = llty(t);
-                let init = match lt.as_str() {
-                    "ptr" => "null",
-                    "double" => "0.0",
-                    s if s.starts_with('{') => "zeroinitializer",
-                    _ => "0",
-                };
-                globals.push(format!("@sn_g_{name} = internal global {lt} {init}"));
+                // Record globals live INLINE at the slot — exactly like
+                // locals (`alloca i8, i64 {size}`): Ident, field access,
+                // and record assignment all treat @sn_g_NAME as the
+                // record's ADDRESS, so the slot must be the record's
+                // full byte size. An 8-byte ptr slot let
+                // sn_record_copy write {size} bytes into it and smash
+                // the adjacent globals (found by the doshvibe term.c
+                // port: `Termios g_saved`, 72 bytes, clobbered the
+                // neighboring g_seg_row -> SIGSEGV at first use).
+                if let Type::Record(rn) = t {
+                    let size = db.records.get(rn).map(|r| r.size).unwrap_or(8).max(8);
+                    globals.push(format!(
+                        "@sn_g_{name} = internal global [{size} x i8] zeroinitializer"
+                    ));
+                } else {
+                    let lt = llty(t);
+                    let init = match lt.as_str() {
+                        "ptr" => "null",
+                        "double" => "0.0",
+                        s if s.starts_with('{') || s.starts_with('[') => "zeroinitializer",
+                        _ => "0",
+                    };
+                    globals.push(format!("@sn_g_{name} = internal global {lt} {init}"));
+                }
             }
         }
     }
@@ -550,11 +566,8 @@ fn lower_extern(f: &FnItem, db: &CheckDb) -> String {
         params.push(ffi_param_ty(&t));
     }
     let rty = ffi_ret_ty(&ret_ty);
-    format!(
-        "declare {rty} @{}({})",
-        f.name,
-        params.join(", ")
-    )
+    let sym = f.symbol_name.clone().unwrap_or_else(|| f.name.clone());
+    format!("declare {rty} @{}({})", sym, params.join(", "))
 }
 
 /// List element kind fed to sn_list_new / sn_list_new_lane.

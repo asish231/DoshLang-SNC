@@ -467,3 +467,35 @@ The term.c port map (every dv_* family → its std.* replacement) is in
 `docs/PRODUCTION_READY_UPGRADE.md`. The honest remainder: own<T>
 auto-release needs a destructor convention (new syntax — needs your
 call), and doshvibe's tui.sn port is the follow-on project.
+
+---
+
+## Sixth pass (2026-12-22): the doshvibe port — native/term.c deleted
+
+Executed per `docs/PRODUCTION_READY_UPGRADE.md` §9's port map: doshvibe's
+`src/shim.sn` now implements the full term.c surface (all 67 dv_* wrappers,
+byte-identical public API) in pure SNlang over the Phase B stdlib;
+`native/` (1,738 lines of C) is deleted and the Makefile has no CC step.
+
+Acceptance — doshvibe's own gates, green with zero C:
+- `make check` PASS (boot + provider discovery)
+- `make pty`: pty_edit 7/7 (incl. "help wraps at 40 cols"),
+  pty_panel 12/12 (mouse + revert panel), pty_select 3/3 (SGR drag
+  selection). pty_stream stays out of the gate (needs the live bridge).
+
+Four real compiler bugs the port found and fixed (snc suite stayed green
+throughout; final: 289/289, upgrade_a 22/22, upgrade_b 3/3, sweep
+226 ok / 105 fail identical to baseline):
+
+| Bug | Fix |
+|---|---|
+| Record-typed globals got 8-byte slots; `sn_record_copy` wrote the full record into them and smashed adjacent globals (`Termios g_saved`, 72B, clobbered `g_seg_row` → SIGSEGV at first render) | record globals alloca their full size inline (ir.rs global emission) |
+| `@symbol("name")` on extern fn declarations was ignored — renamed FFI bindings linked against the declared name, not the real symbol | check.rs (sig.llvm) + ir.rs (declare) honor `symbol_name` |
+| TIOCGWINSZ mistyped in std.sys (1073922168 vs the real 1074295912) — every `size()` fell back to 24x80, nothing wrapped, invisible because every test pty defaulted to 24x80 too | corrected; the verification pty uses a distinctive 33x77 |
+| `ioctl` is C-variadic and Apple arm64 passes varargs ON THE STACK; a plain extern call leaves arg3 in x2 where the real ioctl never looks (rc=0, payload written elsewhere) | `sn_sys_ioctl` in the runtime syscall shim (the honest L1); the variadic-extern compiler gap recorded in GAPS |
+
+The shim's frame buffer is a segment list rendered per-row and diffed
+against the previous frame — the same observable behavior as term.c's
+4MB cell grid (DEC-2026 sync, only changed rows emitted). `dv_wrap` is an
+exact port of term.c's hard character wrap; the mouse decoder uses
+term.c's exact bit tests (drag = b & 32, btn = b & 3, press on 'M').

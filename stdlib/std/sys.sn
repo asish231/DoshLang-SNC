@@ -21,11 +21,11 @@ extern "c" {
     fn tcgetattr(int fd, ptr t) -> i32
     fn tcsetattr(int fd, int actions, ptr t) -> i32
     fn cfmakeraw(ptr t)
-    fn ioctl(int fd, u64 request, ptr arg) -> i32
+    fn sn_sys_ioctl(int fd, u64 request, ptr arg) -> i32
     // readiness + byte IO
     fn poll(ptr fds, u64 nfds, i32 timeout_ms) -> i32
-    fn read(int fd, ptr buf, u64 n) -> int
-    fn write(int fd, ptr buf, u64 n) -> int
+    @symbol("read") fn sys_read(int fd, ptr buf, u64 n) -> int
+    @symbol("write") fn sys_write(int fd, ptr buf, u64 n) -> int
     fn memset(ptr p, int c, u64 n) -> ptr
     // the runtime's signal-flag shim (watch + poll, never handlers)
     fn sn_sys_watch_sig(int sig) -> i32
@@ -68,11 +68,18 @@ extern "c" {
 
     // macOS values (Linux: TIOCGWINSZ=0x5413; SIGWINCH=28 on both).
     const TCSANOW = 0
-    const TIOCGWINSZ = 1073922168
+    const TIOCGWINSZ = 1074295912
     const POLLIN = 1
     const SIGWINCH = 28
     const SIGTERM = 15
     const SIGINT = 2
+}
+
+// ioctl(2) through the runtime shim — the C function is variadic and
+// Apple arm64 varargs pass the payload on the stack, which a plain
+// extern declaration cannot express; sn_sys_ioctl is the honest L1.
+fn ioctl(int fd, u64 request, ptr arg) -> i32 {
+    return sn_sys_ioctl(fd, request, arg)
 }
 
 fn is_tty(int fd) -> bool {

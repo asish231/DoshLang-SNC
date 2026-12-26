@@ -463,7 +463,7 @@ impl<'a> Lexer<'a> {
     fn loc(&self, offset: usize) -> (u32, u32) {
         let mut line = 1u32;
         let mut col = 1u32;
-        for (i, &b) in self.bytes.iter().enumerate().take(offset) {
+        for (_, &b) in self.bytes.iter().enumerate().take(offset) {
             if b == b'\n' {
                 line += 1;
                 col = 1;
