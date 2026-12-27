@@ -1,7 +1,10 @@
+use crate::check::CheckDb;
 use crate::ir::{llvm_str, IrModule};
 use std::collections::{HashMap, HashSet};
 
-fn defined_fn_name(line: &str) -> Option<&str> {
+/// S4: pub(crate) so `ir::merge` can collect defined/declared names out of
+/// part texts with the same parser `emit_llvm` uses.
+pub(crate) fn defined_fn_name(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     if !trimmed.starts_with("define ") && !trimmed.starts_with("declare ") {
         return None;
@@ -10,6 +13,184 @@ fn defined_fn_name(line: &str) -> Option<&str> {
     let rest = &trimmed[at + 1..];
     let end = rest.find('(')?;
     Some(&rest[..end])
+}
+
+/// S4: the fixed runtime-declare block as a line set — `parse_module_ll`
+/// skips these lines when splitting a `.moll` back into IrModule pieces
+/// (the emitter re-emits the block itself).
+pub(crate) fn decls_line_set() -> &'static std::collections::HashSet<&'static str> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| DECLS.lines().collect())
+}
+
+/// S4: every function name the fixed declare block declares —
+/// `IrModule::merge` drops a module's external declare when the name is
+/// already declared here (the merged `.ll` must not repeat a declare).
+pub(crate) fn decls_declared_names() -> &'static std::collections::HashSet<&'static str> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        DECLS
+            .lines()
+            .filter_map(|l| defined_fn_name(l))
+            .collect()
+    })
+}
+
+/// Scan one function text for every `@name` reference (LLVM identifier
+/// chars only — the `@` of a call target, a global operand, a vtable gep).
+fn scan_referenced(text: &str, out: &mut HashSet<String>) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        while j < b.len()
+            && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'$' || b[j] == b'.' || b[j] == b'_')
+        {
+            j += 1;
+        }
+        if j > start {
+            out.insert(text[start..j].to_string());
+        }
+        i = j.max(i + 1);
+    }
+}
+
+/// S4 (ARCH v4 §8/F24): emit ONE lowered unit (a module, or the glue) as a
+/// self-contained `.ll` — `emit_llvm` WITHOUT the `@main` wrapper (glue
+/// carries the wrapper as one of its own functions so the linked `.mo`
+/// set has an entry point; `emit_llvm` skips its wrapper when the merge
+/// already defines `@main`), PLUS the per-module EXTERNAL block: a scan
+/// of the emitted function texts enumerates every referenced-but-undefined
+/// `@name`, and each gets its db-typed line — `db.funcs` (declare,
+/// mirroring `lower_extern`'s shape), `db.globals`/`db.records`
+/// (`@name = external global {exact slot type}`), `@vtab_x = external
+/// constant [{g} x ptr]` with `g = db.vtable_methods.len()`, and the
+/// `sn_init_*` glue-entry declares.
+pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String {
+    let is_wasm = triple.starts_with("wasm");
+    let mut defined: HashSet<String> = HashSet::new();
+    for f in &module.functions {
+        for line in f.lines() {
+            if line.trim_start().starts_with("define ") {
+                if let Some(name) = defined_fn_name(line) {
+                    defined.insert(name.to_string());
+                }
+            }
+        }
+    }
+    // Names the unit's text already declares: the fixed runtime block
+    // (always emitted below) plus the module's own extern bindings.
+    let mut declared: HashSet<String> = crate::llvm::decls_declared_names()
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    let mut g_defined: HashSet<String> = HashSet::new();
+    let mut g_declared: HashSet<String> = HashSet::new();
+    for f in &module.functions {
+        for line in f.lines() {
+            if line.trim_start().starts_with("declare ") {
+                if let Some(name) = defined_fn_name(line) {
+                    declared.insert(name.to_string());
+                }
+            }
+        }
+    }
+    for g in &module.globals {
+        if g.contains(" = external ") {
+            if let Some(name) = g.strip_prefix('@').and_then(|r| r.split(' ').next()) {
+                g_declared.insert(name.to_string());
+            }
+        } else if let Some(name) = g.strip_prefix('@').and_then(|r| r.split(' ').next()) {
+            g_defined.insert(name.to_string());
+        }
+    }
+    // The unit's own content-addressed string globals are definitions.
+    for lit in &module.strings {
+        g_defined.insert(crate::ir::str_global(lit));
+    }
+    let mut referenced: HashSet<String> = HashSet::new();
+    for f in &module.functions {
+        scan_referenced(f, &mut referenced);
+    }
+    // Globals too: a vtable array's entries (`ptr @sn_m_{owner}_{m}`) are
+    // symbol REFERENCES living in a global line — glue's `@vtab_{cls}`
+    // arrays point at method definitions in the DECLARING module's unit,
+    // so glue's external block must declare them (F28's "vtab entries are
+    // live references" — at link AND in the merged `.ll`).
+    for g in &module.globals {
+        scan_referenced(g, &mut referenced);
+    }
+    let mut undefined: Vec<&str> = referenced
+        .iter()
+        .map(|n| n.as_str())
+        .filter(|n| {
+            !defined.contains(*n)
+                && !declared.contains(*n)
+                && !g_defined.contains(*n)
+                && !g_declared.contains(*n)
+        })
+        .collect();
+    undefined.sort();
+    let ext = crate::ir::external_block_lines(&undefined, db);
+
+    let mut s = String::new();
+    s.push_str(&format!("target triple = \"{triple}\"\n\n"));
+    if !module.dbg.subs.is_empty() {
+        // Without the Debug Info Version module flag LLVM discards `!dbg`.
+        s.push_str(
+            "\n!llvm.module.flags = !{!0, !1}\n\
+             !0 = !{i32 2, !\"Debug Info Version\", i32 3}\n\
+             !1 = !{i32 2, !\"Dwarf Version\", i32 5}\n",
+        );
+    }
+    for line in DECLS.lines() {
+        if line.trim_start().starts_with("declare ") {
+            if let Some(name) = defined_fn_name(line) {
+                if defined.contains(name) {
+                    continue;
+                }
+            }
+        }
+        if is_wasm && line.starts_with("@g_tls_lanes =") {
+            s.push_str("@g_tls_lanes = internal global [8 x %sn_lane_t] zeroinitializer\n");
+            continue;
+        }
+        s.push_str(line);
+        s.push('\n');
+    }
+    for e in &ext {
+        s.push_str(e);
+        s.push('\n');
+    }
+    s.push('\n');
+    let mut lits: Vec<&String> = module.strings.iter().collect();
+    lits.sort();
+    for lit in lits {
+        let (esc, n) = llvm_escape(lit);
+        s.push_str(&format!(
+            "@{} = linkonce_odr unnamed_addr constant [{n} x i8] c\"{esc}\"\n",
+            crate::ir::str_global(lit)
+        ));
+    }
+    s.push('\n');
+    for g in &module.globals {
+        s.push_str(g);
+        s.push('\n');
+    }
+    s.push('\n');
+    for f in &module.functions {
+        s.push_str(f);
+        s.push('\n');
+    }
+    s.push_str(&emit_debug_info(module));
+    s
 }
 
 pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
@@ -130,7 +311,11 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
         s.push_str(f);
         s.push('\n');
     }
-    if module.has_main {
+    if module.has_main && !defined.contains("main") {
+        // S4 (§13/F21): when the merge already carries glue's `@main`
+        // wrapper (a plain define in glue's functions), a second one here
+        // would be a duplicate definition; the whole-program path never
+        // defines `@main` itself, so its wrapper is emitted as before.
         s.push_str("define i32 @main(i32 %argc, ptr %argv) {\n");
         if defined.contains("sn_rt_init") {
             s.push_str("  %argc64 = sext i32 %argc to i64\n");

@@ -496,9 +496,10 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // S1b: DWARF emission only where it is consumed — -O0 (which links
     // with -g), an explicit --debug-info, or `snc debug` (compile_debug).
     crate::ir::emit_debug_info_enabled(opts.opt == "0" || opts.debug_info);
-    let ir = lower(&programs, &db, &files);
-    let llvm_ir = emit_llvm(&ir, &triple);
-    // Unique link libraries in declaration order; part of the cache key.
+    // S4.2 (ARCH v4 §12): link_libraries + fingerprint + the content-cache
+    // GET move ABOVE lower — they need only files+db+opt_key, all of which
+    // exist post-check. can_link comes from the PROGRAM shape (root
+    // non-generic main; the wasm export surface), not from lowered IR.
     let link_libs = if is_wasm {
         opts.libs.clone()
     } else {
@@ -522,56 +523,91 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         &opts.clang,
         &runtime_bytes,
     );
-    let can_link = ir.has_main || (is_wasm && !ir.wasm_exports.is_empty());
-    if cache::cache_enabled() {
-        if let Some(hit) = cache::get(&fp, !opts.emit_llvm) {
-            // S3a: the front half ran and confirmed the content key —
-            // refresh the manifest with the CURRENT stats so a
-            // same-content touch (new mtime) re-arms the fast path.
-            if let Some(pre) = &pre {
-                cache::put_deps(
-                    pre,
-                    deps_json(&DepsManifest {
-                        fp: fp.clone(),
-                        can_link,
-                        warn: warn_text.clone(),
-                        files: stamps.clone(),
-                    })
-                    .as_bytes(),
-                );
-            }
-            if opts.emit_llvm {
-                if let Some(out) = &opts.output {
-                    fs::write(out, &hit.llvm_ir).map_err(|e| e.to_string())?;
+    // Pre-lower can_link: byte-equivalent to
+    // `ir.has_main || (is_wasm && !ir.wasm_exports.is_empty())` — lower()
+    // sets has_main for exactly the root file's non-generic main and
+    // records an export for every non-generic fn carrying @export.
+    let can_link = {
+        let mut has_main = false;
+        let mut has_export = false;
+        for p in &programs {
+            for item in &p.items {
+                if let crate::ast::Item::Fn(f) = item {
+                    if !f.type_params.is_empty() {
+                        continue;
+                    }
+                    if p.file == 0 && f.name == "main" {
+                        has_main = true;
+                    }
+                    if f.export_name.is_some() {
+                        has_export = true;
+                    }
                 }
-                return Ok(CompileResult {
-                    llvm_ir: hit.llvm_ir,
-                    binary: None,
-                    cov_slots: resolve_cov_slots(&ir.cov, &files),
-                    cov_files: cov_files.clone(),
-                    cached: true,
-                });
             }
-            if !can_link {
-                return Err("no fn main() or @export found; use --emit-llvm to dump IR\n".into());
-            }
-            let out_bin = output_binary(&opts.output, &triple, &opts.input);
-            let bytes = hit
-                .binary
-                .ok_or_else(|| "build cache entry is missing its binary".to_string())?;
-            fs::write(&out_bin, &bytes).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&out_bin, fs::Permissions::from_mode(0o755));
-            }
-            return Ok(CompileResult {
-                llvm_ir: hit.llvm_ir,
-                binary: Some(out_bin),
-                cov_slots: resolve_cov_slots(&ir.cov, &files),
-                cov_files: cov_files.clone(),
-                cached: true,
-            });
+        }
+        has_main || (is_wasm && has_export)
+    };
+    // S4.2/F30: the reordered content-HIT path returns EMPTY cov_slots
+    // (non-coverage cov is empty anyway); coverage builds keep their
+    // post-lower GET in the whole-program branch below, where `ir.cov`
+    // exists (AC8: coverage never takes the .mo pipeline).
+    if !opts.coverage && cache::cache_enabled() {
+        if let Some(hit) = cache::get(&fp, !opts.emit_llvm) {
+            return serve_content_hit(
+                opts,
+                &pre,
+                &fp,
+                can_link,
+                &warn_text,
+                &stamps,
+                Vec::new(),
+                &cov_files,
+                &triple,
+                hit,
+            );
+        }
+    }
+    // S4.2 (F13/E5): the per-module `.mo` pipeline — the native,
+    // non-coverage, non-wasm, non---emit-llvm path (freestanding and
+    // --no-runtime included, E5/F19). The whole-program paths
+    // (--emit-llvm, coverage, wasm, `snc debug`) keep lower() UNCHANGED.
+    if !opts.emit_llvm && !is_wasm && !opts.coverage {
+        return compile_mo(
+            opts,
+            &programs,
+            &db,
+            &files,
+            &stamps,
+            &warn_text,
+            &cov_files,
+            &triple,
+            &opt_key,
+            &link_libs,
+            &fp,
+            &pre,
+            can_link,
+            runtime.as_deref(),
+            &runtime_bytes,
+        );
+    }
+    let ir = lower(&programs, &db, &files);
+    let llvm_ir = emit_llvm(&ir, &triple);
+    // Coverage builds only: their cov_slots need the full lower, so their
+    // content GET stays post-lower (the non-coverage GET ran above).
+    if opts.coverage && cache::cache_enabled() {
+        if let Some(hit) = cache::get(&fp, !opts.emit_llvm) {
+            return serve_content_hit(
+                opts,
+                &pre,
+                &fp,
+                can_link,
+                &warn_text,
+                &stamps,
+                resolve_cov_slots(&ir.cov, &files),
+                &cov_files,
+                &triple,
+                hit,
+            );
         }
     }
     if opts.emit_llvm {
@@ -730,6 +766,447 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     })
 }
 
+/// S3a/S4.2: serve a content-cache hit — refresh the `.deps` manifest with
+/// the CURRENT stats (a same-content touch re-arms the fast path), then
+/// serve the IR (`--emit-llvm`) or the cached binary. `cov_slots` is EMPTY
+/// on the reordered non-coverage path (F30) and the real slot table when a
+/// coverage build hits after its full lower.
+fn serve_content_hit(
+    opts: &CompileOptions,
+    pre: &Option<String>,
+    fp: &str,
+    can_link: bool,
+    warn_text: &str,
+    stamps: &[FileStamp],
+    cov_slots: Vec<(u32, u32)>,
+    cov_files: &[String],
+    triple: &str,
+    hit: cache::Cached,
+) -> Result<CompileResult, String> {
+    if let Some(pre) = pre {
+        cache::put_deps(
+            pre,
+            deps_json(&DepsManifest {
+                fp: fp.to_string(),
+                can_link,
+                warn: warn_text.to_string(),
+                files: stamps.to_vec(),
+            })
+            .as_bytes(),
+        );
+    }
+    if opts.emit_llvm {
+        if let Some(out) = &opts.output {
+            fs::write(out, &hit.llvm_ir).map_err(|e| e.to_string())?;
+        }
+        return Ok(CompileResult {
+            llvm_ir: hit.llvm_ir,
+            binary: None,
+            cov_slots,
+            cov_files: cov_files.to_vec(),
+            cached: true,
+        });
+    }
+    if !can_link {
+        return Err("no fn main() or @export found; use --emit-llvm to dump IR\n".into());
+    }
+    let out_bin = output_binary(&opts.output, triple, &opts.input);
+    let bytes = hit
+        .binary
+        .ok_or_else(|| "build cache entry is missing its binary".to_string())?;
+    fs::write(&out_bin, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&out_bin, fs::Permissions::from_mode(0o755));
+    }
+    Ok(CompileResult {
+        llvm_ir: hit.llvm_ir,
+        binary: Some(out_bin),
+        cov_slots,
+        cov_files: cov_files.to_vec(),
+        cached: true,
+    })
+}
+
+/// One compiled `.mo` unit: the object the LINK uses (the cache's
+/// `{hash}.mo`, or the temp object when the cache is off) plus the unit's
+/// `.ll` text (the merge input).
+struct MoOut {
+    obj: PathBuf,
+    ll: String,
+}
+
+/// Write a unit's `.ll` to a temp file and `clang -c` it; returns the temp
+/// object path (the caller installs it into the `.mo` store).
+fn clang_compile_unit(
+    opts: &CompileOptions,
+    triple: &str,
+    want_pthread: bool,
+    ll: &str,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let tmp_ll = tempfile_ll(&opts.input);
+    fs::write(&tmp_ll, ll).map_err(|e| e.to_string())?;
+    let tmp_o = tempfile_o(&opts.input);
+    let mut cc = Command::new(&opts.clang);
+    if opts.target.is_some() {
+        cc.arg(format!("--target={triple}"));
+    }
+    cc.arg(format!("-O{}", opts.opt));
+    if opts.opt == "0" {
+        cc.arg("-g");
+    }
+    if want_pthread {
+        cc.arg("-pthread");
+    }
+    // F28: per-function/data sections make `--gc-sections` effective on
+    // ELF (harmless on macOS) — the link dead-strips unreferenced module
+    // code while vtab entries (live references) keep their methods.
+    cc.arg("-ffunction-sections").arg("-fdata-sections");
+    cc.arg("-c")
+        .arg(&tmp_ll)
+        .arg("-o")
+        .arg(&tmp_o)
+        .arg("-Wno-override-module");
+    push_opaque_pointer_flag(&mut cc, &opts.clang);
+    let st = cc.output().map_err(|e| format!("failed to run clang: {e}"))?;
+    let _ = fs::remove_file(&tmp_ll);
+    if !st.status.success() {
+        let _ = fs::remove_file(&tmp_o);
+        let stderr = String::from_utf8_lossy(&st.stderr);
+        let mut msg = format!(
+            "clang (module {label}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&st.stdout),
+            stderr
+        );
+        if stderr.contains("opaque-pointers") {
+            msg.push_str(
+                "\nsnc emits opaque-pointer LLVM IR, which needs clang 15 or newer \
+                 (Ubuntu 22.04: `apt install clang-15`; macOS: Xcode tools; Windows: LLVM).",
+            );
+        }
+        return Err(msg);
+    }
+    Ok(tmp_o)
+}
+
+/// Install a compiled unit into the `.mo` store (+ its `.moll` text
+/// sidecar). The temp object STAYS: the link always consumes per-build
+/// temp objects (fresh, or materialized from a cache hit), so a sibling
+/// process's prune can never break this build's link.
+fn finish_mo(tmp_o: PathBuf, ll: &str, hash: &str) -> MoOut {
+    if cache::cache_enabled() {
+        let bytes = fs::read(&tmp_o).unwrap_or_default();
+        cache::mo_put(hash, &bytes, ll);
+    }
+    MoOut {
+        obj: tmp_o,
+        ll: ll.to_string(),
+    }
+}
+
+/// Materialize a cache HIT into this build's link: the object bytes go to
+/// a per-build temp object; the `.ll` text is already in hand.
+fn materialize_mo(hit: cache::MoHit, input: &Path) -> Result<MoOut, String> {
+    let tmp = tempfile_o(input);
+    fs::write(&tmp, &hit.bytes).map_err(|e| e.to_string())?;
+    Ok(MoOut {
+        obj: tmp,
+        ll: hit.ll,
+    })
+}
+
+/// S4.2 (ARCH v4 §12): the per-module `.mo` pipeline — the native,
+/// non-coverage, non-wasm, non---emit-llvm path (freestanding and
+/// `--no-runtime` included, E5/F19). On a content-cache miss:
+///
+/// 1. per-program {abi, body} hashes (dep_abis via the use graph) + the
+///    glue hash;
+/// 2. dirty = `.mo` miss (glue included by its own hash);
+/// 3. pre-warm the shared `.rto` ONCE, before the parallel section (S3b);
+/// 4. parallel `thread::scope` over the dirty modules — each spawned
+///    thread FIRST applies the LowerGates snapshot (F4), then
+///    lower_module → emit_module_llvm → `clang -c` → mo_put(+.moll);
+/// 5. LINK glue.mo + every module .mo (cached + fresh) + (.rto unless
+///    --no-runtime) + libs, with dead_strip/gc-sections (F28);
+/// 6. merged whole-program `.ll` = parse(glue) ⊕ parse(modules) →
+///    IrModule::merge → emit_llvm, for `cache::put` + `put_deps` exactly
+///    as the whole-program path does (F30: shares the content fp; NOT
+///    byte-equal to lower()'s text — valid and equivalent).
+#[allow(clippy::too_many_arguments)]
+fn compile_mo(
+    opts: &CompileOptions,
+    programs: &[Program],
+    db: &crate::check::CheckDb,
+    files: &[SourceFile],
+    stamps: &[FileStamp],
+    warn_text: &str,
+    cov_files: &[String],
+    triple: &str,
+    opt_key: &str,
+    link_libs: &[String],
+    fp: &str,
+    pre: &Option<String>,
+    can_link: bool,
+    runtime: Option<&Path>,
+    runtime_bytes: &[u8],
+) -> Result<CompileResult, String> {
+    if !can_link {
+        return Err("no fn main() or @export found; use --emit-llvm to dump IR\n".into());
+    }
+    // Root main's ret shape (the glue parse's wrapper fields).
+    let mut main_ret_void = true;
+    for p in programs {
+        if p.file != 0 {
+            continue;
+        }
+        for item in &p.items {
+            if let crate::ast::Item::Fn(f) = item {
+                if f.type_params.is_empty() && f.name == "main" {
+                    main_ret_void = f.ret.is_none();
+                }
+            }
+        }
+    }
+    // (1) per-module {abi, body} hashes + the glue hash.
+    let abis = crate::check::module_abis(programs, db);
+    let monos: Vec<crate::ir::MonoSet> = programs
+        .iter()
+        .map(|p| crate::check::mono_set_for(p, db))
+        .collect();
+    let bodies: Vec<String> = (0..programs.len())
+        .map(|i| {
+            crate::check::mod_body_hash(
+                &programs[i],
+                db,
+                &abis[i],
+                &monos[i],
+                opt_key,
+                triple,
+                &opts.clang,
+            )
+        })
+        .collect();
+    let glue_h = crate::check::glue_hash(programs, db, &abis, opt_key, triple, &opts.clang);
+    // (3) pre-warm the .rto ONCE — before the dirty scan AND the parallel
+    // section, so N module compiles never race the runtime compile (S3b's
+    // pattern). It must also precede the `.mo` GETs: the rto store's put
+    // prunes, and a prune between a `.mo` hit and the link could evict a
+    // just-hit module object past the KEEP_MO budget.
+    let want_pthread = !opts.freestanding && !opts.no_runtime && !triple.contains("windows");
+    let rt_o: Option<PathBuf> = match runtime {
+        Some(rt) => {
+            let explicit_target = opts.target.is_some();
+            let triple_key = if explicit_target {
+                triple.to_string()
+            } else {
+                format!("host:{triple}")
+            };
+            let rfp = cache::runtime_fingerprint(
+                runtime_bytes,
+                &opts.clang,
+                &triple_key,
+                &opts.opt,
+                opts.coverage,
+                opts.opt == "0",
+                false,
+                want_pthread,
+            );
+            Some(runtime_object(
+                &opts.clang,
+                rt,
+                &rfp,
+                explicit_target.then_some(triple),
+                &opts.opt,
+                opts.opt == "0",
+                false,
+                want_pthread,
+            )?)
+        }
+        None => None,
+    };
+    // (2) dirty = .mo miss; every HIT is materialized NOW (object bytes +
+    // `.ll` text read at hit time, the content-cache `get` pattern) and the
+    // link consumes per-build temp objects — a sibling `snc` process's
+    // prune (`snc test -j`, parallel builds sharing the cache dir) can
+    // never yank a file this build already depends on.
+    let mut glue_hit: Option<cache::MoHit> = cache::mo_get(&glue_h);
+    let mut hits: Vec<Option<cache::MoHit>> = (0..programs.len())
+        .map(|i| cache::mo_get(&bodies[i]))
+        .collect();
+    let dirty: Vec<usize> = (0..programs.len())
+        .filter(|&i| hits[i].is_none())
+        .collect();
+    // (4) F4: the lowering-gate snapshot, captured on the main thread;
+    // every spawned worker applies it BEFORE its first lower call.
+    let gates = crate::ir::LowerGates {
+        cov: opts.coverage,
+        lane_inline: opts.opt != "0",
+        lane_poison: opts.poison || opts.opt == "0",
+        dbg: opts.opt == "0" || opts.debug_info,
+        alg: crate::ir::algebraic_enum_set(db),
+    };
+    // Glue first (one unit — the main thread; it is tiny): cached
+    // (materialized) or fresh.
+    gates.apply();
+    let glue_unit: MoOut = match glue_hit.take() {
+        Some(hit) => materialize_mo(hit, &opts.input)?,
+        None => {
+            let ir = crate::ir::lower_glue(programs, db, files);
+            let ll = crate::llvm::emit_module_llvm(&ir, triple, db);
+            let obj = clang_compile_unit(opts, triple, want_pthread, &ll, "glue")?;
+            finish_mo(obj, &ll, &glue_h)
+        }
+    };
+    // Cached modules: materialize their hits into per-build objects.
+    let mut fresh: Vec<Option<MoOut>> = (0..programs.len()).map(|_| None).collect();
+    for i in 0..programs.len() {
+        if let Some(hit) = hits[i].take() {
+            fresh[i] = Some(materialize_mo(hit, &opts.input)?);
+        }
+    }
+    let mut first_err: Option<String> = None;
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for &i in &dirty {
+            let gates = &gates;
+            let program = &programs[i];
+            let mono = &monos[i];
+            let body_h = &bodies[i];
+            handles.push(s.spawn(move || -> Result<(usize, MoOut), String> {
+                // F4: the spawned thread FIRST sets the four gates +
+                // ALGEBRAIC_ENUMS from the snapshot.
+                gates.apply();
+                let ir = crate::ir::lower_module(program, db, files, mono, gates);
+                let ll = crate::llvm::emit_module_llvm(&ir, triple, db);
+                let obj =
+                    clang_compile_unit(opts, triple, want_pthread, &ll, &crate::ir::modpath_of(program))?;
+                Ok((i, finish_mo(obj, &ll, body_h)))
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(Ok((i, out))) => fresh[i] = Some(out),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("a module compile worker panicked".into());
+                    }
+                }
+            }
+        }
+    });
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    // (5) LINK: glue + every module object (cached + fresh) + the runtime
+    // object (unless --no-runtime) + libs.
+    let out_bin = output_binary(&opts.output, triple, &opts.input);
+    let mut cmd = Command::new(&opts.clang);
+    cmd.arg(&glue_unit.obj);
+    for i in 0..programs.len() {
+        cmd.arg(&fresh[i]
+            .as_ref()
+            .expect("every module unit is fresh or materialized")
+            .obj);
+    }
+    if let Some(ro) = &rt_o {
+        cmd.arg(ro);
+    }
+    cmd.arg(format!("-O{}", opts.opt))
+        .arg("-o")
+        .arg(&out_bin)
+        .arg("-Wno-override-module");
+    push_opaque_pointer_flag(&mut cmd, &opts.clang);
+    if !opts.freestanding && !opts.no_runtime {
+        if !triple.contains("windows") {
+            cmd.arg("-pthread");
+        } else {
+            cmd.arg("-lws2_32");
+        }
+    }
+    push_link_args(&mut cmd, link_libs);
+    if opts.opt == "0" {
+        cmd.arg("-g");
+    }
+    if opts.target.is_some() {
+        cmd.arg(format!("--target={triple}"));
+    }
+    // F28: dead-strip the link — macOS `-dead_strip` / Linux `--gc-sections`
+    // (vtab entries are live references, so vtab-referenced methods stay).
+    if triple.contains("apple") || triple.contains("macos") {
+        cmd.arg("-Wl,-dead_strip");
+    } else if triple.contains("linux") {
+        cmd.arg("-Wl,--gc-sections");
+    }
+    let status = cmd.output().map_err(|e| format!("failed to run clang: {e}"))?;
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        let mut msg = format!(
+            "clang failed:\n{}\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            stderr
+        );
+        if stderr.contains("opaque-pointers") {
+            msg.push_str(
+                "\nsnc emits opaque-pointer LLVM IR, which needs clang 15 or newer \
+                 (Ubuntu 22.04: `apt install clang-15`; macOS: Xcode tools; Windows: LLVM).",
+            );
+        }
+        return Err(msg);
+    }
+    // (6) The merged whole-program `.ll` — parsed UNIFORMLY from every
+    // part's text (fresh in memory, cached from the .moll sidecar) so the
+    // merged output is a pure function of the parts' content, never of
+    // which parts happened to be fresh.
+    let glue_text = glue_unit.ll;
+    let mut parts = vec![crate::ir::parse_module_ll(&glue_text, true, main_ret_void)];
+    for i in 0..programs.len() {
+        let text = std::mem::take(
+            &mut fresh[i]
+                .as_mut()
+                .expect("every module unit is fresh or materialized")
+                .ll,
+        );
+        parts.push(crate::ir::parse_module_ll(&text, false, true));
+    }
+    let merged = crate::ir::IrModule::merge(parts);
+    let llvm_ir = emit_llvm(&merged, triple);
+    if cache::cache_enabled() {
+        if let Ok(bytes) = fs::read(&out_bin) {
+            cache::put(fp, &llvm_ir, Some(&bytes));
+            // S3a: same ordering rule as the IR store — the manifest is
+            // written only once the binary it names is cached.
+            if let Some(pre) = pre {
+                cache::put_deps(
+                    pre,
+                    deps_json(&DepsManifest {
+                        fp: fp.to_string(),
+                        can_link,
+                        warn: warn_text.to_string(),
+                        files: stamps.to_vec(),
+                    })
+                    .as_bytes(),
+                );
+            }
+        }
+    }
+    // S4 (§11): the once-per-pipeline prune (mo_put never prunes).
+    cache::prune_now();
+    Ok(CompileResult {
+        llvm_ir,
+        binary: Some(out_bin),
+        cov_slots: Vec::new(),
+        cov_files: cov_files.to_vec(),
+        cached: false,
+    })
+}
+
 fn next_tmp_seq() -> u64 {
     static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -741,6 +1218,16 @@ fn tempfile_ll(input: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("snc");
     std::env::temp_dir().join(format!("{stem}-{}-{}.ll", std::process::id(), next_tmp_seq()))
+}
+
+/// S4.2: a module unit's temp object path (pid + the process-global
+/// sequence counter — thread-safe for the parallel `.mo` workers).
+fn tempfile_o(input: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snc");
+    std::env::temp_dir().join(format!("{stem}-{}-{}.o", std::process::id(), next_tmp_seq()))
 }
 
 fn find_wasm_linker() -> Result<(PathBuf, bool), String> {

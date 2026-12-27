@@ -398,7 +398,12 @@ impl Cx<'_> {
             }
             let rty = llty_ret(&sig.ret);
             let mut buf = format!(
-                "define {rty} @{tname}({}) {{\nentry:\n",
+                // S4 (F26): asclos wrappers are `private` — PERIOD. They
+                // only ever back a closure created in the SAME module, and
+                // two modules wrapping the same imported fn each emit a
+                // copy; private linkage keeps the per-module copies from
+                // colliding at link (they do NOT inherit linkonce_odr).
+                "define private {rty} @{tname}({}) {{\nentry:\n",
                 params_ll.join(", ")
             );
             if sig.ret == Type::Void {
@@ -690,6 +695,285 @@ pub(super) fn lower_ext_fn(
         "define {rty} @{llvm_name}({}){dbg_att} {{\nentry:\n",
         params_ll.join(", ")
     );
+    for a in &cx.allocas {
+        out.push_str(a);
+        out.push('\n');
+    }
+    out.push_str(&cx.buf);
+    out.push_str("}\n\n");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// S4 (ARCH v4 §5/F23): the per-module halves of global initialization.
+// The whole-program pass ran every pool construction and every module-level
+// statement inside ONE `@sn_init_globals`; the split keeps the execution
+// order identical — glue's `@sn_init_globals` calls, in program order,
+// every module's `@sn_init_pools_{mod}()` (phase 1) and then every module's
+// `@sn_init_mod_{mod}()` (phase 2), so all pools are constructed before any
+// module statement runs, exactly as before.
+// ---------------------------------------------------------------------------
+
+/// The Cx skeleton shared by the S4 init-function lowers (module pools,
+/// module stmts, glue chain).
+fn init_cx<'a>(
+    db: &'a CheckDb,
+    strings: &'a mut Vec<String>,
+    extra: &'a mut Vec<String>,
+    files: &'a [SourceFile],
+    dbg: &'a mut DbgInfo,
+    sub_id: u32,
+    key: &str,
+) -> Cx<'a> {
+    Cx {
+        db,
+        buf: String::new(),
+        allocas: Vec::new(),
+        tmp: 0,
+        lbl: 0,
+        locals: HashMap::new(),
+        concrete_types: HashMap::new(),
+        loops: Vec::new(),
+        loop_locals: std::collections::HashSet::new(),
+        strings,
+        extra_fns: extra,
+        current_bp: None,
+        fn_key: key.into(),
+        sym_key: key.into(),
+        child_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
+        files,
+        cur_loc: None,
+        cur_sub: sub_id,
+        dbg,
+        terminated: false,
+        cur_block: "entry".into(),
+        current_fn_ret: Type::Void,
+        defer_mark: None,
+        current_nursery: None,
+        active_locks: Vec::new(),
+        active_nurseries: Vec::new(),
+        active_regions: Vec::new(),
+        frozen_depth: 0,
+        wave_stack: Vec::new(),
+        contract_entry: Vec::new(),
+        contract_exit: Vec::new(),
+    }
+}
+
+/// S1b: an init function's prologue carries line 1 so a `!dbg`-annotated
+/// body never has location-less inlinable calls.
+fn init_dbg_loc(cx: &mut Cx, file: u32) {
+    if dbg_info_on() {
+        cx.cur_loc = Some((file, 1, 1));
+    }
+}
+
+/// S4 (ARCH v4 §5/F23): `@sn_init_pools_{mod}()` — the global pools and
+/// lcell seam cells DECLARED in this module (filtered from the program-wide
+/// tables by the names appearing in its Decls, sorted), constructed with
+/// the same `sn_pool_new_mode` / `sn_lcell_new` + `sn_gc_register_global`
+/// sequence the whole-program pass emitted.
+pub(super) fn lower_init_pools_mod(
+    db: &CheckDb,
+    program: &Program,
+    modpath: &str,
+    strings: &mut Vec<String>,
+    extra: &mut Vec<String>,
+    files: &[SourceFile],
+    dbg: &mut DbgInfo,
+) -> String {
+    let fn_name = format!("sn_init_pools_{modpath}");
+    let (sub_id, dbg_att) = dbg.sub_gated(
+        &format!("__{fn_name}"),
+        program.file,
+        1,
+        &fn_name,
+    );
+    let mut cx = init_cx(db, strings, extra, files, dbg, sub_id, &format!("__{fn_name}"));
+    init_dbg_loc(&mut cx, program.file);
+    let mut decl_names = std::collections::HashSet::new();
+    for item in &program.items {
+        if let Item::Stmt(Stmt::Decl { names, .. }) = item {
+            for n in names {
+                decl_names.insert(n.as_str());
+            }
+        }
+    }
+    let mut names: Vec<(&String, &crate::check::GlobalPoolMode)> = db
+        .global_pools
+        .iter()
+        .filter(|(n, _)| decl_names.contains(n.as_str()))
+        .map(|(n, m)| (n, m))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, mode) in names {
+        let t = db.globals.get(name).cloned().unwrap_or(Type::Pool(Box::new(Type::Int)));
+        let elem = match &t {
+            Type::Pool(e) => e.clone(),
+            _ => Box::new(Type::Int),
+        };
+        let kind = if elem.is_ptr() || matches!(*elem, Type::Optional(_)) { 1i64 } else { 0i64 };
+        let size = elem.abi_size();
+        let mode_int = match mode {
+            crate::check::GlobalPoolMode::Frozen => 0,
+            crate::check::GlobalPoolMode::ThreadConfined => 1,
+            crate::check::GlobalPoolMode::Synchronized => 2,
+        };
+        let r = cx.t();
+        cx.line(&format!(
+            "{r} = call ptr @sn_pool_new_mode(i64 {kind}, i64 {size}, i64 {mode_int})"
+        ));
+        cx.line(&format!("call void @sn_gc_register_global(ptr {r})"));
+        cx.line(&format!("store ptr {r}, ptr @sn_g_{name}"));
+    }
+    {
+        let mut lnames: Vec<(&String, &i64)> = db
+            .lcell_globals
+            .iter()
+            .filter(|(n, _)| decl_names.contains(n.as_str()))
+            .map(|(n, k)| (n, k))
+            .collect();
+        lnames.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, carrier) in lnames {
+            let r = cx.t();
+            cx.line(&format!("{r} = call ptr @sn_lcell_new(i64 {carrier})"));
+            cx.line(&format!("call void @sn_gc_register_global(ptr {r})"));
+            cx.line(&format!("store ptr {r}, ptr @sn_g_{name}"));
+        }
+    }
+    cx.line("ret void");
+    let mut out = format!("define void @{fn_name}(){dbg_att} {{\nentry:\n");
+    for a in &cx.allocas {
+        out.push_str(a);
+        out.push('\n');
+    }
+    out.push_str(&cx.buf);
+    out.push_str("}\n\n");
+    out
+}
+
+/// S4 (ARCH v4 §5/F23): `@sn_init_mod_{mod}()` — this module's module-level
+/// statements as ordinary code, guarded by the module's OWN done flag
+/// `@sn_ginit_done_{modpath}` (F27: re-entry is idempotent per module).
+pub(super) fn lower_init_mod(
+    db: &CheckDb,
+    program: &Program,
+    modpath: &str,
+    module_stmts: &[Stmt],
+    strings: &mut Vec<String>,
+    extra: &mut Vec<String>,
+    files: &[SourceFile],
+    dbg: &mut DbgInfo,
+) -> String {
+    let fn_name = format!("sn_init_mod_{modpath}");
+    let (sub_id, dbg_att) = dbg.sub_gated(
+        &format!("__{fn_name}"),
+        program.file,
+        1,
+        &fn_name,
+    );
+    let mut cx = init_cx(db, strings, extra, files, dbg, sub_id, &format!("__{fn_name}"));
+    let done_flag = cx.t();
+    init_dbg_loc(&mut cx, program.file);
+    cx.line(&format!(
+        "{done_flag} = load i1, ptr @sn_ginit_done_{modpath}"
+    ));
+    let lbl_do = cx.l("ginit_do");
+    let lbl_done = cx.l("ginit_done");
+    cx.line(&format!(
+        "br i1 {done_flag}, label %{lbl_done}, label %{lbl_do}"
+    ));
+    cx.raw(&format!("{lbl_do}:"));
+    cx.line(&format!("store i1 true, ptr @sn_ginit_done_{modpath}"));
+    for s in module_stmts {
+        match s {
+            Stmt::Decl { names, value, .. } => {
+                if let Some(name) = names.first() {
+                    if !db.global_pools.contains_key(name) && !db.lcell_globals.contains_key(name) {
+                        let gt = db.globals.get(name).cloned().unwrap_or(Type::Int);
+                        let lt = llty(&gt);
+                        if let Some(v) = value {
+                            let (vr, vt) = cx.expr(v);
+                            let (vr, _) = cx.coerce(vr, &vt, &gt);
+                            if lt == "ptr" {
+                                cx.line(&format!("call void @sn_gc_register_global(ptr {vr})"));
+                            }
+                            cx.line(&format!("store {lt} {vr}, ptr @sn_g_{name}"));
+                        } else if matches!(gt, Type::Chan(_)) {
+                            let c = cx.t();
+                            cx.line(&format!("{c} = call ptr @sn_chan_new()"));
+                            cx.line(&format!("call void @sn_gc_register_global(ptr {c})"));
+                            cx.line(&format!("store ptr {c}, ptr @sn_g_{name}"));
+                        } else if gt == Type::Lock {
+                            let c = cx.t();
+                            cx.line(&format!("{c} = call ptr @sn_lock_new()"));
+                            cx.line(&format!("store ptr {c}, ptr @sn_g_{name}"));
+                        }
+                    }
+                }
+            }
+            other => {
+                cx.stmt(other);
+            }
+        }
+    }
+    if !cx.terminated {
+        cx.line(&format!("br label %{lbl_done}"));
+    }
+    cx.raw(&format!("{lbl_done}:"));
+    cx.line("ret void");
+    let mut out = format!("define void @{fn_name}(){dbg_att} {{\nentry:\n");
+    for a in &cx.allocas {
+        out.push_str(a);
+        out.push('\n');
+    }
+    out.push_str(&cx.buf);
+    out.push_str("}\n\n");
+    out
+}
+
+/// S4 (ARCH v4 §5/F23): the glue half of `@sn_init_globals` — the N1 guard
+/// on the glue-level `@sn_globals_inited`, then phase 1 (every module's
+/// pools/lcell construction) and phase 2 (every module's statements), both
+/// in PROGRAM order. The per-module done flags make the stmt phase
+/// idempotent per module; the glue flag makes `raw_init_globals()` re-entry
+/// a no-op overall (F27).
+pub(super) fn lower_init_globals_glue(
+    programs: &[Program],
+    db: &CheckDb,
+    strings: &mut Vec<String>,
+    extra: &mut Vec<String>,
+    files: &[SourceFile],
+    dbg: &mut DbgInfo,
+) -> String {
+    let _ = db;
+    let (sub_id, dbg_att) = dbg.sub_gated("__sn_init_globals", 0, 1, "sn_init_globals");
+    let mut cx = init_cx(db, strings, extra, files, dbg, sub_id, "__sn_init_globals");
+    let done_flag = cx.t();
+    init_dbg_loc(&mut cx, 0);
+    cx.line(&format!("{done_flag} = load i1, ptr @sn_globals_inited"));
+    let lbl_do = cx.l("ginit_do");
+    let lbl_done = cx.l("ginit_done");
+    cx.line(&format!(
+        "br i1 {done_flag}, label %{lbl_done}, label %{lbl_do}"
+    ));
+    cx.raw(&format!("{lbl_do}:"));
+    cx.line("store i1 true, ptr @sn_globals_inited");
+    // Phase 1: pools before ANY module statement (the whole-program
+    // pass's ordering, preserved exactly).
+    for p in programs {
+        let modpath = crate::ir::modpath_of(p);
+        cx.line(&format!("call void @sn_init_pools_{modpath}()"));
+    }
+    // Phase 2: the module statements, in program order.
+    for p in programs {
+        let modpath = crate::ir::modpath_of(p);
+        cx.line(&format!("call void @sn_init_mod_{modpath}()"));
+    }
+    cx.line(&format!("br label %{lbl_done}"));
+    cx.raw(&format!("{lbl_done}:"));
+    cx.line("ret void");
+    let mut out = format!("define void @sn_init_globals(){dbg_att} {{\nentry:\n");
     for a in &cx.allocas {
         out.push_str(a);
         out.push('\n');

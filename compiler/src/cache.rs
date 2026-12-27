@@ -386,6 +386,80 @@ pub fn put_probe(name: &str, content: &[u8]) {
     write_atomic(&dir.join(name), content);
 }
 
+/// S4 (ARCH v4 §11): the `.mo` store — per-module objects keyed by
+/// `mod_body_hash` (and the glue unit keyed by its hash), each with a
+/// `.moll` TEXT sidecar holding the unit's emitted `.ll` (the merge input
+/// for cached parts of the whole-program `.ll`).
+///
+/// Path of a cached per-module object.
+pub fn mo_path(hash: &str) -> PathBuf {
+    cache_dir().join(format!("{hash}.mo"))
+}
+
+/// Path of the `.moll` text sidecar (the unit's `.ll`).
+pub fn mo_ll_path(hash: &str) -> PathBuf {
+    cache_dir().join(format!("{hash}.moll"))
+}
+
+/// A `.mo` unit HIT: the object bytes and the `.ll` text, read at HIT
+/// time (the content-cache `get` pattern — the whole artifact is in hand,
+/// so a concurrent prune by a sibling `snc` process (`snc test -j`, or any
+/// parallel builds sharing the cache dir) can never yank a file out from
+/// under the link or the merge).
+pub struct MoHit {
+    /// The unit's object bytes (`clang -c` output).
+    pub bytes: Vec<u8>,
+    /// The unit's `.ll` text (the `.moll` sidecar).
+    pub ll: String,
+}
+
+/// Look up a cached per-module unit, reading BOTH halves at hit time.
+/// `None` when the cache is off or either half is missing/unreadable — a
+/// crash between the two atomic writes, or a sibling process's prune,
+/// must RECOMPILE, never serve a half or hand the merge a text-less part.
+pub fn mo_get(hash: &str) -> Option<MoHit> {
+    if !cache_enabled() {
+        return None;
+    }
+    let bytes = std::fs::read(mo_path(hash)).ok()?;
+    let ll = std::fs::read_to_string(mo_ll_path(hash)).ok()?;
+    Some(MoHit { bytes, ll })
+}
+
+/// Install a module object + its `.ll` text sidecar atomically. Deliberately
+/// NO prune here — a build puts N modules; the driver prunes ONCE per
+/// pipeline (not per put).
+pub fn mo_put(hash: &str, obj: &[u8], ll: &str) {
+    if !cache_enabled() {
+        return;
+    }
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    write_atomic(&dir.join(format!("{hash}.mo")), obj);
+    write_atomic(&dir.join(format!("{hash}.moll")), ll.as_bytes());
+}
+
+/// S4 (§11): the once-per-pipeline prune call (`mo_put` never prunes).
+pub fn prune_now() {
+    if !cache_enabled() {
+        return;
+    }
+    prune(&cache_dir());
+}
+
+/// S4 (§10): FNV-1a-64 over a domain tag + a canonical text — the module
+/// ABI / body / glue hash key. The tag keeps the three hash families from
+/// ever colliding.
+pub fn canon_hash(tag: &str, text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = mix(h, tag);
+    h = fnv(h, text.as_bytes());
+    h = fnv(h, &[0xff]);
+    format!("{h:016x}")
+}
+
 /// S3: pre-check key for the `.deps` manifest — the coarse identity of the
 /// build *request* (canonical entry path, triple, option key, extra libs,
 /// coverage, clang identity, snc identity, runtime bytes), computable
@@ -453,13 +527,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
 
 /// Keep the newest entries (by mtime); drop older ones. `.bin`/`.ll` pairs
 /// share the main budget; `.rto` runtime objects, `.deps` pre-check
-/// manifests and `.probe` toolchain probes each get their own small cap so
-/// one kind cannot evict another.
+/// manifests, `.probe` toolchain probes and S4's per-module `.mo` objects
+/// each get their own small cap so one kind cannot evict another.
 fn prune(dir: &Path) {
     const KEEP: usize = 256;
     const KEEP_RTO: usize = 16;
     const KEEP_DEPS: usize = 128;
     const KEEP_PROBE: usize = 32;
+    // S4 (ARCH v4 §11): per-module objects get their own aux budget; the
+    // `.moll` text sidecar rides its `.mo` out (the budget counts module
+    // UNITS, and a pruned unit's sidecar must not linger as an orphan).
+    const KEEP_MO: usize = 64;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -469,6 +547,7 @@ fn prune(dir: &Path) {
         ("rto", KEEP_RTO, Vec::new()),
         ("deps", KEEP_DEPS, Vec::new()),
         ("probe", KEEP_PROBE, Vec::new()),
+        ("mo", KEEP_MO, Vec::new()),
     ];
     for e in entries.flatten() {
         let p = e.path();
@@ -483,6 +562,14 @@ fn prune(dir: &Path) {
                 let stem = p.file_stem().unwrap_or_default().to_owned();
                 if !dir.join(&stem).with_extension("bin").exists() {
                     lone_ll.push(p);
+                }
+            }
+            Some("moll") => {
+                // An orphaned text sidecar (its .mo was pruned or a crash
+                // split the pair): drop it so the store cannot accumulate.
+                let stem = p.file_stem().unwrap_or_default().to_owned();
+                if !dir.join(&stem).with_extension("mo").exists() {
+                    let _ = std::fs::remove_file(&p);
                 }
             }
             Some(other) => {
@@ -510,10 +597,13 @@ fn prune(dir: &Path) {
             let _ = std::fs::remove_file(&p);
         }
     }
-    for (_, keep, mut v) in aux {
+    for (ext, keep, mut v) in aux {
         v.sort_by_key(|(t, _)| *t);
         let drop = v.len().saturating_sub(keep);
         for (_, p) in v.into_iter().take(drop) {
+            if ext == "mo" {
+                let _ = std::fs::remove_file(p.with_extension("moll"));
+            }
             let _ = std::fs::remove_file(&p);
         }
     }

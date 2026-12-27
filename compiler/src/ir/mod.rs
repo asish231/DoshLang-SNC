@@ -103,6 +103,46 @@ impl DbgInfo {
             .unwrap_or(0)
     }
 
+    /// S4 (ARCH v4 §9/F12): finish a PER-MODULE file table — register
+    /// `files[idx]` for every file index the lowered subprograms actually
+    /// reference (first-use order), and point `file_map` at them. The
+    /// whole-program pass pre-registers every file; a module unit carries
+    /// only its own references so its `.ll` is a function of its content.
+    pub fn finish_module_files(&mut self, files: &[SourceFile]) {
+        let root_dir = files
+            .first()
+            .and_then(|f| {
+                std::path::Path::new(&f.path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+            })
+            .unwrap_or_default();
+        let mut referenced: Vec<u32> = Vec::new();
+        for (_, _, file, _, _) in &self.subs {
+            if !referenced.contains(file) {
+                referenced.push(*file);
+            }
+        }
+        let mut map = vec![0u32; files.len()];
+        for idx in &referenced {
+            let Some(sf) = files.get(*idx as usize) else {
+                continue;
+            };
+            let id = self.file_id(&sf.path, &root_dir);
+            map[*idx as usize] = id;
+        }
+        // Un-referenced indexes fall back to the first registered file
+        // (DbgInfo::file_id_of's `.get(idx)` hit must never return 0 — a
+        // bare `!0` reference would point at the module-flags node).
+        let first = self.files.first().map(|(id, _)| *id).unwrap_or(0);
+        for m in map.iter_mut() {
+            if *m == 0 {
+                *m = first;
+            }
+        }
+        self.file_map = map;
+    }
+
     /// Register a subprogram; returns its metadata id.
     fn sub(&mut self, name: &str, file: u32, line: u32, llvm_name: &str) -> u32 {
         let id = self.alloc();
@@ -163,6 +203,121 @@ pub fn llvm_str(s: &str) -> String {
         }
     }
     out.push('"');
+    out
+}
+
+/// S4 (ARCH v4 §7): the monomorphized instances ONE module lowers. The
+/// derivation (`check::mono_set_for`) is a superset of the instances the
+/// module's emitted code references; instances are `linkonce_odr`, so
+/// over-inclusion is CORRECT (just larger) — the linker dedups identical
+/// definitions. Under-inclusion would be a link error, never silent.
+#[derive(Default, Debug)]
+pub struct MonoSet {
+    /// Keys of `db.instantiated` (monomorphized blueprints), sorted.
+    pub bps: std::collections::BTreeSet<String>,
+    /// Keys of `db.instantiated_funcs` (monomorphized generic fns), sorted.
+    pub funcs: std::collections::BTreeSet<String>,
+}
+
+/// S4 (F4): the lowering gates are thread-locals (`COV`, `LANE_INLINE`,
+/// `LANE_POISON`, `DBG_INFO`, `ALGEBRAIC_ENUMS`) — the `snc test -j`
+/// worker-isolation precedent. Parallel per-module lowering captures this
+/// snapshot on the main thread and every spawned worker applies it BEFORE
+/// its first `lower_module` call, so a module's `.mo` is keyed by exactly
+/// the gates it was lowered under.
+pub struct LowerGates {
+    pub cov: bool,
+    pub lane_inline: bool,
+    pub lane_poison: bool,
+    pub dbg: bool,
+    /// The algebraic enums (`db.enums` with `is_algebraic_enum`), cloned
+    /// once by the driver — `lower_module` re-installs them per worker.
+    pub alg: std::collections::HashSet<String>,
+}
+
+impl LowerGates {
+    /// Install this snapshot on the CURRENT thread's gates (F4).
+    pub fn apply(&self) {
+        cov_collect(self.cov);
+        lane_inline(self.lane_inline);
+        lane_poison(self.lane_poison);
+        emit_debug_info_enabled(self.dbg);
+        set_algebraic_enums(self.alg.clone());
+    }
+}
+
+/// The algebraic-enum set `lower`/`lower_glue`/`lower_module` install into
+/// the thread-local gate (S4: captured once by the driver for the
+/// `LowerGates` snapshot).
+pub fn algebraic_enum_set(db: &CheckDb) -> std::collections::HashSet<String> {
+    let mut alg = std::collections::HashSet::new();
+    for (en, _) in &db.enums {
+        if db.is_algebraic_enum(en) {
+            alg.insert(en.clone());
+        }
+    }
+    alg
+}
+
+/// S4 (ARCH v4 §1): a program's canonical module-path symbol component —
+/// the EMPTY path (the root entry file) is `root`, matching
+/// `llvm_fn_name`'s `NameCtx::Module` arm.
+pub fn modpath_of(p: &Program) -> String {
+    if p.module_path.is_empty() {
+        "root".to_string()
+    } else {
+        p.module_path.join("_")
+    }
+}
+
+/// S4 (ARCH v4 §8/F24): the db-typed lines of a unit's EXTERNAL block —
+/// for every referenced-but-undefined `@name` (the caller scanned the
+/// emitted texts, `emit_module_llvm`), the declaration the LINK needs:
+/// * `db.funcs` reverse-mapped by llvm symbol → `declare {rty} @name(...)`
+///   (mirroring `lower_extern`'s marshalled shapes);
+/// * `@sn_g_{name}` → `@name = external global {exact slot type}` (the
+///   same `global_slot` the glue's storage emission uses);
+/// * `@vtab_{x}` → `@name = external constant [{g} x ptr]` with
+///   `g = db.vtable_methods.len()` (every vtable array is g-wide);
+/// * the glue entries (`sn_init_globals`, `sn_init_mod_*`,
+///   `sn_init_pools_*`) → `declare void @name()`.
+///
+/// Names with no db identity are skipped: an unresolved `@name` fails at
+/// link in the whole-program path too, so this never turns a broken
+/// build into a wrong one.
+pub fn external_block_lines(names: &[&str], db: &CheckDb) -> Vec<String> {
+    let mut sig_by_llvm: HashMap<&str, &FuncSig> = HashMap::new();
+    for sig in db.funcs.values() {
+        sig_by_llvm.entry(sig.llvm.as_str()).or_insert(sig);
+    }
+    let g = db.vtable_methods.len();
+    let mut out = Vec::new();
+    for &name in names {
+        if name == "sn_init_globals"
+            || name.starts_with("sn_init_mod_")
+            || name.starts_with("sn_init_pools_")
+        {
+            out.push(format!("declare void @{name}()"));
+            continue;
+        }
+        if let Some(sig) = sig_by_llvm.get(name) {
+            let rty = ffi_ret_ty(&sig.ret);
+            let params: Vec<String> = sig.params.iter().map(|(_, t, _)| ffi_param_ty(t)).collect();
+            out.push(format!("declare {rty} @{name}({})", params.join(", ")));
+            continue;
+        }
+        if let Some(gname) = name.strip_prefix("sn_g_") {
+            if let Some(t) = db.globals.get(gname) {
+                let (ty, _) = global_slot(db, t);
+                out.push(format!("@{name} = external global {ty}"));
+                continue;
+            }
+        }
+        if name.starts_with("vtab_") {
+            out.push(format!("@{name} = external constant [{g} x ptr]"));
+            continue;
+        }
+    }
     out
 }
 
@@ -243,20 +398,38 @@ mod expr_stmt;
 mod ffi;
 mod fn_lower;
 mod lanes;
+mod merge;
 
 pub use lanes::{cov_collect, emit_debug_info_enabled, lane_inline, lane_poison};
+pub use merge::parse_module_ll;
 use ffi::*;
 use fn_lower::*;
 use lanes::*;
 
-pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModule {
-    let mut alg = std::collections::HashSet::new();
-    for (en, _) in &db.enums {
-        if db.is_algebraic_enum(en) {
-            alg.insert(en.clone());
-        }
+/// S4 (ARCH v4 §8): a global's EXACT storage-slot type + initializer —
+/// the one source of truth shared by the whole-program `@sn_g_*`
+/// emission (`internal`), the glue unit's storage (external visibility)
+/// and the per-module external block's `@sn_g_x = external global {ty}`
+/// declares. Record globals live INLINE at the slot (see the comment in
+/// `lower()`'s globals loop — the doshvibe Termios port found the 8-byte
+/// ptr slot smashing its neighbors).
+pub(crate) fn global_slot(db: &CheckDb, t: &Type) -> (String, String) {
+    if let Type::Record(rn) = t {
+        let size = db.records.get(rn).map(|r| r.size).unwrap_or(8).max(8);
+        return (format!("[{size} x i8]"), "zeroinitializer".to_string());
     }
-    set_algebraic_enums(alg);
+    let lt = llty(t);
+    let init = match lt.as_str() {
+        "ptr" => "null",
+        "double" => "0.0",
+        s if s.starts_with('{') || s.starts_with('[') => "zeroinitializer",
+        _ => "0",
+    };
+    (lt, init.to_string())
+}
+
+pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModule {
+    set_algebraic_enums(algebraic_enum_set(db));
     let mut strings = Vec::new();
     let mut functions = Vec::new();
     let mut extra = Vec::new();
@@ -416,11 +589,18 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
     functions.extend(extra);
     let mut globals = Vec::new();
     globals.push("@sn_globals_inited = internal global i1 false".to_string());
-    for (name, info) in &db.blueprints {
-        if info.is_generic || info.size == 0 {
-            continue;
-        }
-        globals.push(build_vtable(db, name));
+    // S4 (ARCH v4 §4, CONTEXT_MAP §3): sorted blueprint emission — the
+    // HashMap iteration order made the `@vtab_*` global order vary run to
+    // run. The slots themselves are already canonical (post-collect sort).
+    let mut vtab_classes: Vec<&String> = db
+        .blueprints
+        .iter()
+        .filter(|(_, info)| !info.is_generic && info.size > 0)
+        .map(|(name, _)| name)
+        .collect();
+    vtab_classes.sort();
+    for name in vtab_classes {
+        globals.push(build_vtable(db, name, "internal"));
     }
     // Runtime slots for all module-scope globals:
     {
@@ -439,21 +619,11 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                 // the adjacent globals (found by the doshvibe term.c
                 // port: `Termios g_saved`, 72 bytes, clobbered the
                 // neighboring g_seg_row -> SIGSEGV at first use).
-                if let Type::Record(rn) = t {
-                    let size = db.records.get(rn).map(|r| r.size).unwrap_or(8).max(8);
-                    globals.push(format!(
-                        "@sn_g_{name} = internal global [{size} x i8] zeroinitializer"
-                    ));
-                } else {
-                    let lt = llty(t);
-                    let init = match lt.as_str() {
-                        "ptr" => "null",
-                        "double" => "0.0",
-                        s if s.starts_with('{') || s.starts_with('[') => "zeroinitializer",
-                        _ => "0",
-                    };
-                    globals.push(format!("@sn_g_{name} = internal global {lt} {init}"));
-                }
+                // S4: the (type, init) pair now comes from the shared
+                // `global_slot` helper — the glue unit and the per-module
+                // external block must agree on the EXACT slot type.
+                let (lt, init) = global_slot(db, t);
+                globals.push(format!("@sn_g_{name} = internal global {lt} {init}"));
             }
         }
     }
@@ -470,10 +640,353 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
     }
 }
 
+/// S4 (ARCH v4 §14): lower ONE program into its own IR module — exactly
+/// `lower()`'s per-program loop (externs, free fns under
+/// `NameCtx::Module`, blueprint methods, extension fns) plus the per-module
+/// init pair (`@sn_init_pools_{mod}` / `@sn_init_mod_{mod}`), the
+/// `@vtab_{mono}` arrays + instance bodies for the module's MonoSet
+/// (`linkonce_odr` — identical instances emitted by multiple referrer
+/// modules dedup at link), the module's OWN content-addressed strings and
+/// a per-module `DbgInfo` (§9/F12: only the files its subprograms
+/// reference, first-use order). `has_main` is set only for the ROOT file's
+/// non-generic `main`.
+pub fn lower_module(
+    program: &Program,
+    db: &CheckDb,
+    files: &[SourceFile],
+    mono: &MonoSet,
+    gates: &LowerGates,
+) -> IrModule {
+    // F4: the worker applies the snapshot before its first lower call; the
+    // re-apply here makes lower_module safe on any thread, same values.
+    gates.apply();
+    let modpath = modpath_of(program);
+    let mut strings = Vec::new();
+    let mut functions = Vec::new();
+    let mut extra: Vec<String> = Vec::new();
+    let mut has_main = false;
+    let mut main_ret_void = true;
+    let mut wasm_exports: Vec<(String, String)> = Vec::new();
+    let mut wasm_imports: Vec<(String, String, String)> = Vec::new();
+    let mut dbg = DbgInfo::new();
+    let mut module_stmts = Vec::new();
+    for item in &program.items {
+        if let Item::Stmt(s) = item {
+            module_stmts.push(s.clone());
+        }
+    }
+    for item in &program.items {
+        match item {
+            Item::Extern(x) => {
+                for f in &x.funcs {
+                    if !x.lib.is_empty() {
+                        let imp_name = f.symbol_name.clone().unwrap_or_else(|| f.name.clone());
+                        wasm_imports.push((f.name.clone(), x.lib.clone(), imp_name));
+                    }
+                    functions.push(lower_extern(f, db));
+                }
+            }
+            Item::Fn(f) => {
+                if !f.type_params.is_empty() {
+                    continue;
+                }
+                if program.file == 0 && f.name == "main" {
+                    has_main = true;
+                    main_ret_void = f.ret.is_none();
+                }
+                // S4: the ONE canonical naming site — in lockstep with
+                // check::fn_sig by construction.
+                let llvm_sym = llvm_fn_name(f, None, &NameCtx::Module(&program.module_path));
+                if let Some(exp) = &f.export_name {
+                    let exp_name = if exp.is_empty() { f.name.clone() } else { exp.clone() };
+                    wasm_exports.push((llvm_sym, exp_name));
+                }
+                functions.push(lower_fn(
+                    f,
+                    db,
+                    None,
+                    &mut strings,
+                    &mut extra,
+                    files,
+                    &mut dbg,
+                    &module_stmts,
+                    &NameCtx::Module(&program.module_path),
+                ));
+            }
+            Item::Blueprint(b) => {
+                if !b.type_params.is_empty() {
+                    continue;
+                }
+                for m in &b.methods {
+                    functions.push(lower_fn(
+                        m,
+                        db,
+                        Some(b.name.clone()),
+                        &mut strings,
+                        &mut extra,
+                        files,
+                        &mut dbg,
+                        &[],
+                        &NameCtx::Module(&[]),
+                    ));
+                }
+            }
+            Item::Extension(e) => {
+                let (key, self_ty) = match &e.ty {
+                    TypeAst::Str => ("str", Type::Str),
+                    TypeAst::Int => ("int", Type::Int),
+                    TypeAst::Named(n) => (n.as_str(), Type::Named(n.clone())),
+                    _ => ("ext", Type::Int),
+                };
+                for m in &e.methods {
+                    functions.push(lower_ext_fn(
+                        m,
+                        db,
+                        key,
+                        &self_ty,
+                        &mut strings,
+                        &mut extra,
+                        files,
+                        &mut dbg,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    // S4 (ARCH v4 §7): the module's MonoSet instances, sorted, linkonce_odr
+    // on EVERY define line — the same instance emitted by two referrer
+    // modules is two identical linkonce_odr definitions, deduped at link.
+    for mono_name in &mono.bps {
+        let Some(inst) = db.instantiated.get(mono_name) else {
+            continue;
+        };
+        for m in &inst.methods {
+            let pre = extra.len();
+            functions.push(lower_fn(
+                m,
+                db,
+                Some(inst.name.clone()),
+                &mut strings,
+                &mut extra,
+                files,
+                &mut dbg,
+                &[],
+                &NameCtx::Mono(mono_name),
+            ));
+            make_linkonce(functions.last_mut().expect("just pushed"));
+            linkonce_children(&mut extra, pre);
+        }
+    }
+    for mono_name in &mono.funcs {
+        let Some(inst) = db.instantiated_funcs.get(mono_name) else {
+            continue;
+        };
+        let pre = extra.len();
+        functions.push(lower_fn(
+            inst,
+            db,
+            None,
+            &mut strings,
+            &mut extra,
+            files,
+            &mut dbg,
+            &[],
+            &NameCtx::Mono(mono_name),
+        ));
+        make_linkonce(functions.last_mut().expect("just pushed"));
+        linkonce_children(&mut extra, pre);
+    }
+    // S4 (ARCH v4 §5/F23): the module's init pair.
+    functions.push(lower_init_pools_mod(
+        db,
+        program,
+        &modpath,
+        &mut strings,
+        &mut extra,
+        files,
+        &mut dbg,
+    ));
+    functions.push(lower_init_mod(
+        db,
+        program,
+        &modpath,
+        &module_stmts,
+        &mut strings,
+        &mut extra,
+        files,
+        &mut dbg,
+    ));
+    functions.extend(extra);
+    let mut globals = Vec::new();
+    globals.push(format!("@sn_ginit_done_{modpath} = internal global i1 false"));
+    // S4 (ARCH v4 §4): the MONO vtables for this module's instances,
+    // linkonce_odr (declared-class vtables live in the glue unit).
+    for mono_name in &mono.bps {
+        let skip = db
+            .blueprints
+            .get(mono_name)
+            .map(|info| info.is_generic || info.size == 0)
+            .unwrap_or(true);
+        if skip {
+            continue;
+        }
+        globals.push(build_vtable(db, mono_name, "linkonce_odr"));
+    }
+    dbg.finish_module_files(files);
+    IrModule {
+        strings,
+        functions,
+        has_main,
+        main_ret_void,
+        globals,
+        wasm_exports,
+        wasm_imports,
+        cov: cov_collect(false),
+        dbg,
+    }
+}
+
+/// S4 (ARCH v4 §6): a monomorphized instance's `define` line gets
+/// `linkonce_odr` (skipping `private` definitions — F26: asclos wrappers
+/// are private, PERIOD, and never inherit linkonce_odr).
+fn make_linkonce(text: &mut String) {
+    if text.starts_with("define private ") {
+        return;
+    }
+    if text.starts_with("define ") {
+        *text = text.replacen("define ", "define linkonce_odr ", 1);
+    }
+}
+
+/// The child fns (lambda/spawn/owndrop closures) an instance's lowering
+/// pushed into `extra` since `pre` — they inherit linkonce_odr (F5: their
+/// names derive from the instance's owner-keyed symbol, so copies dedup).
+fn linkonce_children(extra: &mut [String], pre: usize) {
+    for t in extra.iter_mut().skip(pre) {
+        make_linkonce(t);
+    }
+}
+
+/// S4 (ARCH v4 §5/F23): the glue unit — everything the link needs that no
+/// single module can own:
+///
+/// * `@sn_init_globals()` — the N1 once-guard on `@sn_globals_inited`,
+///   then PHASE 1: every module's `@sn_init_pools_{mod}()` in program
+///   order, then PHASE 2: every `@sn_init_mod_{mod}()` in program order
+///   (preserving the whole-program pass's pools-before-any-statement
+///   semantics exactly);
+/// * the `@main` C entry wrapper (the `.mo` objects carry no other entry
+///   point; `emit_llvm` skips its own wrapper when the merge already
+///   defines `@main`);
+/// * the `@vtab_{cls}` arrays for every DECLARED non-generic size>0
+///   blueprint (sorted, EXTERNAL visibility — ARCH §8: glue globals drop
+///   `internal` so referrer modules' external declares resolve);
+/// * the `@sn_g_{name}` STORAGE for ALL globals (sorted, exact slot
+///   types, external visibility).
+pub fn lower_glue(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModule {
+    set_algebraic_enums(algebraic_enum_set(db));
+    let mut strings = Vec::new();
+    let mut functions = Vec::new();
+    let mut extra: Vec<String> = Vec::new();
+    let mut dbg = DbgInfo::new();
+    // Root main's shape — the same rule `lower()`/`lower_module` apply.
+    let mut has_main = false;
+    let mut main_ret_void = true;
+    for p in programs {
+        if p.file != 0 {
+            continue;
+        }
+        for item in &p.items {
+            if let Item::Fn(f) = item {
+                if f.type_params.is_empty() && f.name == "main" {
+                    has_main = true;
+                    main_ret_void = f.ret.is_none();
+                }
+            }
+        }
+    }
+    functions.push(lower_init_globals_glue(
+        programs,
+        db,
+        &mut strings,
+        &mut extra,
+        files,
+        &mut dbg,
+    ));
+    // The `@main` wrapper — byte-identical to emit_llvm's, with the two
+    // `defined.contains(...)` checks resolved statically: glue always
+    // defines `sn_init_globals`, and `sn_rt_init` is always a runtime
+    // declare (never defined by lowered code), so the i32-argc form holds.
+    if has_main {
+        let mut w = String::from("define i32 @main(i32 %argc, ptr %argv) {\n");
+        w.push_str("  call void @sn_rt_init(i32 %argc, ptr %argv)\n");
+        w.push_str("  call void @sn_init_globals()\n");
+        if main_ret_void {
+            w.push_str("  call void @sn_fn_main()\n");
+            w.push_str("  call void @sn_rt_shutdown(i64 0)\n");
+            w.push_str("  ret i32 0\n");
+        } else {
+            w.push_str("  %rc = call i64 @sn_fn_main()\n");
+            w.push_str("  call void @sn_rt_shutdown(i64 %rc)\n");
+            w.push_str("  %rc32 = trunc i64 %rc to i32\n");
+            w.push_str("  ret i32 %rc32\n");
+        }
+        w.push_str("}\n");
+        functions.push(w);
+    }
+    functions.extend(extra);
+    let mut globals = Vec::new();
+    globals.push("@sn_globals_inited = internal global i1 false".to_string());
+    {
+        let mut vtabs: Vec<&String> = db
+            .blueprints
+            .iter()
+            .filter(|(_, info)| !info.is_generic && info.size > 0)
+            .map(|(name, _)| name)
+            .collect();
+        vtabs.sort();
+        for name in vtabs {
+            // ARCH §8: glue globals drop `internal` — the array is a
+            // load-bearing cross-module definition.
+            globals.push(build_vtable(db, name, ""));
+        }
+    }
+    {
+        let mut names: Vec<&String> = db.globals.keys().collect();
+        names.sort();
+        for name in names {
+            if db.global_pools.contains_key(name) || db.lcell_globals.contains_key(name) {
+                globals.push(format!("@sn_g_{name} = global ptr null"));
+            } else if let Some(t) = db.globals.get(name) {
+                let (lt, init) = global_slot(db, t);
+                globals.push(format!("@sn_g_{name} = global {lt} {init}"));
+            }
+        }
+    }
+    dbg.finish_module_files(files);
+    IrModule {
+        strings,
+        functions,
+        has_main,
+        main_ret_void,
+        globals,
+        wasm_exports: Vec::new(),
+        wasm_imports: Vec::new(),
+        cov: cov_collect(false),
+        dbg,
+    }
+}
+
 /// Emit the per-class vtable constant. Slot i in the emitted array MUST match
 /// db.method_slots[db.vtable_methods[i]] so runtime load indices from dispatch
 /// agree with the emitted layout for every class.
-fn build_vtable(db: &CheckDb, cls: &str) -> String {
+///
+/// S4: `linkage` selects the definition's visibility — `internal` in the
+/// whole-program unit, `linkonce_odr` for a module's monomorphized
+/// instances (dedup at link), plain `constant` in the glue unit (external
+/// visibility: referrer modules declare it and link against glue's copy).
+fn build_vtable(db: &CheckDb, cls: &str, linkage: &str) -> String {
     let g = db.vtable_methods.len();
     let mut entries: Vec<String> = vec!["ptr null".to_string(); g];
     let mut chain = Vec::new();
@@ -493,13 +1006,23 @@ fn build_vtable(db: &CheckDb, cls: &str) -> String {
             }
         }
     }
-    format!("@vtab_{} = internal constant [{} x ptr] [{}]", cls, g, entries.join(", "))
+    let link = if linkage.is_empty() {
+        String::new()
+    } else {
+        format!(" {linkage}")
+    };
+    format!(
+        "@vtab_{} ={link} constant [{} x ptr] [{}]",
+        cls,
+        g,
+        entries.join(", ")
+    )
 }
 
 /// Returns true if any subclass of `bp` overrides `method`.
 /// If false, any call to `method` on an instance of `bp` or its subclasses
 /// will execute the exact same implementation, allowing direct call devirtualization.
-fn has_overriding_subclasses(db: &CheckDb, bp: &str, method: &str) -> bool {
+pub(crate) fn has_overriding_subclasses(db: &CheckDb, bp: &str, method: &str) -> bool {
     for (name, info) in &db.blueprints {
         if name != bp && blueprint_extends(&db.blueprints, name, bp) {
             if info.concrete_methods.iter().any(|m| m == method)
