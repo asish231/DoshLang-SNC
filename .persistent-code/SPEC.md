@@ -1,69 +1,75 @@
-# SPEC — Phase B completion run
+# SPEC — S4: per-module incremental compilation (Stage B completion)
 
-**Goal (verbatim):** "complete it all which are not done yet and well fully implement it all"
+**Goal (verbatim):** "complete it then S4 make sure to heavily test if nothing is breaking and so on .. adn wel laslo make benchmarks"
 
-Scope: every item on the not-done list from the Phase A audit (2026-12-21),
-implemented with the same discipline as Phase A: regression tests whose
-expected values are hand/C-computed, runnable examples, full suite green,
-no invented syntax without user approval.
+**Upstream spec:** `docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md` §4 (S4) — canonical
+symbols, content-addressed strings, deterministic vtables/init/monomorphization,
+`ModAbiHash`/`ModBodyHash` cutoff, per-module `.o`, dead-strip link.
+**Resume anchor:** `docs/IMPLEMENTATION_HANDOFF.md` Stage B / Exact Next Step.
+Base commit: `9629d5a` (326/326 tests, zero warnings).
 
-## Acceptance criteria (testable)
+## Acceptance criteria (all testable; each needs evidence in EVIDENCE.md)
 
-- [ ] AC1 (B1 std.sys): a `.sn` program can detect a tty (`is_tty()` returns
-      true in a PTY), put the terminal in raw mode and restore it (verified
-      by PTY-driven test: input without Enter is visible immediately; mode
-      restored after exit), and read the terminal size (rows/cols > 0 in a
-      PTY).
-- [ ] AC2 (B1 signals): `watch_sig("winch")` + `took_sig("winch")` — sending
-      SIGWINCH to the process makes the flag observable from `.sn` (tested
-      by PTY resize in the test).
-- [ ] AC3 (B2 std.term): `read_key(timeout_ms)` decodes arrow keys (Esc[A/B/
-      C/D), plain chars, and returns 0/-1-style sentinel on timeout —
-      tested in a PTY by writing bytes to the master and reading the
-      program's output.
-- [ ] AC4 (B2): alt-screen/cursor/ANSI helpers are one-line `.sn` calls
-      (constants from A1); a demo TUI example draws a colored cell grid
-      (A6 arrays), moves a cursor with arrow keys, and restores the
-      terminal on exit — THE term.c proof.
-- [ ] AC5 (B3 std.process): spawn a child (`/bin/cat` echo loop or
-      `printf`), write to its stdin, read its stdout live, kill/wait it
-      with a timeout — tested against real child processes.
-- [ ] AC6 (B4 std.stream): read a streaming source line-by-line with
-      timeouts (child process piping incremental output) without
-      buffering the whole thing.
-- [ ] AC7 (A7 graphemes): `str.grapheme_count()`/cluster walk counts "é"
-      (e+U+0301) as 1, "❤️" as 1, "漢字" as 2 — regression-tested.
-- [ ] AC8 (A8 generic Set): EITHER the checker keeps blueprint type params
-      abstract in method bodies and stdlib set.sn collapses to one generic
-      `Set<T>` (all set tests pass through it) OR the blocker is precisely
-      documented with the exact checker location and the concrete pair
-      stays. Attempt-first, no forced surgery.
-- [ ] AC9 (A10 callbacks): EITHER an SNlang closure can be passed to C as a
-      `ptr` callback (C calls back into `.sn` — tested with a C shim that
-      invokes the callback) OR the precise blocker is documented.
-- [ ] AC10: full suite green (284+new tests), example sweep failure set
-      unchanged + new examples pass, release ./snc rebuilt, wasm32 lib
-      clean.
-- [ ] AC11: REPORT.md + EVIDENCE.md written; term.c → std.* port map
-      written (every dv_* family → replacement); any new-syntax question
-      (own<T> destructors) batched to the user at the end.
+- **AC1 — Deterministic, module-independent symbols.** Function LLVM names
+  derive from the module path (`sn_m_<modpath>__<fn>`; root file = `root`), not
+  the DFS `file: u32`. Test: a multi-module program compiles to module `.ll`s;
+  adding an unrelated `use` of a NEW module (which shifts DFS file ids) leaves
+  every pre-existing module's `.ll` byte-identical. `@symbol`, `@export`, and
+  `main` keep their exact ABI names (worker.js, hal externs, the `@main`
+  wrapper, and `sn_fn_main` are load-bearing).
+- **AC2 — Content-addressed strings.** Identical literals share one
+  `@.str.<fnv64>` `linkonce_odr unnamed_addr constant` (dedup at link);
+  inserting a new literal in module A changes no `@.str` name in module B.
+  Test: byte-compare module `.ll`s across the insertion.
+- **AC3 — Deterministic vtables + init.** `@vtab_*` arrays live in the glue
+  unit with SORTED slot order (a pure function of each blueprint definition);
+  each module emits `@sn_init_mod_<mod>()` guarded by its own done-flag;
+  glue emits `@sn_init_globals()` calling them in use-graph topological
+  order; the `@main` wrapper is unchanged. Tests: two runs → byte-identical
+  glue; golden program outputs byte-identical (214 goldens).
+- **AC4 — Sorted monomorphization.** `db.instantiated`/`instantiated_funcs`
+  iterate in sorted-key order; instance bodies are `linkonce_odr` so the same
+  instance emitted by multiple referrer modules dedups at link. Test: two
+  builds → identical instance symbol set; goldens green.
+- **AC5 — The cutoff (the headline).** For a multi-module native build:
+  a **body-only edit in one imported module recompiles exactly that one
+  `.mo`** (asserted by cache-dir inspection: exactly 1 fresh `.mo` + fresh
+  link; all sibling `.mo` mtimes untouched); a **signature/ABI edit** in one
+  module recompiles that module **and its dependents** (≥ 2 fresh `.mo`s).
+  The body-only test must be **proven able to fail**: pre-S4 there are no
+  `.mo` files at all, and an implementation without the ABI cutoff would
+  recompile all modules on any edit — the test counts fresh `.mo`s, so a
+  broken cutoff fails it.
+- **AC6 — Nothing breaks (heavy).** Full `cargo test` 326+/326+ green;
+  `make snc` clean; `tests/wasm_web` 2/2 (worker.js import parity);
+  `./project/build.sh` green; `examples/*.sn` sweep failure set identical
+  (88); doshvibe compiles AND runs; goldens byte-identical outputs;
+  `.deps` warm rebuild gate still <10 ms; `--emit-llvm` (whole-program `.ll`
+  + content cache) and the wasm path unchanged and green.
+- **AC7 — Benchmarks (recorded in REPORT.md).** On doshvibe (native,
+  multi-file): cold full build, then a **1-function body edit in one
+  module** (the S4 headline number), then warm unchanged rebuild. On
+  project/os (wasm): cold/warm unchanged vs the Stage A numbers. hello_world
+  edit-loop regression check (~40 ms class). All min-of-3.
+- **AC8 — Coverage & freestanding honesty.** Coverage builds skip the `.mo`
+  pipeline (their cov_slots need the full lower) — same rule as `.deps`.
+  Freestanding/`--no-runtime` native builds take the same `.mo` pipeline.
 
-## Non-goals
+## Non-goals (this slice)
 
-- Porting doshvibe's tui.sn line-by-line or deleting native/term.c in the
-  doshvibe repo (separate pass; AC11 delivers the exact port map + the
-  verified primitives).
-- Windows support (POSIX first; ConPTY later — the docs' own phase).
-- Async/yield-through-blocking scheduler integration (GAPS 5 remains).
-- Doc-only or theory work; no md commits.
+- S5 (`sncd`, Cranelift), lld/mold probing (clang driver + dead-strip flags
+  only), wasm per-module splitting (wasm stays whole-program), the proof
+  kernel (Stage C), runtime diet (Stage C), `snlang.pem` move (user
+  confirmation pending).
 
 ## Edge cases to cover
 
-- Raw mode restore on early exit/panic (defer-based restore; PTY test
-  verifies restored flags via `stty` probing the pty after exit).
-- read_key: partial escape sequences across timeout boundaries; mouse SGR
-  payload decode; bracketed paste chunk.
-- Child process: timeout kill (SIGKILL after SIGTERM), stdin EOF
-  (child exits), large stdout (loop reads).
-- Poll on fd 0 when stdin is a file (not a tty) — still works (poll is fd-
-  agnostic).
+- A module with no functions/globals (empty glue contribution).
+- Two modules defining the same fn name (contract_key isolation exists;
+  symbols must not collide — the module path disambiguates).
+- Cyclic `use` graphs for init order (topological order must terminate;
+  today load_recursive is a DAG by construction — assert in test).
+- `@export`ed wasm fns and `@symbol` fns keep exact names.
+- Deep `use` chains (module path escaping: `os.hal` → `os_hal`).
+- First build on a cold cache (all `.mo`s compile in parallel; `.rto`
+  pre-warmed first to avoid N-way runtime races — S3b's proven pattern).
