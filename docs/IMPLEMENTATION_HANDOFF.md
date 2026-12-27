@@ -1,0 +1,172 @@
+# SNlang Implementation Handoff & Execution Ledger
+
+**Purpose:** Single source of truth for any coding agent implementing SNlang's compile-speed upgrades and `snc 0.3.x` pre-self-hosting roadmap. Designed so if an agent stops mid-task (quota limit, timeout, crash, context reset), the next agent can resume cleanly without repeating investigation or guessing what already landed.
+
+**Authoritative Companion Specs:**
+- Compile speed & incremental architecture: [`docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md`](BOOST_COMPILE_SPEED_ARCHITECTURE.md)
+- `snc 0.3.x` roadmap & bug list: [`docs/ZEROTH_VERSION_UPGRADE_PLAN.md`](ZEROTH_VERSION_UPGRADE_PLAN.md)
+- RTO cache design: [`approch/rattle_lab/proposals/v2_06_rto_cache.md`](../approch/rattle_lab/proposals/v2_06_rto_cache.md)
+- Goalboard & `--gate=contracts`: [`approch/rattle_lab/proposals/h2_checker_loop.md`](../approch/rattle_lab/proposals/h2_checker_loop.md)
+- Proof kernel & verification gates: [`approch/rattle_lab/FINAL_BRIEF_V2.md`](../approch/rattle_lab/FINAL_BRIEF_V2.md)
+- Runtime C reduction (Phase C): [`docs/PRODUCTION_READY_UPGRADE.md`](PRODUCTION_READY_UPGRADE.md)
+- Threat model & security: [`docs/THREAT_MODEL.md`](THREAT_MODEL.md)
+- Known language/stdlib gaps: [`docs/GAPS.md`](GAPS.md)
+
+---
+
+## 1. Live Resume Pointer (ALWAYS KEEP UPDATED)
+
+> **Rule for every agent:** Update this section **before ending every turn** where you edited files, completed a slice, hit a blocker, or are running low on quota/context. Never leave this section stale.
+
+- **Overall Goal:** Make `snc 0.3.x` fast enough for tight agentic edit-check-test loops (`<25 ms` check on 10K LOC, `<60 ms` single-file edit-to-binary, per-module `ModAbiHash` rebuilds faster than C/Rust on large projects), close verified soundness/compiler bugs (`Z0.1–Z0.7`), add certificate verification + supply-chain hardening + compiler-authoring stdlib gaps, and prepare the Stage 0 -> Stage 1 -> Stage 2 self-hosting bootstrap.
+- **Current Stage / Phase:** **Stage B in progress** (Stage A complete and verified at `bbebb27`; ledger synced at this commit).
+- **Starting Point (Where to Start Implementing First):** **Stage B**: `S0.3` (split `check.rs`/`ir.rs`) -> `S4` (per-module incremental `.o` via `ModAbiHash`) -> `Track 3` (security hardening). Track 3's three independent items were delegated to parallel sub-agents at ledger-sync time (they touch disjoint files: `rust-toolchain.toml`/`Cargo.toml`, `pkg.rs`/`main.rs`, `cache.rs`).
+- **Where We Stopped:** **Stage A fully complete and verified at commit `bbebb27`** — all of `S0.1`–`S0.2`, `S1.1`–`S1.3`, `S2.1`–`S2.4`, `S3.1`–`S3.2`, and `Z0.1`–`Z0.7` landed with regression tests, plus four post-audit fixes (SNOS `worker.js`+`runtime.sn` gained `sn_str_cmp` with a permanent import-parity gate in `tests/wasm_web.rs`; `--debug-info`/`--freestanding` joined the cache option key; `.deps` stamps `sn.toml`/`sn.lock.toml`; the dead `init_fn_idx` field removed; the load-flaky spawn test made order-insensitive).
+  - Campaign commits: `da9aa19` docs, `2e9b267` S0, `fc6a55a` S1, `7e90140` S2, `7eaecb3` S3, `7e68a6c` Track 0, `bbebb27` audit fixes.
+  - Key measurements (release `./snc`, this machine, vs `c45a0ab`): 1-line Rust release rebuild `18.4 s -> 0.70 s`; `llm-dump project/os` `576 ms -> 29-30 ms`; unchanged rebuild `640 ms -> 4 ms` (`.deps`); 1-line `.sn` edit rebuild `634 ms -> ~40 ms` (`.rto`); wasm warm `635 ms -> 4 ms`; `-O2` `.ll` `-36.9%` bytes with zero `!dbg`; 214-golden suite `92 s -> 5.8 s`.
+- **Exact Next Step:**
+  1. `S0.3` — split `compiler/src/check.rs` and `compiler/src/ir.rs` into submodules (pure moves, gate: full suite green).
+  2. `S4.1`–`S4.3` per `docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md` §4 (canonical `sn_m_<mod>__<fn>` symbols, `linkonce_odr` content-addressed strings, `@vtab` glue, per-module `sn_init_mod_*`, deterministic monomorphization, `ModAbiHash`/`ModBodyHash` cutoff, parallel dirty-`.o` compiles, dead-strip link; tests + `project/os`/`doshvibe` benchmarks).
+  3. `Track 3` items (in flight via sub-agents at sync time — verify and land them as they return).
+- **Active Partial Edits / Blockers:** None at ledger sync. (`snlang.pem` relocation is deferred until the user confirms — it is a private key.)
+- **Files Modified in Current Implementation Campaign:** `compiler/src/{lexer,ir,llvm,driver,cache,check,ecodes,main,test,wasm_emit}.rs`, `compiler/runtime.c`, `compiler/runtime_freestanding.c`, `compiler/Cargo.toml`, `Makefile`, `compiler/tests/*` (new: `lexer_loc.rs`, `exit_code.rs`, `wasm_web.rs`), `stdlib/std/db.sn`, `examples/ffi_extern.sn`, `project/boot/worker.js`, `project/os/runtime.sn` (both `project/` files are gitignored — on disk only), and sibling repo `doshvibe/src/shim.sn` (`c_time(none)`; no git history there).
+- **Last Known Test & Baseline State (verified `HEAD bbebb27`):**
+  - `cargo test --manifest-path compiler/Cargo.toml`: **311 / 311 passed**, zero compiler warnings (baseline was `289/289` at `c45a0ab`).
+  - `examples/*.sn` compile sweep: **88 pre-existing failures, identical to the baseline binary** (zero new; `db.sn`/`ffi_extern.sn` migrated to the `none` null idiom).
+  - `./project/build.sh` runs green end-to-end (`snos.wasm`, `snc_web.wasm`, relay binaries).
+  - doshvibe compiles and runs against the new `./snc`.
+
+---
+
+## 2. Open Lead Decisions (Check Before Implementing Flagged Slices)
+
+Do **not** guess silently on these three product-level decisions if the user has not explicitly picked one yet. The recommended non-breaking defaults are marked `(Recommended)`:
+
+| ID | Slice Affected | Question | Options | Default If Unanswered |
+|---|---|---|---|---|
+| **D1** (SETTLED: A) | `Z0.4` ([`check.rs:8112-8119`](../compiler/src/check.rs#L8112-L8119)) | Ordered string comparisons (`"abc" < "abd"`) currently pass typecheck and crash in clang | **A:** Implement `sn_str_cmp(ptr, ptr) -> i64` in `runtime.c` + IR lowering.<br>**B:** Reject `<`, `>`, `<=`, `>=` cleanly on `str` in `check.rs`. | **A (`sn_str_cmp`)** — strings compare lexicographically in idiomatic languages and examples expect clear behavior; ask user if breaking change concerns exist |
+| **D2** (SETTLED: A) | `Z0.1` ([`main.rs:308-313`](../compiler/src/main.rs#L308-L313)) | `REFUTED` contracts currently emit `W-CONTRACT` warning and return `PASSED` / exit `0` | **A (Recommended):** Add `--gate=contracts` flag + make `REFUTED` fail (`exit 2` / hard error) per `h2_checker_loop.md` Deliverable 0.<br>**B:** Only gate inside `--gate=contracts` while keeping default behavior untouched. | **A (`--gate=contracts` + `REFUTED` exit non-zero)** — matches `h2_checker_loop.md` Deliverable 0, re-checking `examples/*.sn` sweep impact |
+| **D3** (SETTLED: A) | `S3` ([`main.rs:79`](../compiler/src/main.rs#L79), [`test.rs`](../compiler/src/test.rs)) | Default optimization level for `snc test` | **A (Recommended):** Switch `snc test` default to `-O0` (keep `snc` single-file binary default at `-O2`, add `--dev` flag).<br>**B:** Switch `snc test` default to `-O1` (keeps inline lane fast path active). | **A (`-O0` for `snc test`, `-O2` for `snc <file.sn>`, add `--dev`)** |
+
+---
+
+## 3. Mandatory Handoff Protocol for Any Agent
+
+1. **Before coding a slice:**
+   - Re-read the target lines in the actual files (do not rely on memorized line numbers after edits shift files).
+   - Mark the slice `[~]` (`IN PROGRESS`) in Section 4 and record the slice ID in Section 1.
+2. **Workspace hygiene:**
+   - Leave pre-existing untracked root files untouched (`g2.sn`, `t.sn`, `t.txt`, `.perch/`, `.workbuddy-ai/`).
+   - Do **not** weaken assertions or `W-CONTRACT` / golden tests to make a change pass; add dedicated failing-then-passing regression tests for every bug fix (`Z0.1–Z0.7`) and speed optimization (`S0–S5`).
+3. **After finishing each slice (mandatory gate):**
+   - Run `cargo test --manifest-path compiler/Cargo.toml` and any slice-specific benchmark/sweep (`./snc` on `examples/hello_world.sn` and `project/os/main.sn`).
+   - Rebuild release `./snc` (`make snc`) whenever updating binaries tested end-to-end.
+   - Update **Section 1 (Live Resume Pointer)** and flip `[~]` -> `[x]` in **Section 4**, recording exact measured numbers observed after your edit.
+4. **If stopping early or hitting quota/token limits mid-slice:**
+   - Stop cleanly, keep `git status` clear about any partial files, set **Where We Stopped** in Section 1 to the exact file, function, and remaining sub-step, and state what compiled vs what did not run yet.
+
+---
+
+## 4. Step-by-Step Implementation Checklist (Exact Execution Order)
+
+Legend: `[ ]` Pending · `[~]` In Progress · `[x]` Done & Verified · `[!]` Blocked
+
+### Stage A — Inner-Loop Speed (`S0–S3`) + Immediate Soundness (`Track 0`) — **COMPLETE (verified `bbebb27`, 311/311)**
+
+#### Phase S0 — Fix Rust Compiler Rebuild Time First (Unblocks All Compiler Work)
+- [x] **S0.1** Add `[profile.release]\nincremental = true` to [`compiler/Cargo.toml`](../compiler/Cargo.toml) (CI in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) can keep `CARGO_INCREMENTAL=0` if deterministic release CI artifacts are desired).
+  - *Check:* Clean `make snc`, then make a trivial stmt edit in `compiler/src/driver.rs` -> release rebuild finishes in `< 2 s` (baseline `18.39 s`).
+- [x] **S0.2** Add a `dev` target (`cargo build` + copy `compiler/target/debug/snc` -> `./snc`) to [`Makefile`](../Makefile) for fast compiler debugging.
+  - *Gate:* `make dev` builds cleanly and `make snc` + `cargo test --manifest-path compiler/Cargo.toml` passes `289/289`.
+
+#### Phase S1 — Fix Front-End $O(N^2)$ & Unconditional `!dbg` Bloat
+- [x] **S1.1** Fix $O(N^2)$ `Lexer::loc` in [`compiler/src/lexer.rs:444-469`](../compiler/src/lexer.rs#L444-L469) (cursor-based incremental `loc_line`/`loc_col`/`loc_pos` or precomputed `line_starts` inside `Lexer::new`, preserving exact `(line, col)` compatibility with `Parser::parse_file` at `parser.rs:14`).
+  - *Test:* Unit test asserting token-by-token `(line, col)` equality vs `SourceFile::loc` across `project/os/main.sn` modules and a 5K+ line single-file source.
+- [x] **S1.2** Fix $O(L)$ linear scan in `DbgInfo::diloc` and `DbgInfo::file_id` ([`compiler/src/ir.rs:76-127`](../compiler/src/ir.rs#L76-L127)) using `HashMap` lookup.
+- [x] **S1.3** Gate `!dbg` / `!DIFile` / `!DISubprogram` / `!DILocation` emission (`ir::emit_debug_info_enabled(bool)`) in `ir.rs`, `llvm.rs`, and `driver.rs` so debug metadata emits **only** for `compile_debug()`, `opt == "0"`, or explicit `-g`/`--debug-info` (also initializing `cur_loc` on prologue entry when enabled to silence clang debug-info warnings).
+  - *Gate:* `cargo test` green (including `debug_drives_lldb_with_sn_source_lines`); `snc llm-dump project/os/main.sn` drops from `~576 ms` to `< 35 ms`; `--emit-llvm` on `-O2` omits `!dbg` (`~37%` smaller `.ll`).
+
+#### Phase S2 — RTO `.rto` Runtime Object Cache + Clang Probe Caching
+- [x] **S2.1** Thread-safe cache writes & extension-aware prune in [`compiler/src/cache.rs:171-224`](../compiler/src/cache.rs#L171-L224): include an `AtomicU64` sequence counter in `write_atomic` temp paths (prevents parallel `snc test` races) and give `.rto`/`.deps` bounded pruning budgets.
+- [x] **S2.2** Add `cache::runtime_fingerprint(runtime_bytes, clang, triple, opt, coverage, debug_g, freestanding_flag)` in `cache.rs` (excluding `compiler_id()` per [`v2_06_rto_cache.md`](../approch/rattle_lab/proposals/v2_06_rto_cache.md), folding SDK/sysroot identity into `clang_id` so Xcode/OS SDK upgrades invalidate `.rto`).
+  - *Test:* `runtime_fingerprint_covers_*` unit tests toggling each key field and verifying `compiler_id()` exclusion.
+- [x] **S2.3** Wire `.rto` caching across all 3 clang call sites in [`compiler/src/driver.rs`](../compiler/src/driver.rs): `compile()` (`317-360`), `compile_wasm()` (`462-484`), and `compile_debug()` (`758-765`). Respect `SNC_CACHE=0` and `--no-runtime`.
+- [x] **S2.4** Fix `opaque_pointer_flag()` probe order in [`compiler/src/driver.rs:590-677`](../compiler/src/driver.rs#L590-L677): probe `&[]` first, then `&["-Xclang", "-opaque-pointers"]`, then `&["-opaque-pointers"]`, and persist result to `$SNC_CACHE_DIR/clang-opaque-<hash>.probe`.
+  - *Gate:* Cold `examples/hello_world.sn` `-O2` rebuild (`SNC_CACHE` enabled, 1-line source edit) drops from `~634 ms` to `< 80 ms`.
+
+#### Phase S3 — Early Pre-Front-End Cache Lookup + Parallel Dev `snc test`
+- [x] **S3.1** Add `<pre_key>.deps` pre-check in `driver::compile()` **before** `load_recursive()` ([`driver.rs:184-297`](../compiler/src/driver.rs#L184-L297)): record transitive `.sn` + linked `.o` `(path, len, mtime_ns)`, `content_fp`, `can_link`, and rendered `warnings`; bypass front-end + IR on `stat` match (with strict `mtime < deps_created_at` guard); handle `--coverage` honestly by skipping fast path when `coverage == true`.
+  - *Test:* Unchanged rebuild of `project/os/main.sn` drops from `~635 ms` to `< 15 ms`; negative tests confirm warning replay, modified imported file invalidation, and `can_link` enforcement.
+- [x] **S3.2** Parallelize `snc test` ([`compiler/src/test.rs:135-234`](../compiler/src/test.rs#L135-L234)) with `-j/--jobs` via `std::thread::scope` (pre-warming shared `.rto` once on main thread first), switch `snc test` default optimization per **Decision D3** (`-O0` vs `-O1`), and add `--dev` flag to root `snc` CLI (`main.rs`). Also stabilize pre-existing async stdout timing flakiness in `compiler/tests/fixes.rs` spawn tests if observed.
+  - *Gate:* All `289+` tests pass under `cargo test`; `snc test` multi-file timing improves measurably.
+
+#### Track 0 — Verified Soundness & Compiler Correctness Fixes (`ZEROTH_VERSION_UPGRADE_PLAN.md` §2)
+- [x] **Z0.1** Implement `GoalRecord`, `snc llm-dump --gate=contracts`, `LocalFact` rendering, and `REFUTED` non-zero failure per [`h2_checker_loop.md`](../approch/rattle_lab/proposals/h2_checker_loop.md) and **Decision D2** (`check.rs:4052-4073, 10319-10343`, `ecodes.rs`, `driver.rs:163-179`, `main.rs:295-325`).
+- [x] **Z0.2** Replace wrapping arithmetic (`wrapping_add`/`sub`/`mul`/`div`) in `local_fact_of` ([`check.rs:3232-3243`](../compiler/src/check.rs#L3232-L3243)) with `checked_*` (dropping fact on overflow) and attach no-overflow premises to product discharges ([`FINAL_BRIEF_V2.md`](../approch/rattle_lab/FINAL_BRIEF_V2.md) §1.4, §4 P0).
+- [x] **Z0.3** Fix `Dec` literals passed to `extern fn(..., float)` in `ffi_call` ([`ir.rs:3763-3771`](../compiler/src/ir.rs#L3763-L3771)) by calling `self.coerce(v, t, &Type::Float)`.
+  - *Test:* Calling `sqrt(2.0)` prints `1.414213...`, matching `sqrt(2.0f)`.
+- [x] **Z0.4** Fix ordered string comparisons (`"a" < "b"`) per **Decision D1** ([`check.rs:8112-8119`](../compiler/src/check.rs#L8112-L8119), [`ir.rs:3426-3442`](../compiler/src/ir.rs#L3426-L3442)).
+- [x] **Z0.5** Reject uncast integer literals (`0`) passed as `extern ptr` callbacks in `check.rs`/`ir.rs:3742-3750` (allow `none` for null pointer or explicit `cast(..., ptr)`).
+- [x] **Z0.6** Fix in-browser WASM global init order in [`wasm_emit.rs:949-955, 1138-1143`](../compiler/src/wasm_emit.rs#L949-L955): emit `init_fn_idx` call at **entry** of `main()` before `emit_stmts`, not inside `finish()`.
+  - *Test:* Expand `tests/wasm.rs` (or `node` check) verifying `int G = 42; fn main() { print(G) }` prints `42`.
+- [x] **Z0.7** Preserve `main() -> int` exit code in native LLVM wrapper [`llvm.rs:125-142`](../compiler/src/llvm.rs#L125-L142) instead of hardcoding `ret i32 0`.
+
+---
+
+### Stage B — Modular Incremental Architecture (`S4`), Crate Split (`S0.3`), & Hardening (`Track 3`) — **IN PROGRESS**
+
+- [ ] **S0.3** Split [`compiler/src/check.rs`](../compiler/src/check.rs) (`12,109` lines) and [`compiler/src/ir.rs`](../compiler/src/ir.rs) (`8,188` lines) into cohesive submodules (`check/*.rs`, `ir/*.rs`) for parallel Rust compilation and faster incremental compiler edits.
+- [ ] **S4.1–S4.5** Implement modular `.ll`/`.o` incremental compilation (`docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md` §4):
+  - Canonical module-path function mangling (`sn_m_<mod>__<fn>` instead of DFS `file: u32`)
+  - Content-addressed `linkonce_odr` string constants (`@.str.<hash>`)
+  - Canonical `@vtab_*` + topological per-module `sn_init_mod_<mod>()` + deterministic monomorphization cache
+  - `ModAbiHash` + `ModBodyHash` computation so body-only edits recompile **only that 1 module `.o`**, compile dirty `.o`s in parallel, and link cached `.o`s + `.rto` via `lld`/dead-stripping (`-Wl,-dead_strip` / `--gc-sections`).
+- [ ] **Track 3 (Supply Chain & Security):** Pin `rust-toolchain.toml` + `package.rust-version`; require SHA-256 verification and tar path-traversal sanitization in [`pkg.rs`](../compiler/src/pkg.rs#L522-L555); replace silent `SN_HTTP_INSECURE=1` (`curl -k`) with warned `--insecure`; relocate `snlang.pem` out of repo root.
+
+---
+
+### Stage C — Strict Proof Kernel (`Track 2`), Runtime Diet & Language Gaps (`Track 4`)
+
+- [ ] **Track 2 (Proof Kernel `P2–P6` per [`FINAL_BRIEF_V2.md`](../approch/rattle_lab/FINAL_BRIEF_V2.md)):**
+  - `P2`: Strict offline cert checker + DBM witness/negative-cycle emitters + `snc verify` + SHA-256 proof store (`sn.proof.toml`, `stable_since`) + in-tree fuzz oracle (`dbm.rs:246`) & planted-bug corpus CI gate (`M3` join mutation `0/9 -> 9/9`).
+  - `P3`: Obligation DAG + frame rule + content-addressed proof cache (`recheck-on-hit`, `<=5 us/obligation`).
+  - `P5–P6`: Witness engine + T1 Octagon + T2 Sign/corner redeemer + T3 Fold tier (`100%` measured atom coverage) + Ratchet gate (`E0712`).
+- [ ] **Track 4.1 (Phase C Runtime Diet per [`PRODUCTION_READY_UPGRADE.md`](PRODUCTION_READY_UPGRADE.md)):**
+  - `C1`: Migrate `sn_json_*` to pure `.sn` (`std.json`), byte-identical golden parity.
+  - `C2`: Migrate HTTP/TCP (`std.http`, `std.net`) over `std.sys` + `poll` with green-scheduler yielding.
+  - `C3–C4`: Benchmark `std.crypto` migration; keep C for USP collections (`lanes`/`lcell`/`morton`/`hilbert`/`tape`/`pool`/`zfix`) unless parity holds; add `--minimal-runtime` / complete `runtime_freestanding.c`.
+- [ ] **Track 4.2 (Compiler-Authoring Stdlib & Language Surface):**
+  - Compound map keys (`(str, ScopeId)`, records/enums with hash/eq) + `Enum` keys + automatic `Set<T>` key dispatch
+  - `@variadic(n)` C extern attribute (`GAPS.md` §3.12) + multi-platform `std.sys` (Linux/Windows `termios`/`TIOCGWINSZ`)
+  - `str.byte_at(i)`, promote `starts_with`/`ends_with`/`trim` to `stdlib/std/string.sn`, checked `parse_int`/`parse_float -> (T, error)`
+  - `std.io` (`eprint`/`eprintln`, unprompted `read_line`, `read_all`), `std.os` (`posix_spawn`-based `exec`, `cwd`/`chdir`/`setenv`/`env_list`), `std.file` (`stat`/`canonicalize`/`atomic_write`)
+  - Structured errors (`GAPS.md` §4.1), nested match destructuring (`GAPS.md` §3.4), `snc explain <CODE>`, `snc fmt --check`, multi-file `lsp.rs`, and triage of the `105` non-compiling top-level `examples/*.sn` files (`6` broken `main` examples).
+
+---
+
+### Stage D — Resident Daemon, Native Dev Backend (`S5`), & Self-Hosting Bootstrap (`Track 5`)
+
+- [ ] **S5** Persistent compiler daemon `sncd` (in-RAM ASTs, `ModAbiHash`, `ZoneMemo`, multi-file `lsp`, `<5 ms` check) + optional **Cranelift** `-O0` in-process native object backend (differential-tested against LLVM `-O2`).
+- [ ] **Track 5 (Phase D Self-Hosting Bootstrap `compiler_sn/`):**
+  - Replace the 10-line `examples/selfhost_lexer.sn` stub with real `lexer.sn` diff-tested token-for-token against Rust `Lexer` across `examples/` and `project/`.
+  - Implement `ast.sn` + `parser.sn` -> `types.sn` + `check.sn` -> `ir.sn` + `llvm.sn` + `driver.sn` (retaining LLVM IR + `clang`/`lld` backend and thin `sn_sys.c` per settled ruling).
+  - Run 3-stage bootstrap check: `snc0 (Rust)` builds `snc1 (.sn)`, `snc1` compiles `compiler_sn/` -> `snc2`, `snc2` compiles `compiler_sn/` -> `snc3`, verifying bit/IR fixpoint (`snc2 == snc3`).
+
+---
+
+## 5. End-State Acceptance Checklist ("If Completed, What Must Have Been Done")
+
+A future reviewer or orchestrator should only declare the **full Zeroth-Version Speed + Self-Hosting Ready Upgrade** complete when every row below is measured and verified:
+
+| Category | Metric / Gate | Baseline (`HEAD c45a0ab`) | Required Completion Target |
+|---|---|---|---|
+| **Rust compiler rebuild (`S0`)** | 1-line edit rebuild (`driver.rs` / checker module) | `18.39 s` | `< 1.5 s` with `make dev` / incremental release |
+| **Front-end check (`S1`)** | `snc llm-dump project/os/main.sn` (10.7K LOC) | `576.43 ms` | `< 30 ms` (one-shot CLI), `< 5 ms` (`sncd`) |
+| **Cold single-file edit (`S2`)** | Edit `examples/hello_world.sn`, rebuild `-O2` | `634.27 ms` | `< 80 ms` via `.rto` + persisted clang probe |
+| **Warm unchanged rebuild (`S3`)** | Rebuild `project/os/main.sn` with no edits | `639.75 ms` | `< 15 ms` via `.deps` early cutoff |
+| **Multi-module body edit (`S4`)** | Edit 1 function body in 1 of the 7 `project/os` files (this tree; the `18` in earlier docs was a fuller checkout) | Recompiles all `67,245` `.ll` lines (`2.30 s` wasm cold) | Recompiles **only that 1 module `.o`**, `< 120 ms` link (`< 50 ms` under `S5` Cranelift) |
+| **Soundness (`Track 0 + Track 2`)** | `Z0.1–Z0.7`, certificate kernel, fuzz + planted-bug corpus | `REFUTED` exits `0`; wrap-vs-`ℤ`, `sqrt(2.0)`, wasm init bugs live | `0` known soundness holes; `100%` planted-bug catch; `<=5 us/obligation` recheck |
+| **Security (`Track 3`)** | `pkg` downloads, `clang_id`, secrets, Rust toolchain pin | Unverified `.tar.gz`, `curl -k`, unpinned `rustc`, `snlang.pem` in root | SHA-256 + traversal guard, pinned toolchain, relocated key |
+| **C Runtime & Compiler Stdlib (`Track 4`)** | `runtime.c` size + `.sn` compiler-writing primitives | `10,759L` `runtime.c`; no compound map keys, `@variadic`, or Linux `std.sys` | JSON/HTTP/sys cleanly in `.sn` over ~1–1.5K `sn_sys.c`; compiler stdlib complete |
+| **Self-Hosting (`Track 5`)** | Multi-stage compiler in `.sn` | Only 10-line `selfhost_lexer.sn` stub | `snc1 -> snc2 -> snc3` fixed-point build passes full regression + golden suite |
+| **Regression Suite** | `cargo test` + `examples/*.sn` sweep + `project/build.sh` | `289/289` Rust tests; `226/105` examples (`6` broken mains) | All existing + new Track 0/S0–S5/Track 2 tests green (`0` skipped/relaxed) |
