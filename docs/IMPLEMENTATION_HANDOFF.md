@@ -121,7 +121,12 @@ Legend: `[ ]` Pending · `[~]` In Progress · `[x]` Done & Verified · `[!]` Blo
   - Content-addressed `linkonce_odr` string constants (`@.str.<hash>`)
   - Canonical `@vtab_*` + topological per-module `sn_init_mod_<mod>()` + deterministic monomorphization cache
   - `ModAbiHash` + `ModBodyHash` computation so body-only edits recompile **only that 1 module `.o`**, compile dirty `.o`s in parallel, and link cached `.o`s + `.rto` via `lld`/dead-stripping (`-Wl,-dead_strip` / `--gc-sections`).
-- [ ] **Track 3 (Supply Chain & Security):** Pin `rust-toolchain.toml` + `package.rust-version`; require SHA-256 verification and tar path-traversal sanitization in [`pkg.rs`](../compiler/src/pkg.rs#L522-L555); replace silent `SN_HTTP_INSECURE=1` (`curl -k`) with warned `--insecure`; relocate `snlang.pem` out of repo root.
+- [x] **Track 3 (Supply Chain & Security):** COMPLETE (merged to main; commits `bc81f68`, `9509b34`, `7e10235`).
+  - `rust-toolchain.toml` (channel `1.97.1`) + `rust-version = "1.97"`; CI verified unaffected.
+  - `pkg.rs`: registry fetch now REQUIRES `sha256` in `index.json`, verifies downloaded bytes (naming both digests on mismatch), refuses tar archives with absolute/`..` members or escaping symlinks (fail-closed `tar -tzf`/`-tvzf` correlation); `SN_HTTP_INSECURE` deleted, replaced by a warned `--insecure` flag on `pkg add`/`pkg build`; `pkg publish` prints the digest for operators. 10 unit tests + real local-registry end-to-end evidence (tampered archive, traversal, symlink-escape, self-signed TLS all refused). `sha2 = "0.10"` added (audited RustCrypto, pure Rust).
+  - `cache.rs`: `clang_id` = cheap metadata (path/size/mtime) as probe key + persisted `clang-id-<fnv>.probe` carrying `clang --version` + macOS SDK version (`xcrun --show-sdk-version`), in-process memoized — zero subprocesses on the warm path. 5 unit tests; warm `.deps` gate re-measured on merged main: **6.4–7.9 ms** (gate <10 ms).
+  - Deferred: `snlang.pem` relocation (private key — awaiting user confirmation); `runtime.c`'s own `SN_HTTP_INSECURE` read for `std.http` (different surface, Track 4 territory); `docs/PACKAGES.md` index.json format doc update.
+  - Suite: **326/326** on merged main (311 + 10 pkg + 5 clang_id).
 
 ---
 
