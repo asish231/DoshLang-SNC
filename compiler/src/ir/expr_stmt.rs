@@ -130,13 +130,9 @@ impl Cx<'_> {
                                 let drop_key = format!("{bp}::drop");
                                 if let Some(ds) = self.db.funcs.get(&drop_key).cloned() {
                                     let dsym = ds.llvm.clone();
-                                    static OWNDROP_SEQ: std::sync::atomic::AtomicUsize =
-                                        std::sync::atomic::AtomicUsize::new(0);
-                                    let seq = OWNDROP_SEQ.fetch_add(
-                                        1,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    );
-                                    let fname = format!("sn_owndrop_{seq}");
+                                    let seq = self.next_child();
+                                    let fname =
+                                        format!("sn_owndrop_{}_{}", self.sym_key, seq);
                                     let env = self.t();
                                     self.line(&format!("{env} = call ptr @sn_alloc(i64 8)"));
                                     self.line(&format!("store ptr {an}, ptr {env}"));
@@ -1512,16 +1508,11 @@ impl Cx<'_> {
         caps.retain(|n| self.locals.contains_key(n));
         caps.sort();
         caps.dedup();
-        // Function-level label counters restart per function, so the
-        // spawn-body symbol must come from a module-global sequence (the
-        // same trap that made two functions each emit `sn_spawn_sp1`).
-        static SPAWN_SEQ: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        let id = format!(
-            "{}_{}",
-            self.fn_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
-            SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        // S4 (ARCH v4 §6): owner llvm symbol + the subtree-shared
+        // ordinal — deterministic per function, no process-global
+        // counter, and nested child Cxs can never re-emit a name (F22).
+        let seq = self.next_child();
+        let id = format!("{}_{}", self.sym_key, seq);
         let fname = format!("sn_spawn_{id}");
         let env = self.t();
         let nursery_extra = if active_nursery.is_some() { 1 } else { 0 };
@@ -1573,6 +1564,8 @@ impl Cx<'_> {
                 extra_fns: &mut nested,
                 current_bp: self.current_bp.clone(),
                 fn_key: String::new(),
+                sym_key: self.sym_key.clone(),
+                child_seq: self.child_seq.clone(),
                 files: self.files,
                 cur_loc: None,
                 cur_sub: child_sub,
@@ -2404,6 +2397,16 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// S4 (F22): bump the owning function's subtree-shared ordinal —
+    /// the ONE counter every child-fn name in this function's tree
+    /// (lambdas, spawn bodies, owndrop closures, nested closures) draws
+    /// from, so no two children of the same owner can ever share a name.
+    pub(super) fn next_child(&mut self) -> u64 {
+        let n = self.child_seq.get();
+        self.child_seq.set(n + 1);
+        n
+    }
+
     pub(super) fn intern(&mut self, s: &str) -> (String, usize) {
         // S4: dedup — the emitter writes each unique literal once; the
         // reference is the content-addressed symbol, not an index.

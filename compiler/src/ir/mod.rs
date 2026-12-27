@@ -188,6 +188,15 @@ struct Cx<'a> {
     /// contexts (closures, spawn bodies, extension shims): they host no
     /// pre-colored declarations.
     fn_key: String,
+    /// S4 (ARCH v4 §6): the OWNING top-level function's post-rename llvm
+    /// symbol. Child-fn names (lambda/spawn/owndrop) derive from it, so
+    /// two modules each defining `foo` can never collide and mono
+    /// instances stay module-independent (F5).
+    sym_key: String,
+    /// S4 (F22): ONE ordinal counter shared by reference through the
+    /// whole child-Cx subtree of the owning function — a child Cx that
+    /// restarted its own counter would re-emit `sn_lambda_{owner}_0`.
+    child_seq: std::rc::Rc<std::cell::Cell<u64>>,
     /// Source file table, for resolving spans to `!dbg` line locations.
     files: &'a [SourceFile],
     /// `Some((file_idx, line, col))` for the statement being lowered.

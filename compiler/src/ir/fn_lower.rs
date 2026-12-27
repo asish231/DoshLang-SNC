@@ -42,6 +42,8 @@ pub(super) fn lower_init_globals(
         extra_fns: extra,
         current_bp: None,
         fn_key: "__sn_init_globals".into(),
+        sym_key: "__sn_init_globals".into(),
+        child_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
         files,
         cur_loc: None,
         cur_sub: sub_id,
@@ -200,6 +202,8 @@ pub(super) fn lower_fn(
         // Wave 8 (Impl-I): the pinned-lane feed indexes
         // db.lane_assignment by the checker's summary key.
         fn_key: fn_key.clone(),
+        sym_key: llvm_name.clone(),
+        child_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
         files,
         cur_loc: None,
         cur_sub: sub_id,
@@ -433,14 +437,11 @@ impl Cx<'_> {
         caps.sort();
         caps.dedup();
         // Function-level label counters restart per function, so lambda
-        // symbol names must come from a module-global sequence instead.
-        static LAMBDA_SEQ: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        let id = format!(
-            "{}_{}",
-            self.fn_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
-            LAMBDA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        // S4 (ARCH v4 §6): names derive from the owner's llvm symbol +
+        // the subtree-shared ordinal — deterministic per function, no
+        // process-global counter (the old cross-run/order-dependent ids).
+        let seq = self.next_child();
+        let id = format!("{}_{}", self.sym_key, seq);
         let fname = format!("sn_lambda_{id}");
         let env = self.t();
         let nbytes = (caps.len() * 8) as i64;
@@ -482,6 +483,8 @@ impl Cx<'_> {
                 extra_fns: &mut nested,
                 current_bp: self.current_bp.clone(),
                 fn_key: String::new(),
+                sym_key: self.sym_key.clone(),
+                child_seq: self.child_seq.clone(),
                 files: self.files,
                 cur_loc: None,
                 cur_sub: child_sub,
@@ -619,6 +622,8 @@ pub(super) fn lower_ext_fn(
         extra_fns: extra,
         current_bp: None,
         fn_key: String::new(),
+        sym_key: llvm_name.clone(),
+        child_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
         files,
         cur_loc: None,
         cur_sub: sub_id,
