@@ -1108,6 +1108,48 @@ fn summary_key_of(sig: &FuncSig) -> String {
 /// modules, and the main file) use the same `__mod_{file}::{name}` key
 /// that `db.funcs` / `resolved_calls` already use, so two modules that
 /// define a function with the same name never share contract clauses.
+/// S4 (ARCH v4 §1): the module-independent function-naming context. The
+/// three historical mangling sites (check/collect.rs fn_sig,
+/// ir/fn_lower.rs lower_fn, ir/mod.rs's wasm-export copy) share ONE
+/// implementation so they cannot diverge.
+pub enum NameCtx<'a> {
+    /// A module's free function; the EMPTY path is the root entry file.
+    Module(&'a [String]),
+    /// A monomorphized generic free-fn instance, carrying its mono key —
+    /// module-independent by construction (any referrer may emit the
+    /// body; linkonce_odr dedups at link).
+    Mono(&'a str),
+}
+
+/// The canonical LLVM symbol for `f`: `@symbol` verbatim wins; root
+/// `main` keeps `sn_fn_main` (the @main wrapper and golden.rs:1065 pin
+/// it); blueprint methods keep `sn_m_{bp}_{method}`; module free fns
+/// are `sn_f_{modpath}__{name}` (root = `sn_f_root__{name}`); mono
+/// instances are `sn_f_mono_{mono}`. Dots are escaped as today.
+pub fn llvm_fn_name(f: &FnItem, bp: Option<&str>, ctx: &NameCtx) -> String {
+    let raw = if let Some(sym) = &f.symbol_name {
+        sym.clone()
+    } else if let Some(b) = bp {
+        format!("sn_m_{}_{}", b, f.name)
+    } else {
+        match ctx {
+            NameCtx::Mono(mono) => format!("sn_f_mono_{}", mono),
+            NameCtx::Module(path) => {
+                if path.is_empty() {
+                    if f.name == "main" {
+                        "sn_fn_main".to_string()
+                    } else {
+                        format!("sn_f_root__{}", f.name)
+                    }
+                } else {
+                    format!("sn_f_{}__{}", path.join("_"), f.name)
+                }
+            }
+        }
+    };
+    raw.replace('.', "_")
+}
+
 pub fn contract_key(file: u32, bp: Option<&str>, name: &str) -> String {
     match bp {
         Some(b) => format!("{b}::{name}"),
@@ -1550,7 +1592,7 @@ impl Checker<'_> {
         }
         substitute_stmts(&mut inst.body, &param_names, args);
 
-        let sig = fn_sig(&inst, None, self.db);
+        let sig = fn_sig(&inst, None, self.db, &NameCtx::Mono(&mono));
         self.db.funcs.insert(mono.clone(), sig);
         self.db.instantiated_funcs.insert(mono.clone(), inst.clone());
 

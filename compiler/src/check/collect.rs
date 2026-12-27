@@ -397,7 +397,7 @@ pub(super) fn instantiate_blueprint(db: &mut CheckDb, template: &BlueprintItem, 
                 .map(|tp| tp.variance)
                 .collect(),
             size: 0,
-            type_id: db.blueprints.values().filter(|b| !b.is_generic && b.size > 0).count() as i64 + 1,
+            type_id: (crate::cache::fnv1a64(mono.as_bytes()) as i64) | 1,
             is_generic: false,
             is_resource: template.is_resource,
         },
@@ -405,7 +405,7 @@ pub(super) fn instantiate_blueprint(db: &mut CheckDb, template: &BlueprintItem, 
     db.instantiated.insert(mono.clone(), inst.clone());
     layout_blueprint_from_item(db, &inst, diag);
     for m in &inst.methods {
-        let mut sig = fn_sig(m, Some(mono.clone()), db);
+        let mut sig = fn_sig(m, Some(mono.clone()), db, &NameCtx::Mono(&mono));
         sig.is_method = true;
         sig.blueprint = Some(mono.clone());
         db.funcs.insert(format!("{}::{}", mono, m.name), sig);
@@ -693,7 +693,7 @@ pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnos
                             mono_args: vec![],
                             variance: vec![],
                             size: 0,
-                            type_id: db.blueprints.len() as i64 + 1,
+                            type_id: (crate::cache::fnv1a64(b.name.as_bytes()) as i64) | 1,
                             is_generic: false,
                             is_resource: b.is_resource,
                         },
@@ -794,7 +794,7 @@ pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnos
                         );
                     }
                     let ext_name = format!("__ext_{}_{}", key, m.name);
-                    let mut sig = fn_sig(m, None, db);
+                    let mut sig = fn_sig(m, None, db, &NameCtx::Module(&[]));
                     sig.name = ext_name.clone();
                     sig.llvm = format!("sn_ext_{}_{}", key, m.name);
                     sig.is_method = true;
@@ -814,7 +814,7 @@ pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnos
             match item {
                 Item::Extern(x) => {
                     for f in &x.funcs {
-                        let mut sig = fn_sig(f, None, db);
+                        let mut sig = fn_sig(f, None, db, &NameCtx::Module(&p.module_path));
                         // B-port fix: honor @symbol("...") on extern decls —
                         // the attribute existed for regular fns but externs
                         // hardcoded the declared name, so a renamed binding
@@ -881,7 +881,7 @@ pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnos
                         }
                         db.fn_templates.insert(f.name.clone(), f.clone());
                     } else {
-                        let sig = fn_sig(f, None, db);
+                        let sig = fn_sig(f, None, db, &NameCtx::Module(&p.module_path));
                         let mkey = format!("__mod_{}::{}", p.file, f.name);
                         let mod_label = if p.module_path.is_empty() {
                             format!("file#{}", p.file)
@@ -942,7 +942,7 @@ pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnos
                                 ),
                             );
                         }
-                        let mut sig = fn_sig(m, Some(b.name.clone()), db);
+                        let mut sig = fn_sig(m, Some(b.name.clone()), db, &NameCtx::Module(&[]));
                         sig.is_method = true;
                         sig.blueprint = Some(b.name.clone());
                         db.funcs.insert(format!("{}::{}", b.name, m.name), sig);
@@ -1195,19 +1195,11 @@ pub(super) fn layout_blueprint(
     }
 }
 
-pub(super) fn fn_sig(f: &FnItem, bp: Option<String>, db: &CheckDb) -> FuncSig {
-    let llvm = if let Some(sym) = &f.symbol_name {
-        sym.clone()
-    } else if let Some(b) = &bp {
-        format!("sn_m_{}_{}", b, f.name)
-    } else if f.span.file > 0 {
-        format!("sn_fn_m{}_{}", f.span.file, f.name)
-    } else {
-        format!("sn_fn_{}", f.name)
-    };
+pub(super) fn fn_sig(f: &FnItem, bp: Option<String>, db: &CheckDb, ctx: &NameCtx) -> FuncSig {
+    let llvm = llvm_fn_name(f, bp.as_deref(), ctx);
     FuncSig {
         name: f.name.clone(),
-        llvm: llvm.replace('.', "_"),
+        llvm,
         params: f
             .params
             .iter()

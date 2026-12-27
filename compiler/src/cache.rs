@@ -21,6 +21,12 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// S4: FNV-1a-64 of raw bytes (public — type ids and content-addressed
+/// names key on it; the private `fnv` keeps its legacy offset-based use).
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv(0xcbf29ce484222325, bytes)
+}
+
 fn mix(mut h: u64, s: &str) -> u64 {
     h = fnv(h, s.as_bytes());
     fnv(h, &[0xff])

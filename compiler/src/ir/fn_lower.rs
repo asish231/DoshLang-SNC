@@ -165,16 +165,11 @@ pub(super) fn lower_fn(
     files: &[SourceFile],
     dbg: &mut DbgInfo,
     _module_stmts: &[Stmt],
+    ctx: &NameCtx,
 ) -> String {
-    let llvm_name = if let Some(sym) = &f.symbol_name {
-        sym.clone()
-    } else if let Some(b) = &bp {
-        format!("sn_m_{}_{}", b, f.name.replace('.', "_"))
-    } else if f.span.file > 0 {
-        format!("sn_fn_m{}_{}", f.span.file, f.name.replace('.', "_"))
-    } else {
-        format!("sn_fn_{}", f.name.replace('.', "_"))
-    };
+    // S4: the ONE canonical naming site (ARCH v4 §1) — in lockstep with
+    // check::fn_sig by construction.
+    let llvm_name = llvm_fn_name(f, bp.as_deref(), ctx);
     let ret_ty = f.ret.as_ref().map(|t| resolve_type_ast(t, db)).unwrap_or(Type::Void);
     // Register a DISubprogram so `!dbg` locations resolve to this function.
     let decl_line = files

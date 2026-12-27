@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::check::{CheckDb, resolve_type_ast, mono_name, template_param_names, infer_type_param};
+use crate::check::{CheckDb, resolve_type_ast, mono_name, template_param_names, infer_type_param, NameCtx, llvm_fn_name};
 use crate::span::{SourceFile, Span};
 use crate::types::*;
 use std::collections::HashMap;
@@ -290,13 +290,9 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                         has_main = true;
                         main_ret_void = f.ret.is_none();
                     }
-                    let llvm_sym = if let Some(sym) = &f.symbol_name {
-                        sym.clone()
-                    } else if p.file > 0 {
-                        format!("sn_fn_m{}_{}", p.file, f.name.replace('.', "_"))
-                    } else {
-                        format!("sn_fn_{}", f.name.replace('.', "_"))
-                    };
+                    // S4: the ONE canonical naming site — in lockstep with
+                    // check::fn_sig by construction.
+                    let llvm_sym = llvm_fn_name(f, None, &NameCtx::Module(&p.module_path));
                     if let Some(exp) = &f.export_name {
                         let exp_name = if exp.is_empty() { f.name.clone() } else { exp.clone() };
                         wasm_exports.push((llvm_sym, exp_name));
@@ -310,6 +306,7 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                         files,
                         &mut dbg,
                         &module_stmts,
+                        &NameCtx::Module(&p.module_path),
                     ));
                 }
                 Item::Blueprint(b) => {
@@ -326,6 +323,7 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                             files,
                             &mut dbg,
                             &[],
+                            &NameCtx::Module(&[]),
                         ));
                     }
                 }
@@ -353,7 +351,13 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
             }
         }
     }
-    for inst in db.instantiated.values() {
+    // S4 (ARCH v4 §6): sorted, deterministic monomorphized-instance
+    // emission — the HashMap iteration order below used to vary the
+    // function definition order run to run.
+    let mut mono_bps: Vec<(&String, &BlueprintItem)> =
+        db.instantiated.iter().collect();
+    mono_bps.sort_by(|a, b| a.0.cmp(b.0));
+    for (mono, inst) in mono_bps {
         for m in &inst.methods {
             functions.push(lower_fn(
                 m,
@@ -364,10 +368,13 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                 files,
                 &mut dbg,
                 &[],
+                &NameCtx::Mono(mono),
             ));
         }
     }
-    for inst in db.instantiated_funcs.values() {
+    let mut mono_fns: Vec<(&String, &FnItem)> = db.instantiated_funcs.iter().collect();
+    mono_fns.sort_by(|a, b| a.0.cmp(b.0));
+    for (mono, inst) in mono_fns {
         functions.push(lower_fn(
             inst,
             db,
@@ -377,6 +384,7 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
             files,
             &mut dbg,
             &[],
+            &NameCtx::Mono(mono),
         ));
     }
     functions.push(lower_init_globals(
