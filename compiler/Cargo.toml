@@ -22,3 +22,11 @@ serde_json = "1.0.151"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 clap = { version = "4", features = ["derive"] }
+
+# S0 (BOOST_COMPILE_SPEED_ARCHITECTURE.md §6.2): a 1-line edit in a release
+# rebuild pays ~18.4 s without this because cargo disables incremental
+# compilation for --release by default; with it the same edit rebuilds in
+# ~0.8 s. CI can pass CARGO_INCREMENTAL=0 when it wants non-incremental
+# release artifacts.
+[profile.release]
+incremental = true
