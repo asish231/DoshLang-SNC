@@ -1,6 +1,6 @@
 # SNlang — Where C Sits Today, and What It Takes to Remove `term.c`
 
-**Written:** 2026-12-19, against the working tree of this repo and the `snc` binary built at 20:18 that day. Companion to `docs/GAPS.md`, which lists the language gaps.
+**Written:** 2026-12-19, against the working tree of that day; **Updated 2026-12-27 (`HEAD c45a0ab`)** for post-Phase A+B changes (doshvibe's `term.c` was deleted on 2026-12-22, `runtime.c` is now 10,759 lines, `extern struct`/`const`/escapes/closures landed, and Bug 5's root cause in `wasm_emit.rs` was corrected). Companion to `docs/GAPS.md` and `docs/PRODUCTION_READY_UPGRADE.md`.
 
 This file records what a research pass found by reading the compiler, runtime and standard library and by compiling test programs in temporary folders. No compiler or doshvibe source was changed. Test programs were deleted afterwards; the source and output of each is quoted below so they can be repeated.
 
@@ -29,12 +29,12 @@ A test program written only in SNlang called `getpid`, `sqrt`, `strerror`, `sete
 
 **Closing the gaps does not remove C from the toolchain.** C stays in two places:
 
-1. **The runtime.** Every normal build compiles and links `compiler/runtime.c`, 10,254 lines of C. `print`, string `+`, lists, maps, file reads and threads all end in that file, which calls the system C library.
+1. **The runtime.** Every normal build compiles and links `compiler/runtime.c`, 10,759 lines of C (10,254 lines at the 2026-12-19 snapshot). `print`, string `+`, lists, maps, file reads and threads all end in that file, which calls the system C library.
 2. **The compiler.** `snc` writes LLVM IR and runs `clang`, which compiles that IR together with the C runtime and links the finished program.
 
-**So for doshvibe the goal is reachable:** with four compiler changes and some standard library additions, `term.c` can be replaced by SNlang code that calls the system's own C library. That is the same arrangement Python has.
+**So for doshvibe the goal was reached (2026-12-22):** after Phase A+B (`28a6371`) and `c45a0ab` closed the compiler/stdlib gaps, `doshvibe/native/term.c` was replaced by pure SNlang calling the system's own C library via `std.sys` / `std.term` / `std.process` and deleted (`docs/PRODUCTION_READY_UPGRADE.md` §9).
 
-**Removing C from SNlang's own toolchain is a different and much larger project.** It means rewriting the 10,254-line runtime in SNlang and compiling and linking without clang. Nothing in the repo plans it, and the handoff document explicitly rules it out for now (`HANDOFF_RATTLE_SNC_UPGRADE.md:77`: "No rewrite, no self-hosting detour").
+**Removing C from SNlang's own toolchain is a different and much larger project.** It means rewriting the runtime policy in SNlang (`PRODUCTION_READY_UPGRADE.md` Phase C toward a thin `sn_sys.c` syscall shim) or compiling and linking without clang. Nothing in the repo plans dropping LLVM/clang codegen (`HANDOFF_RATTLE_SNC_UPGRADE.md:77`: "No rewrite, no self-hosting detour").
 
 ---
 
@@ -48,7 +48,7 @@ A test program written only in SNlang called `getpid`, `sqrt`, `strerror`, `sete
 clang <tmp>/file.ll compiler/runtime.c -O2 -o out -Wno-override-module -Xclang -opaque-pointers -pthread
 ```
 
-`clang` compiles the SNlang program's IR and the C runtime in one command and links the executable. Before that, `snc` runs clang once or twice on a small fixed IR file to probe which flags the installed clang accepts. (`compiler/src/driver.rs:303-327`, `:614-646`.)
+`clang` compiles the SNlang program's IR and the C runtime in one command and links the executable. Before that, `snc` runs clang once or twice on a small fixed IR file to probe which flags the installed clang accepts. (`compiler/src/driver.rs:317-360`, `:590-677`.)
 
 `snc` does not generate any C of its own. The only text it writes is the IR file and that probe.
 
@@ -65,7 +65,7 @@ Nothing strips the parts of the runtime a program does not use.
 
 | SNlang operation | C function in `compiler/runtime.c` |
 |---|---|
-| `print("hi")` | `sn_print_str` (line 1483), which calls `printf` |
+| `print("hi")` | `sn_print_str` (line 1702), which calls `printf` |
 | A string value | `sn_str_new` (line 1265) |
 | `"a" + "b"` | `sn_str_concat` |
 | `s.length()` | `sn_str_len` |
@@ -74,9 +74,9 @@ Nothing strips the parts of the runtime a program does not use.
 | `std.file.read` | `sn_file_read_ex` |
 | A thread (`spawn`) | `sn_spawn_*`, which calls `pthread_create` |
 | `std.time.now_ms()` | `sn_time_now_ms` |
-| `input(prompt)` | `sn_input` (line 5215), which calls `fgets` |
+| `input(prompt)` | `sn_input` (line 5525), which calls `fgets` |
 
-The runtime defines 364 global `sn_*` functions in total and needs 105 symbols from the system library: 21 for threads, 16 for strings and memory, 14 for sockets, 14 for stdio, 8 for files and directories, 8 for process and environment, 5 for time, 4 for memory allocation and the rest for other system calls.
+The runtime defines 383 global `sn_*` functions in total (364 at the 2026-12-19 snapshot; `llvm.rs` declares 344 unique `@sn_*` symbols) and needs 105+ symbols from the system library: threads, strings/memory, sockets, stdio, files/directories, process/environment, time, memory allocation, and other system calls.
 
 ### 3.4 The flags that look like they remove C, and what they do
 
@@ -89,7 +89,7 @@ The runtime defines 364 global `sn_*` functions in total and needs 105 symbols f
 
 There is no flag that produces an object file or assembly and stops.
 
-The freestanding runtime defines 64 `sn_*` functions against 364 in the full runtime. Of the 332 runtime functions a program can call, 268 are missing from it. In practice `--freestanding` still links the system C library, and a program using a list or a map fails to compile.
+The freestanding runtime defines 64 `sn_*` functions against 383 in the full runtime (364 in the 2026-12-19 snapshot). In practice `--freestanding` still links the system C library on hosted builds, and a program using a list or a map fails to compile.
 
 ### 3.5 What the compiler needs installed
 
@@ -118,47 +118,29 @@ fn main() {
 
 `snc t1_getpid.sn -o t1_getpid` printed `wrote .../t1_getpid`, and the program printed `27412`. The same form with `extern "m" { fn sqrt(float x) -> float }` compiled and ran.
 
-An `extern` block also accepts an absolute path to a `.o`, `.a` or `.dylib`, and the compiler links it and adds a search path for it (`compiler/src/driver.rs:650-671`).
+An `extern` block also accepts an absolute path to a `.o`, `.a` or `.dylib`, and the compiler links it and adds a search path for it (`compiler/src/driver.rs:679-702`).
 
 ### 4.2 Strings: works, the compiler converts them
 
-Each `str` argument becomes a call to `sn_str_cstr`, and a `str` return becomes a call to `sn_str_from_cstr` (`compiler/src/ir.rs:3457-3460`, `:3518-3521`). The user writes no conversion code.
+Each `str` argument becomes a call to `sn_str_cstr`, and a `str` return becomes a call to `sn_str_from_cstr` (`compiler/src/ir.rs:3731-3735`, `:3816-3820`). The user writes no conversion code.
 
 Tested: `setenv(k, "from-sn-" + "lang", 1)` then `getenv(k)` printed `from-sn-lang`. `strerror(2)` printed `No such file or directory`. A string returned by C is copied, so C may overwrite its own buffer afterwards.
 
-### 4.3 C structs: not possible today
+### 4.3 C structs: DONE in Phase A3 (`2026-12-21`)
 
-An `extern` block accepts function declarations only (`compiler/src/parser.rs:445-447`).
+*(Historically at the 2026-12-19 snapshot, `extern` blocks accepted function declarations only, forcing hand-computed offsets for `struct termios`.)* Phase A3 (`28a6371`) added `struct Name { ... }` (`#[repr(C)]` layout) and `const NAME = ...` inside `extern "c" { ... }` blocks (`compiler/tests/upgrade_a.rs`, `stdlib/std/sys.sn`, `examples/extern_struct.sn`).
 
-- `struct termios { ... }` inside the block: `3:5: expected Fn, found Ident (near 'struct')`
-- A `const` inside the block: `3:5: expected Fn, found Const (near 'const')`
+### 4.4 Callbacks: Closure ABI shipped (`A10`); raw bare fn ptrs open
 
-**The workaround used today.** The struct is treated as a block of bytes, and each field is read or written at an offset found by hand:
+*(At the 2026-12-19 snapshot, passing any SNlang function to C failed.)* Phase A10 (`28a6371`) exposed `sn_clos_fn` and `sn_clos_env` so C APIs accepting `(fn_ptr, env_ptr)` pairs can invoke SNlang closures (`compiler/src/ir.rs:3676, 4861`). Bare env-less C callbacks (like `qsort` taking `int (*)(const void *, const void *)`) still cannot receive an SNlang function directly.
 
-```sn
-ptr t = ptr_alloc(72)
-tcgetattr(0, t)
-ptr_load(t, 24)
-ptr_store(t, 24, lflag & ~8)
-```
-
-The offsets were found by compiling a C program against `<termios.h>`: size 72 bytes; `c_iflag` at 0, `c_oflag` at 8, `c_cflag` at 16, `c_lflag` at 24, `c_cc` at 32, `c_ispeed` at 56, `c_ospeed` at 64. The offsets are correct only for the machine and system they were measured on.
-
-The workaround reads the right bytes when the offsets are right: on a pseudo-terminal it gave the same values as a C program.
-
-### 4.4 Callbacks: not possible today
-
-An SNlang function cannot be passed to C as a function pointer.
-
-| Attempt | Result |
+| Attempt (raw env-less `qsort`) | Result |
 |---|---|
 | Pass a named function where the extern declares `ptr` | `error: argument 4 for 'qsort' expected ptr, got fn(ptr, ptr) -> int` |
 | Pass an inline function | Same error |
 | Store a function name in a `ptr` | `error: cannot assign fn(ptr, ptr) -> int to ptr` |
-| Declare the extern parameter with a function type | Passes the checker, then fails inside clang: `error: '%t4' defined with type 'ptr' but expected 'i64'` |
-| Pass `0` as the callback | Compiles, then crashes when run (exit code 139) |
-
-A function name compiles to a closure object, never to its raw symbol. The one direction that works is C calling an SNlang function, when a hand-written C file declares it by name. The SNlang function needs `@symbol("name")`. That still needs C.
+| Declare the extern parameter with a function type | Passes the checker, then fails inside clang |
+| Pass `0` as the callback | Compiles, then crashes when run (`SIGSEGV`) |
 
 ### 4.5 One working-directory trap
 
@@ -172,12 +154,12 @@ A C library named by a relative path is looked up relative to the folder where `
 
 | # | Bug | Evidence |
 |---|---|---|
-| 1 | A float literal passed directly to an extern `float` parameter is converted from an integer scaled by ten. | `print(sqrt(2.0))` printed `4.4721359549996`. `sqrt(x)` with `float x = 2.0` printed `1.4142135623731`. The IR contains `sitofp i64 20 to double`. The cause in the checker was not traced. |
-| 2 | Comparing two strings with `<` fails inside clang instead of giving a language error. | `"abc" < "abd"` gave `clang failed:` then `error: '%t3' defined with type 'ptr' but expected 'i64'`. |
-| 3 | An integer is accepted where a callback pointer is expected, and the program crashes when run. | `qsort(base, 8, 8, 0)` compiled and exited with code 139. |
+| 1 | A decimal literal (`2.0`, `Type::Dec(1)`) passed directly to an extern `float` parameter is converted via `sitofp` as scaled integer `20` instead of dividing by $10^{\text{scale}}$. | Re-verified at `c45a0ab`: `sqrt(2.0)` prints `4.4721359549996` (`sitofp i64 20 to double`), whereas `sqrt(2.0f)` (`FloatLit`) prints `1.4142135623731` (`ir.rs:3763-3771` lacks `Dec -> Float` scaling unlike `coerce` at `ir.rs:7089-7099`). |
+| 2 | Comparing two strings with `<` fails inside clang instead of giving a language error. | Re-verified at `c45a0ab`: `"abc" < "abd"` gave `clang failed:` then `error: '%t1' defined with type 'ptr' but expected 'i64'` (`ir.rs:3426`). |
+| 3 | An integer is accepted where a callback pointer is expected, and the program crashes when run. | Re-verified at `c45a0ab`: `qsort(base, 2, 8, 0)` compiled and died with `SIGSEGV` (`rc = -11`). |
 | 4 | Relative library paths depend on the starting folder. | §4.5 |
-| 5 | The in-browser compiler never initialises global variables. | `compiler/src/wasm_emit.rs:1088` computes the wrong function index for the initialiser. |
-| 6 | A program's exit code is discarded on the default wasm build. | The generated `main` always returns 0 (`compiler/src/llvm.rs:138-141`). |
+| 5 | The in-browser compiler never initialises global variables before `main()` runs. | Re-verified at `c45a0ab` via Node: `wasm_emit.rs:1087-1091` computes `init_fn_idx` properly, **but `FnBodyCtx::finish` (`wasm_emit.rs:949-955`) emits `call init_fn_idx` *after* `ctx.emit_stmts(&f.body)` (`wasm_emit.rs:1141-1142`)**, so `G = 42` reads as `0` during `main()`. |
+| 6 | A program's exit code is discarded on the default native build. | The generated `@main` always returns `0` (`compiler/src/llvm.rs:138-141`). |
 
 ---
 
@@ -190,7 +172,7 @@ A C library named by a relative path is looked up relative to the folder where `
 | Reason given in `term.c` | What is missing |
 |---|---|
 | The `termios` struct has to be filled in field by field | No way to declare a C struct (§4.3) |
-| `"\x1b[1;32m"` prints the literal text `x1b[1;32m`, so every escape sequence is written in C | No `\x` or `\u` escapes in string literals (`compiler/src/lexer.rs:311-313` handles `\n`, `\t`, `\r` only) |
+| `"\x1b[1;32m"` prints the literal text `x1b[1;32m`, so every escape sequence is written in C | No `\x` or `\u` escapes in string literals at the 2026-12-19 snapshot (later shipped at `compiler/src/lexer.rs:311-370` in A1; single-char `\n`, `\t`, `\r` at `:371-394`) |
 | Signal handlers and pipe readers are function pointers handed to the system | No way to pass an SNlang function to C as a callback (§4.4) |
 | `chr(65)` and `char(65)` are unknown | No function to build a character from its code |
 | `to_int("42")` and `s.to_int()` are unknown | No conversion from text to a number |
@@ -218,28 +200,9 @@ A C library named by a relative path is looked up relative to the folder where `
 
 ---
 
-## 7. What it takes to remove `term.c`
+## 7. What it took to remove `term.c` (Shipped in Phase A+B + `c45a0ab`)
 
-**Compiler changes (four)**
-
-1. `\xHH` and `\u{HHHH}` escapes in string literals.
-2. A way to declare a C struct, so `termios` fields are named instead of offsets.
-3. Passing an SNlang function to C as a callback.
-4. Fix bug 1 (float arguments) and bug 2 (`<` on strings).
-
-**Standard library additions**
-
-5. A `std.term` module: `is_tty`, `size`, `raw_on`, `raw_off`, reading a key press.
-6. `std.os`: `cwd`, a command with a time limit, a live child process with pipes.
-7. Text helpers: character from code, text to number, display width.
-8. Streaming HTTP.
-
-**Then in doshvibe**
-
-9. Move each function in `shim.sn` to SNlang that calls the system library directly, one group at a time.
-10. Delete `native/term.c` and its build rule when nothing in it is still called.
-
-Nothing in this list changes how an existing SNlang program is compiled, so programs that do not use the new features are unaffected.
+**Compiler & stdlib changes landed (2026-12-21 – 2026-12-22):** `\xHH`/`\u{XXXX}` escapes, `extern struct`/`const` (`A3`), FFI sign extension (`A2`), closure callbacks (`sn_clos_fn`/`sn_clos_env`, `A10`), `own<T>` + `fn drop()`, fixed arrays, `std.sys` + `sn_sys_ioctl`, `std.term`, `std.process`, `std.stream`, `str.width()`/`grapheme_count()`, `@symbol` on externs, and record-global allocation. `doshvibe/native/term.c` was deleted (`docs/PRODUCTION_READY_UPGRADE.md` §9, `docs/VERIFIED_USAGE_NOTES.md` sixth pass). Remaining open compiler bugs (§5 Bugs 1–3, 5, 6) and `@variadic` are tracked in `docs/ZEROTH_VERSION_UPGRADE_PLAN.md`.
 
 ---
 
@@ -282,7 +245,7 @@ The difference is that Nim's runtime is generated from Nim. SNlang's runtime is 
 
 | File | Purpose |
 |---|---|
-| `compiler/runtime.c` | The runtime, 10,254 lines |
+| `compiler/runtime.c` | The runtime, 10,759 lines (10,254 lines on 2026-12-19) |
 | `compiler/runtime_freestanding.c` | The reduced runtime for `--freestanding`, 379 lines |
 | `compiler/tests/shim.c`, `compiler/tests/tape_shim.c` | Stand-ins for C libraries used by the compiler's own tests |
 | `examples/translate/hello.c` | Sample input for the translator |
@@ -291,8 +254,8 @@ The difference is that Nim's runtime is generated from Nim. SNlang's runtime is 
 
 ---
 
-## 11. Related corrections
+## 11. Related corrections (reconciled 2026-12-27 at `HEAD c45a0ab`)
 
-- `README.md:209` says "Self-hosted lexer complete; AST and code generation in development". The only self-hosting file in the repo is `examples/selfhost_lexer.sn`, a 10-line program that prints the numbers 0 to 9. No parser, type checker or code generator has been written in SNlang.
-- `SELF_HOSTING_GAP_ANALYSIS.md` is out of date in both directions. It marks string building "In Progress", and `StringBuilder` is implemented in the runtime (`compiler/runtime.c:9211-9250`). Its line numbers no longer match the source: it cites `check.rs` at 2,558 lines, and the file is now 11,844 lines.
+- `README.md:209` and `SELF_HOSTING_GAP_ANALYSIS.md` previously overstated self-hosting status (`examples/selfhost_lexer.sn` is a 10-line program printing `0..9`, not a full lexer; `StringBuilder` is shipped at `compiler/runtime.c:9731-9789` and `stdlib/std/string.sn:18-62`; `check.rs` is 12,109 lines and `ir.rs` is 8,188 lines). Both docs are now updated.
 - `HANDOFF_RATTLE_SNC_UPGRADE.md:69` says Rattle's proof story stops at the FFI boundary. That sentence is about Rattle's limits, not about a hole in SNlang's own checks.
+- Note on §9's 2026-12-19 `cargo test was not run` caveat: re-verified at `HEAD c45a0ab` with `cargo test --manifest-path compiler/Cargo.toml` passing all **289/289** tests and the top-level `examples/*.sn` sweep at **226/105** (`331` files).

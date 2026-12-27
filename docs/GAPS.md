@@ -21,43 +21,28 @@ Items are grouped by how much they block real programs. Items inside a group are
 
 These are the gaps that `doshvibe` (your SNlang command-line app) had to work around by writing C.
 
-### 1.1 No terminal or console support — Missing
+### 1.1 No terminal or console support — DONE (2026-12-21, Phase B, macOS-first; Linux struct fork & grapheme iterator open)
 
-This is the single largest gap for command-line programs. `compiler/runtime.c` contains zero references to `termios`, `isatty` or `SIGWINCH`, and `stdlib/std/io.sn` is one three-line function (`println`).
+*(Strategy behind these fixes: see `docs/PRODUCTION_READY_UPGRADE.md`.)*
 
-What does not exist:
+When originally audited on 2026-12-19, `compiler/runtime.c` had zero terminal/console support, forcing `doshvibe/native/term.c` (1,738 lines, 67 shims). Phase A+B (`28a6371`) and `c45a0ab` closed this gap on macOS and deleted `doshvibe/native/term.c`:
 
-| Need | Today |
-|---|---|
-| Raw mode on / off (`tcsetattr`, `ICANON`, `ECHO`) | Nothing. Requires C. |
-| Detect whether stdout is a terminal (`isatty`) | Nothing. Requires C. |
-| Terminal size, rows and columns (`ioctl TIOCGWINSZ`) | Nothing. Requires C. |
-| Resize notification (`SIGWINCH`) | Nothing. Requires C. |
-| Mouse reporting, alt screen, cursor show / hide | Nothing. Requires C. |
-| Unicode character width (east-asian wide, combining marks) | Nothing. Requires C. |
-| Reading one key press without waiting for Enter | Nothing. Requires C. |
-| Clean shutdown on `Ctrl-C`, `SIGTERM`, `SIGHUP` | Nothing. Requires C. |
-| ANSI colour and styles | Nothing usable from SNlang. See 1.2. |
+- `stdlib/std/sys.sn`: `is_tty(fd)`, `Termios`/`Winsize`/`PollFd` C structs, `watch_sig(sig)` / `took_sig(sig)` flag polling, `ioctl` via `sn_sys_ioctl` (variadic shim; see 3.12).
+- `stdlib/std/term.sn`: `raw_on()`, `raw_off()`, `size()`, `read_key(timeout_ms)` (30ms Esc window, CSI/SS3/SGR mouse/paste), `alt_on`/`off`, `cursor_*`, `emit`.
+- `str.width()`, `str.char_count()`, `str.grapheme_count()` in the compiler/runtime (`A5a`, `A7`), plus `\xHH`/`\u{XXXX}` escapes (`A1`).
 
-The only console input is `input(prompt)` in the runtime (`sn_input`), which reads one line.
-
-**What to build**
-
-1. A `std.term` module: `is_tty()`, `size() -> (int, int)`, `raw_on()`, `raw_off()`, `read_key(timeout_ms)`, and restore-on-exit through `defer`.
-2. Escape-sequence decoding in the runtime: arrow keys, function keys, mouse events, the resize key.
-3. A signal surface: `on_signal("winch", handler)` with the handler constrained the same way `irq fn` already constrains interrupt handlers.
-4. Cell width: `str.width()` and a grapheme iterator, so `len()` (bytes) is no longer the only measure.
-
-**Payoff:** `doshvibe/native/term.c` is 1,738 lines of C that exists mostly because of this gap, and `doshvibe/src/shim.sn` declares 67 functions from it. Every one of its documented bugs (cursor hidden, rows past 256 never drawn, dropped combining marks, resize read as a bare Esc) was a bug in code your compiler cannot check. The measured findings for this file are in `docs/C_DEPENDENCY.md`.
+**Still partial:** `std.sys` struct layouts/constants are macOS-first (`Linux differences ... get their own fork when Linux builds land`, `stdlib/std/sys.sn:9-10`), `watch_sig` uses flag polling rather than user `on_signal` handlers, and a grapheme/codepoint iterator over `str` is still open.
 
 ### 1.2 String escapes — DONE (2026-12-21, A1)
+
+*(Strategy: see `docs/PRODUCTION_READY_UPGRADE.md`.)*
 
 `\xHH` (0x00..=0x7F, Rust semantics — the ANSI control range) and `\u{XXXX}`
 (surrogates and >U+10FFFF rejected at lex time) shipped in the lexer.
 Regression tests in `compiler/tests/upgrade_a.rs`; `examples/string_escapes.sn`
 prints real ANSI. The formatter is line-based (never rewrites string
 contents) and the LSP renders decoded text, so no further sync was needed.
-### 1.3 C interop: struct + const DONE (2026-12-21, A3) — callbacks Partial
+### 1.3 C interop: struct + const DONE (2026-12-21, A3) — closure callbacks DONE (A10); bare fn ptrs open
 
 `extern "c" { struct Name { fields } const NAME = value }` shipped inside
 the extern block (the user-approved form): #[repr(C)] alignment computed and
@@ -65,16 +50,13 @@ checked by the compiler (verified byte-exact against C's own sizeof/offsetof
 on a mixed-width struct, both directions), constants folded at every use,
 records pass to extern `ptr` params. `examples/extern_struct.sn` is a live
 libc binding (PollFd + POLLIN/POLLOUT + getpid); regression tests pin the
-ABI. Still open: C callbacks (passing an SNlang fn to C) and `extern const`
-for non-int values.
+ABI. Phase A10 (`28a6371`) also shipped `sn_clos_fn` and `sn_clos_env` so C
+APIs taking `(fn_ptr, env_ptr)` pairs can invoke SNlang closures.
 
-`extern "lib" { ... }` works for flat functions, and `ptr` with `ptr_load` / `ptr_store` covers raw memory. But a C struct such as `struct termios` has no SNlang side, so every field is an offset loaded by hand. That is the same class of bug as the pointer arithmetic the language is designed to remove.
-
-**What to build**
-
-1. `extern struct termios { c_iflag: u32, ... }` with `#[repr(C)]` layout, so `termios ptr` field access lowers to a real load.
-2. C enum constants and `#define` constants imported from headers, or at least an `extern const`.
-3. Passing an SNlang function to C as a callback (today only a narrow case works, if any).
+**Still open:**
+1. Bare env-less C function pointer callbacks (e.g. `qsort` taking `int (*)(const void *, const void *)`).
+2. `extern const` for non-int values (floats/strings).
+3. `@variadic(n)` extern attribute for variadic C functions like `ioctl`/`open` (see §3.12).
 
 **Confirmed syntax:** the accepted form is `extern "c" { fn getpid() -> int }`, and it also accepts an absolute path to a `.o`, `.a` or `.dylib`. Tested in `docs/C_DEPENDENCY.md`.
 
@@ -87,15 +69,14 @@ release for `own<Blueprint>` where the blueprint declares `fn drop()`
 (address-capture defer, null-guarded; moves null the source slot, so a
 moved-from binding releases nothing). `own<ptr>` and friends without a drop
 convention stay explicit-defer by design. Automatic release runs at
-FUNCTION exit (the defer machinery's granularity — same as `defer`).
-
-**What to build:** an owned handle type (`own<T>`, moved on assignment, released by `defer` or scope exit), plus a generic `defer` that works for any value.
+FUNCTION exit (the defer machinery's granularity — same as `defer`);
+block-level drop scopes remain future work.
 
 ---
 
 ## 2. Standard library
 
-The standard library is 2,047 lines across 19 modules. `io.sn` has 3 lines, `time.sn` 11, `json.sn` 17, `path.sn` 15.
+The standard library is 2,636 lines across 26 modules (grown from 2,047 lines across 19 modules with `sys.sn`, `term.sn`, `process.sn`, `stream.sn`, `set.sn`, etc.). `io.sn` has 3 lines, `time.sn` 11, `json.sn` 17, `path.sn` 15.
 
 ### 2.1 `std.io` — Missing
 
@@ -152,20 +133,9 @@ Six integer functions: `abs`, `max`, `min`, `pow`, `clamp`, `sign`.
 
 **First step here:** many of these are probably built-in methods that were never listed in one place. Write one program that tries each of them, then turn the result into a method table in `docs/LANGUAGE.md` before adding anything.
 
-### 2.5 `set<T>` — DONE (2026-12-21, A5b)
+### 2.5 `set<T>` — DONE (2026-12-21, A5b; generic `Set<T>` A8)
 
-Shipped as `stdlib/std/set.sn` (`Set` + `StrSet`, the std.pool/std.delta
-concrete-blueprint precedent): exact removal, union/intersect/difference/
-subset/copy written in SNlang, over the runtime map table reused with a
-unit value (CPython's set shape — reuse, not a second hash table).
-`map.remove(k) -> bool` is the new primitive (backward-shift delete,
-mirroring the proven ZSet removal); regression tests in
-`compiler/tests/upgrade_a.rs`. A single generic `Set<T>` is blocked by the
-checker gap recorded in 3.11.
-
-There is no set type in the checker or the runtime. The only way to get one today is `map<T, bool>`.
-
-**What to build:** `set<T>` backed by the map's hash table: `add`, `has`, `remove`, `len`, `union`, `intersect`, `difference`, `in`.
+Shipped as `stdlib/std/set.sn` (`Set<T>`, unified into one generic blueprint in A8 after 3.11 closed): exact removal, union/intersect/difference/subset/copy written in SNlang, over the runtime map table reused with a unit value (CPython's set shape — reuse, not a second hash table). `map.remove(k) -> bool` is the new primitive (backward-shift delete, mirroring the proven ZSet removal); regression tests in `compiler/tests/upgrade_a.rs` and `examples/set_collections.sn`. (Note: native `in` operator on `Set<T>` is not built in; callers use `s.has(k)`.)
 
 ### 2.6 Map keys — Partial
 
@@ -210,19 +180,20 @@ TCP only: `listen`, `connect`, `accept`, `read`, `write`, `close`, `wait_read`, 
 | Watching a file for changes | Missing (the LSP has no way to see edits on disk) |
 | Path: extension, stem, join, relative, home directory | Partial; confirm each |
 
-### 2.10 `std.process` — Partial
+### 2.10 `std.process` & `std.os` — Live Child DONE (B3); `setenv` / `cwd` Missing
 
-`getenv`, `exit`, `args`, `exec(cmd, args)`, `system(cmd)`.
+`std.os`: `getenv`, `exit`, `args`, `exec(cmd, args)`, `system(cmd)`.
+`std.process` (shipped Phase B3, `28a6371`): `Proc` (`start_proc`, `write_str`, `close_stdin`, `read_bytes`, `read_line`, `wait` with SIGKILL budget, `kill`) via `posix_spawn` + CLOEXEC pipes.
 
 | Need | Status |
 |---|---|
-| A live child process: write to its stdin, read its stdout while it runs, wait, kill | Missing (`exec` runs to completion) |
-| Environment: `setenv`, list all variables | Missing |
+| A live child process: write to its stdin, read its stdout while it runs, wait, kill | **Done (`std.process.Proc`, B3)** |
+| Environment: `setenv`, list all variables | Missing (`getenv` only in `std.os`) |
 | Working directory: get and set | Missing |
-| Exit status decoding: signal versus code | Not confirmed |
-| Pipes | Missing |
+| Exit status decoding: signal versus code | Partial (`wait` returns exit code / 137 on kill) |
+| Pipes | **Done (`std.process.Proc` stdin/stdout pipes, B3)** |
 
-**Payoff:** a live child process is needed for the LSP to drive `clang` with progress, and for any tool that shells out.
+**Payoff:** a live child process unblocked `std.stream` (`LineStream`, B4) and replaced `dv_exec`/`dv_mcp_*`.
 
 ---
 
@@ -257,12 +228,8 @@ The checker knows `i8`, `i16`, `i32`, `u8`, `u32` (and others), but `SNLANG_SPEC
 `int grid[16]` shipped (the user-approved C-style form): zero-initialized at
 declaration, bounds-checked at every index (out-of-bounds is a fail-fast
 panic), list-literal init, whole-array value copies, `.length()` in the
-type. The check's compile-time elimination for provably-in-range indices is
-the contracts integration (future).
-
-There is `list<T>` (heap) and `ptr` (a growable byte buffer in `std.bytes`). There is no `[T; N]` stack array with a length known at compile time. That is the natural type for a lookup table, a 16-byte hash, or the terminal cell grid.
-
-**What to build:** `[T; N]` with bounds checking that the compiler can remove when the index is provably in range.
+type. Compile-time bounds-check elimination for provably-in-range indices
+(contracts integration) remains future work.
 
 ### 3.7 `float` is under-specified — Partial
 
@@ -355,10 +322,10 @@ From `docs/VERIFIED_USAGE_NOTES.md`: contract clauses (`requires` / `ensures`) a
 | Build scripts and workspace of several packages | `sn.toml` is 78 bytes; confirm what it supports |
 | A test runner that reports failures with file and line | `snc test` exists; output quality not reviewed |
 | A debugger story (DWARF line tables, `snc debug` is listed in the handoff) | Not reviewed |
-| A formatter check mode for CI (`snc fmt --check`) | Not confirmed |
+| A formatter check mode for CI (`snc fmt --check`) | Missing (`main.rs:58-65, 344-351` writes files in-place only) |
 | Doc comments and generated documentation | Missing |
 | Attribute or decorator syntax | Missing |
-| Standard error codes with a lookup (`snc explain E0701`) | Missing; the handoff lists `llm-dump` as a planned command |
+| Standard error codes with a lookup (`snc explain E0701`) | `snc llm-dump` shipped (`83b749c`, `compiler/src/ecodes.rs`); `snc explain` still missing |
 
 ---
 
@@ -369,9 +336,9 @@ The spec describes things that are not true of the compiler. Each of these misle
 1. **`async fn slowTask() -> int` with camelCase (spec §18).** Check whether the formatter or a lint rejects that name; the examples use snake_case.
 2. **`sn.toml` field names.** `sn.lock.toml` exists; the fields it declares are not described anywhere.
 3. **`docs/BAREMETAL_QEMU_SPEC.md`** describes unimplemented syntax (colon-form parameters, `@entry`, `-> !`). `VERIFIED_USAGE_NOTES.md` already says to keep it marked as a plan.
-4. **`SELF_HOSTING_GAP_ANALYSIS.md`** is stale: its summary table marks pattern matching, algebraic enums and generic functions as "Ready", and those are implemented; its status is now history, not a backlog.
-5. **Method reference.** There is no single table of string, list and map methods. `sweep` numbers in `VERIFIED_USAGE_NOTES.md` (325 files, 218 / 107) imply a large set of examples that do not compile; the list of which ones is not in the docs.
-6. **Self-hosting status.** `SELF_HOSTING_GAP_ANALYSIS.md` planned `examples/selfhost_lexer.sn`. Confirm whether it exists and update the file.
+4. **`SELF_HOSTING_GAP_ANALYSIS.md`** has been reconciled against `snc 0.3.1` (ADTs, match, generic functions, `StringBuilder`, and `std.set` shipped; compound map keys remain).
+5. **Method reference.** There is no single table of string, list and map methods. `sweep` numbers in `VERIFIED_USAGE_NOTES.md` (updated to 331 top-level files: 226 ok / 105 fail at `c45a0ab`) imply a large set of examples that do not compile; the list of which ones is not in the docs.
+6. **Self-hosting status.** `examples/selfhost_lexer.sn` exists, but is only a 10-line `0..9` loop stub (`README.md:209` and `SELF_HOSTING_GAP_ANALYSIS.md` updated to reflect this).
 
 ---
 
@@ -379,10 +346,10 @@ The spec describes things that are not true of the compiler. Each of these misle
 
 These are not missing features. They are places where the language does something a new user will not expect, and each one deserves a line in the quick reference.
 
-1. **String escapes** — `\x1b` does not work (see 1.2).
+1. **String escapes** — `\xHH` (`0x00..=0x7F`) and `\u{XXXX}` now work (shipped in A1; invalid escapes above `0x7F` or surrogates fail at lex time).
 2. **Closures copy their captures** (see 3.1).
 3. **`defer` is function-scoped and runs only if it was executed** (spec §25). A `defer` in a loop runs once per iteration.
-4. **Map keys** must be a single integer-sized value (see 2.6).
+4. **Map keys** must be a single integer-sized value or string (see 2.6).
 5. **Constructors** — the rule for `new X(field: value)` binding both a field and a `create` parameter is written in `VERIFIED_USAGE_NOTES.md` only.
 6. **Composite keys** are rejected in `map`.
 
@@ -392,21 +359,21 @@ These are not missing features. They are places where the language does somethin
 
 | # | Gap | Status | Size |
 |---|---|---|---|
-| 1.1 | Terminal, console, signals, Unicode width | Missing | Large |
+| 1.1 | Terminal, console, signals, Unicode width | **Done (Phase B, macOS-first; Linux fork/iterators open)** | Large |
 | 1.2 | `\x` and `\u` string escapes | **Done (A1)** | Small |
-| 1.3 | C structs, constants | **Done (A3)**; callbacks open | Medium |
+| 1.3 | C structs, constants | **Done (A3)**; closure ABI (`sn_clos_fn`/`env`, A10); bare C fn ptrs & `@variadic` open | Medium |
 | 1.4 | Owned handles | **Done (A4+A11, move-checked + auto-drop)** | Medium |
 | 2.1 | `std.io` formatting, stderr, stdin | Missing | Small |
 | 2.1 | `read_line` without prompt | Missing | Small |
 | 2.2 | Float math, random, bit functions | Partial | Small |
 | 2.3 | Date, calendar, monotonic clock | Partial | Medium |
 | 2.4 | String helpers | Partial | Small |
-| 2.5 | `set<T>` | **Done (A5b)** | Small |
+| 2.5 | `set<T>` | **Done (A5b+A8, generic `Set<T>`)** | Small |
 | 2.6 | Map with two-part and user-defined keys | Partial | Medium |
 | 2.7 | JSON depth | Partial | Medium |
 | 2.8 | HTTP headers and methods, TLS, UDP | Partial | Large |
 | 2.9 | File metadata, delete, temp files, watching | Partial | Small |
-| 2.10 | Live child process, pipes, environment | Partial | Medium |
+| 2.10 | Live child process, pipes, environment | **Live child + pipes Done (B3)**; `setenv`/`cwd` missing | Medium |
 | 3.1 | Mutable closure captures | Partial | Medium |
 | 3.2 | Default methods in contracts | Missing | Medium |
 | 3.4 | Destructuring and nested patterns | Missing | Medium |
@@ -417,26 +384,26 @@ These are not missing features. They are places where the language does somethin
 | 3.10 | Compile-time evaluation | Missing | Large |
 | 4.1 | Error kinds, payload, cause, position | Partial | Medium |
 | 5 | Atomics as a type, task-local storage | Partial | Medium |
-| 6 | Feature flags, doc comments, `snc explain` | Missing | Mixed |
+| 6 | Feature flags, doc comments, `snc explain` | Missing (`snc llm-dump` shipped) | Mixed |
 | 7 | Stale and incorrect docs | Doc gap | Small |
 
 ---
 
 ## Suggested order
 
-An order that front-loads the items which are small and unblock the most.
+An order that front-loads the items which are small and unblock the most (see also `docs/ZEROTH_VERSION_UPGRADE_PLAN.md` for pre-self-hosting prioritization).
 
 | Step | Task | Why first |
 |---|---|---|
-| 1 | `\xHH` and `\u{..}` escapes (1.2) | Small lexer change. Makes ANSI output possible from SNlang. |
-| 2 | `std.io`: `read_line`, `eprint`, number and padding formatting (2.1) | Pure stdlib work, no compiler change. |
+| 1 | `\xHH` and `\u{..}` escapes (1.2) | **Done (A1)** |
+| 2 | `std.io`: `read_line`, `eprint`, number and padding formatting (2.1) | Pure stdlib / runtime helper work. |
 | 3 | Probe every string method and write the method table (2.4, 7.5) | You need to know what exists before adding to it. |
-| 4 | `std.term` with raw mode, size, `is_tty`, key reading (1.1) | Removes most of `term.c`. Needs a signal surface. |
-| 5 | `set<T>` and two-part map keys (2.5, 2.6) | Runtime work that `doshvibe` already needed. |
-| 6 | `std.math`, `std.time` (2.2, 2.3) | Independent of the compiler. Can run alongside steps 4 and 5. |
+| 4 | `std.term` with raw mode, size, `is_tty`, key reading (1.1) | **Done (Phase B, macOS-first)**; Linux struct layouts & grapheme iterator remain. |
+| 5 | `set<T>` (**Done A5b+A8**) and two-part map keys (2.6) | Compound/user-defined map keys still open. |
+| 6 | `std.math`, `std.time` (2.2, 2.3) | Independent of the compiler. Can run alongside step 5. |
 | 7 | Error kinds and payloads (4.1) | Touches the checker; do it once the stdlib above is stable. |
 | 8 | Mutable captures, then contract default methods (3.1, 3.2) | Touch the borrow checker. |
-| 9 | C structs in `extern` (1.3) | Needed for a `termios` binding written in SNlang. |
-| 10 | Fixed-size arrays, operator overloading, compile-time evaluation (3.6, 3.9, 3.10) | Large language changes. Plan these separately. |
+| 9 | C structs in `extern` (1.3) | **Done (A3)**; bare C fn ptrs & `@variadic(n)` (3.12) still open. |
+| 10 | Fixed-size arrays (**Done A6**), operator overloading, compile-time evaluation (3.9, 3.10) | Large language changes. Plan separately. |
 
 **Rule of thumb:** steps 2, 3 and 6 need no compiler change. Steps 1, 4 and 5 need the lexer, the runtime, or both. Steps 7 to 10 change the type checker and should each get a regression test in `compiler/tests/fixes.rs` before the feature lands.

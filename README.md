@@ -206,7 +206,7 @@ Commit `sn.lock.toml` in apps. Registry `index.json` format and recipes: [docs/P
 | **Relocatable Links & Pools** | **Stable** | Self-relative displacements (`link<T, u16>`) and generational handle vaults. |
 | **Bare-Metal & Freestanding Mode** | **Stable (v0.3.1)** | `--freestanding` compilation with zero GC symbols, `runtime_freestanding.c`, and `[E-NO-GC-IN-FREESTANDING]`. |
 | **Language Server Protocol (LSP)** | **Scaffold** | Diagnostics with line/col ranges and structured document symbols. |
-| **Self-Hosting Compiler** | **Roadmap** | Self-hosted lexer complete; AST and code generation in development. |
+| **Self-Hosting Compiler** | **Roadmap** | Minimal loop stub exists (`examples/selfhost_lexer.sn`); production lexer, parser, checker, and codegen in SNlang not yet started (see [ZEROTH_VERSION_UPGRADE_PLAN.md](docs/ZEROTH_VERSION_UPGRADE_PLAN.md)). |
 
 ---
 
@@ -220,4 +220,7 @@ Commit `sn.lock.toml` in apps. Registry `index.json` format and recipes: [docs/P
 | [**docs/RFC_BAREMETAL_KERNEL_MASTER_SPEC.md**](docs/RFC_BAREMETAL_KERNEL_MASTER_SPEC.md) | **Bare-Metal Kernel RFC** — Freestanding runtime, MMIO registers, and IRQ static safety |
 | [**docs/PACKAGES.md**](docs/PACKAGES.md) | **Package Management** — `sn.toml` manifest, dependencies, lockfiles, and publishing |
 | [**docs/HTTP.md**](docs/HTTP.md) | **Networking & Services** — HTTP client, configuration, and TLS verification |
+| [**docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md**](docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md) | **Compile & Build Speed Architecture** — Bottleneck profile, RTO `.rto`, early cache pre-check, module ABI cutoff, and Cargo profile tuning |
+| [**docs/ZEROTH_VERSION_UPGRADE_PLAN.md**](docs/ZEROTH_VERSION_UPGRADE_PLAN.md) | **Zeroth Version (`0.3.x`) Upgrade Plan** — Soundness fixes, proof kernel, security hardening, runtime diet, and pre-self-hosting checklist |
+| [**docs/IMPLEMENTATION_HANDOFF.md**](docs/IMPLEMENTATION_HANDOFF.md) | **Implementation Handoff & Execution Ledger** — Live resume pointer, ordered slice checklists (`S0–S5`, `Track 0–5`), and quota-handoff rules |
 | [**SNLANG_SPEC.md**](SNLANG_SPEC.md) | **Formal Language Specification** — Authoritative formal grammar (EBNF), type system, operational semantics, and runtime ABI |
