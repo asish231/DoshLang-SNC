@@ -144,7 +144,12 @@ Legend: `[ ]` Pending · `[~]` In Progress · `[x]` Done & Verified · `[!]` Blo
 
 ### Stage C — Strict Proof Kernel (`Track 2`), Runtime Diet & Language Gaps (`Track 4`)
 
-- [ ] **Track 2 (Proof Kernel `P2–P6` per [`FINAL_BRIEF_V2.md`](../approch/rattle_lab/FINAL_BRIEF_V2.md)):**
+- [x] **Track 2 P2 — COMPLETE** (merged to main through `953bc45`; see `.persistent-code/p2/REPORT.md` + `EVIDENCE.md`):
+  - The strict proof kernel core cut: certificate emitters (SiteSolver.retained_edges with EdgeKind provenance at every capture point, per-site traced zones through the join), the closure-free kernel `cert.rs` (~2.3k lines, ungated — pure math + SHA-256), `snc verify <entry.sn>` (re-parse + front half + store read + re-derivation + kernel), `snc --certify` (kernel between check and content-GET, .deps bypass, exit 1 on E1206), the content-keyed proof store (`sn.proof.toml` with SHA-256 OIDs, stable_since, canonical sort, atomic writes, byte-identical double builds), the planted-bug rig (M3 join max→min caught via witness-cover, M1 implies→true caught ×3, both fail-provable), the fuzz oracle (traced closure ≡ brute-force + witness completeness + sum soundness + cycle validity).
+  - 3 adversarial design review rounds + 1 implementation review: 7 + 4 + 2 blockers all caught and fixed. The 2 implementation blockers were both soundness holes (BLK-1: vacuous/fallback arms accepted forged refutations on zero checkable evidence — now fail closed; BLK-2: snc verify used the store's own count for the cross-check — now uses the fresh re-run's).
+  - Gates: cargo test **346/346** (332 + 14 new, zero existing weakened), zero warnings, wasm32 lib green, build.sh green, wasm_web 2/2, S3/S4 speed gates hold (llm-dump 27ms, hello warm 3ms). Kernel benchmark: snc verify 2.5-2.7ms for 17 certs (well under the 5µs/obligation check-step budget).
+  - P3/P5-P7 remain (see REPORT.md).
+ `P2–P6` per [`FINAL_BRIEF_V2.md`](../approch/rattle_lab/FINAL_BRIEF_V2.md)):**
   - `P2`: Strict offline cert checker + DBM witness/negative-cycle emitters + `snc verify` + SHA-256 proof store (`sn.proof.toml`, `stable_since`) + in-tree fuzz oracle (`dbm.rs:246`) & planted-bug corpus CI gate (`M3` join mutation `0/9 -> 9/9`).
   - `P3`: Obligation DAG + frame rule + content-addressed proof cache (`recheck-on-hit`, `<=5 us/obligation`).
   - `P5–P6`: Witness engine + T1 Octagon + T2 Sign/corner redeemer + T3 Fold tier (`100%` measured atom coverage) + Ratchet gate (`E0712`).
