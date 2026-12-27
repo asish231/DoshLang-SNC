@@ -44,20 +44,152 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Identity of the clang binary: the name plus the resolved path's
-/// size/mtime when available, so toolchain upgrades invalidate the cache.
+/// Identity of the clang binary, in two halves with very different costs
+/// (THREAT_MODEL §7.3: toolchain substitution / upgrades via PATH).
+///
+/// **Cheap half — computed in-process on every call:** the name, the
+/// resolved absolute path, and the resolved binary's size/mtime. A `PATH`
+/// walk and a `stat`; this is all a warm compile ever pays.
+///
+/// **Expensive half — fetched once per toolchain and persisted:** the
+/// first line of `clang --version` and, on macOS, `xcrun
+/// --show-sdk-version` (SDK identity — an Xcode upgrade must invalidate
+/// `.rto`/`.deps` cache entries even when the clang binary's size/mtime
+/// are unchanged).
+///
+/// `clang_id` is called on EVERY compile (`fingerprint`, `pre_fingerprint`,
+/// `runtime_fingerprint`), and the `.deps` warm-rebuild gate is <10 ms —
+/// while one `clang --version` subprocess costs 30–60 ms and `xcrun
+/// --show-sdk-version` can cost seconds (or fail slowly on a broken
+/// CommandLineTools install). So the expensive half never runs inline on a
+/// warm build: the cheap metadata is the probe KEY. The version/SDK pair
+/// is persisted as a probe file in the cache dir —
+/// `clang-id-<fnv of the cheap identity>.probe`, holding
+/// `<version first line>\n<sdk version or empty>` — exactly the
+/// persisted-probe pattern of driver.rs's `clang-opaque-<fnv>.probe`, and
+/// memoized in-process like that probe too. Cold miss: run the subprocesses
+/// once, `put_probe`, memoize. Warm hit: read the file, never subprocess.
+/// `SNC_CACHE=0` skips the persisted probe entirely (no read, no write)
+/// and probes inline once per process.
 pub fn clang_id(clang: &str) -> String {
+    let (cheap, resolved) = clang_cheap_id(clang);
+    let (ver, sdk) = clang_version_and_sdk(clang, &cheap, resolved.as_deref());
+    format!("{cheap};ver={ver};sdk={sdk}")
+}
+
+/// The cheap, purely in-process half of [`clang_id`]: the name, the
+/// resolved absolute path and the resolved binary's size/mtime. This
+/// string is the persisted probe's key — and the only thing a warm
+/// compile has to compute.
+fn clang_cheap_id(clang: &str) -> (String, Option<PathBuf>) {
+    let p = Path::new(clang);
+    let (resolved, meta) = if p.components().count() > 1 {
+        let meta = std::fs::metadata(p).ok();
+        (meta.is_some().then(|| p.to_path_buf()), meta)
+    } else {
+        match which(clang) {
+            Some(abs) => {
+                let meta = std::fs::metadata(&abs).ok();
+                (Some(abs), meta)
+            }
+            None => (None, None),
+        }
+    };
     let mut id = String::from("clang=");
     id.push_str(clang);
-    let meta = if Path::new(clang).components().count() > 1 {
-        std::fs::metadata(clang).ok()
-    } else {
-        which(clang).and_then(|p| std::fs::metadata(p).ok())
-    };
-    if let Some(m) = meta {
+    if let Some(r) = &resolved {
+        id.push_str(&format!(";path={}", r.display()));
+    }
+    if let Some(m) = &meta {
         id.push_str(&format!(";len={};mtime={:?}", m.len(), m.modified().ok()));
     }
-    id
+    (id, resolved)
+}
+
+/// Probe file name for a cheap identity: `clang-id-<fnv>.probe`.
+fn clang_id_probe_name(cheap: &str) -> String {
+    format!("clang-id-{}.probe", id_hash(cheap))
+}
+
+/// The expensive half of [`clang_id`]: `clang --version`'s first line and,
+/// on macOS, the SDK version. Served from the in-process memo, else the
+/// persisted probe file, else one inline subprocess probe — persisted
+/// unless `SNC_CACHE=0`. Never a subprocess on a memo or probe-file hit.
+fn clang_version_and_sdk(clang: &str, cheap: &str, resolved: Option<&Path>) -> (String, String) {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (String, String)>>,
+    > = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(m) = memo.lock() {
+        if let Some(hit) = m.get(cheap) {
+            return hit.clone();
+        }
+    }
+    let persist = cache_enabled();
+    let probe_name = clang_id_probe_name(cheap);
+    if persist {
+        if let Ok(txt) = std::fs::read_to_string(cache_dir().join(&probe_name)) {
+            // A well-formed probe is exactly `<version>\n<sdk>` — anything
+            // without the newline is garbage (tampering; `write_atomic`
+            // cannot leave a truncated write), so re-probe rather than
+            // trust it.
+            if let Some((v, s)) = txt.split_once('\n') {
+                let hit = (v.trim().to_string(), s.trim().to_string());
+                if let Ok(mut m) = memo.lock() {
+                    m.insert(cheap.to_string(), hit.clone());
+                }
+                return hit;
+            }
+        }
+    }
+    // Miss: pay the subprocesses once. The version verdict decides whether
+    // the SDK probe is worth its cost — a clang that cannot even answer
+    // `--version` will never link a build, while a failing `xcrun` can take
+    // seconds to say so.
+    let exe = resolved
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| clang.to_string());
+    let ver = first_output_line(&exe, &["--version"]);
+    let sdk = if ver.is_empty() {
+        String::new()
+    } else {
+        macos_sdk_version()
+    };
+    if let Ok(mut m) = memo.lock() {
+        m.insert(cheap.to_string(), (ver.clone(), sdk.clone()));
+    }
+    if persist {
+        put_probe(&probe_name, format!("{ver}\n{sdk}").as_bytes());
+    }
+    (ver, sdk)
+}
+
+/// First line of `<exe> <args...>` stdout, trimmed; empty on any failure.
+fn first_output_line(exe: &str, args: &[&str]) -> String {
+    match std::process::Command::new(exe).args(args).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// macOS SDK identity: Xcode/SDK upgrades must invalidate cached runtime
+/// objects even when the clang binary is untouched. Empty when `xcrun`
+/// cannot answer (e.g. CommandLineTools without the macOS SDK) — recorded
+/// deterministically in the probe.
+#[cfg(target_os = "macos")]
+fn macos_sdk_version() -> String {
+    first_output_line("xcrun", &["--show-sdk-version"])
+}
+
+/// Not macOS: no SDK identity to record (the probe's second line is empty).
+#[cfg(not(target_os = "macos"))]
+fn macos_sdk_version() -> String {
+    String::new()
 }
 
 /// Identity of the running compiler binary, so codegen changes invalidate
@@ -78,7 +210,8 @@ pub fn compiler_id() -> String {
 ///
 /// * `runtime_bytes` — already distinguishes `runtime.c` from
 ///   `runtime_freestanding.c`, and covers snc-side edits to the runtime;
-/// * `clang_id` — toolchain identity (resolved path + size/mtime);
+/// * `clang_id` — toolchain identity (resolved path + size/mtime + the
+///   persisted version/SDK probe);
 /// * `triple` — pass a key that also encodes whether `--target` was
 ///   explicit (`host:<triple>` vs the bare triple), because the flag
 ///   changes the object;
@@ -484,6 +617,10 @@ mod tests {
     /// the cap.
     #[test]
     fn rto_put_is_thread_safe_under_parallel_writers() {
+        // clang_id now also consults the cache env (the persisted version
+        // probe), so every env-flapping test in this module — this one
+        // included — serializes on the same lock.
+        let _env = CLANG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("snc_rto_race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -517,6 +654,179 @@ mod tests {
         }
         std::env::remove_var("SNC_CACHE_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Track 3 (THREAT_MODEL §7.3): clang identity = cheap metadata +
+    // a persisted version/SDK probe — never a subprocess on the hot path.
+
+    /// The cache env is process-global and the default harness runs the
+    /// tests in parallel; every test that flips it serializes here.
+    static CLANG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// This machine's real clang, resolved the way `clang_id` resolves it.
+    /// The absolute-path spelling is a different memo key than the bare
+    /// "clang" one, so a test can own its memo/probe entry.
+    fn real_clang_abs() -> String {
+        which("clang")
+            .expect("clang on PATH — the suite links every binary with it")
+            .display()
+            .to_string()
+    }
+
+    /// A private cache dir for one test (call under CLANG_ENV_LOCK).
+    fn fresh_cache_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("snc-clangid-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("SNC_CACHE_DIR", &dir);
+        dir
+    }
+
+    /// Restore the ambient cache env and remove the test dir.
+    fn drop_cache_dir(dir: &std::path::Path) {
+        std::env::remove_var("SNC_CACHE_DIR");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The identity must embed the REAL `clang --version` first line: a
+    /// toolchain upgrade that somehow kept size/mtime identical must still
+    /// change every fingerprint that folds `clang_id` in.
+    #[test]
+    fn clang_id_embeds_the_real_clang_version() {
+        let exe = real_clang_abs();
+        let id = clang_id(&exe);
+        let out = std::process::Command::new(&exe)
+            .arg("--version")
+            .output()
+            .expect("run clang --version");
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let first = txt.lines().next().unwrap_or("").trim();
+        assert!(
+            id.contains(first),
+            "clang_id must embed the real version text {first:?}, got: {id}"
+        );
+        assert!(
+            id.contains(";ver=") && id.contains(";sdk="),
+            "the expensive half of the identity is present: {id}"
+        );
+    }
+
+    /// First (cold) call: run the subprocesses once and persist
+    /// `clang-id-<fnv of the cheap identity>.probe` holding exactly
+    /// `<version first line>\n<sdk version or empty>`.
+    #[test]
+    #[cfg(unix)]
+    fn clang_id_persists_the_probe_on_the_first_call() {
+        let _env = CLANG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = fresh_cache_dir("probe");
+        // A fresh spelling of the real clang that still EXECUTES as clang:
+        // /usr/bin/clang is the xcode-select shim, which dispatches by
+        // argv[0] basename (a symlink named anything else exits 72), so
+        // the link must be called "clang" — its directory keeps the
+        // memo/probe key unique to this test.
+        let link = dir.join("clang");
+        std::os::unix::fs::symlink(real_clang_abs(), &link).unwrap();
+        let alias = link.display().to_string();
+        let cheap = clang_cheap_id(&alias).0;
+        let id = clang_id(&alias);
+        let probe = dir.join(clang_id_probe_name(&cheap));
+        let txt = std::fs::read_to_string(&probe)
+            .expect("the probe file must exist after the first call");
+        drop_cache_dir(&dir);
+        assert_eq!(
+            txt.matches('\n').count(),
+            1,
+            "the probe is exactly '<version>\\n<sdk>': {txt:?}"
+        );
+        let ver = txt.split('\n').next().unwrap_or("").trim();
+        assert!(
+            !ver.is_empty(),
+            "the probe carries the version line: {txt:?}"
+        );
+        assert!(
+            id.contains(ver),
+            "the identity embeds the probed version: {id}"
+        );
+    }
+
+    /// The second call must be byte-identical AND served from the
+    /// in-process memo, not the probe file: a file forged between the two
+    /// calls must not leak into the identity.
+    #[test]
+    fn clang_id_second_call_hits_the_memo_not_the_probe_file() {
+        let _env = CLANG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = fresh_cache_dir("memo");
+        // A clang that does not exist: the inline probe fails fast, the
+        // empty verdict is memoized and persisted, and only the memo can
+        // answer once the file is forged.
+        let name = format!("snc-clang-memo-{}", std::process::id());
+        let first = clang_id(&name);
+        let probe = dir.join(clang_id_probe_name(&clang_cheap_id(&name).0));
+        assert_eq!(
+            std::fs::read_to_string(&probe).expect("the failed probe is persisted"),
+            "\n",
+            "the failed probe is persisted as '<empty version>\\n<empty sdk>'"
+        );
+        std::fs::write(&probe, b"FORGED-VERSION\nFORGED-SDK").unwrap();
+        let second = clang_id(&name);
+        drop_cache_dir(&dir);
+        assert_eq!(
+            first, second,
+            "the second call must be the identical, memoized string"
+        );
+        assert!(
+            !second.contains("FORGED-VERSION") && !second.contains("FORGED-SDK"),
+            "a forged probe file must not leak into the identity: {second}"
+        );
+    }
+
+    /// A pre-seeded probe file answers WITHOUT any subprocess: the seeded
+    /// version/SDK text must appear in the identity verbatim (this probe's
+    /// clang name does not even exist — a subprocess would have produced
+    /// the empty verdict instead).
+    #[test]
+    fn clang_id_uses_a_preseeded_probe_verbatim() {
+        let _env = CLANG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = fresh_cache_dir("seed");
+        let name = format!("snc-clang-seeded-{}", std::process::id());
+        let probe = dir.join(clang_id_probe_name(&clang_cheap_id(&name).0));
+        std::fs::write(&probe, b"PRESEEDED-VERSION-9c4\nPRESEEDED-SDK-77").unwrap();
+        let id = clang_id(&name);
+        drop_cache_dir(&dir);
+        assert!(
+            id.contains("ver=PRESEEDED-VERSION-9c4") && id.contains("sdk=PRESEEDED-SDK-77"),
+            "the seeded probe must be used verbatim, no subprocess: {id}"
+        );
+    }
+
+    /// `SNC_CACHE=0` must skip the persisted probe entirely: a seeded file
+    /// is not consulted (the inline probe runs instead) and nothing is
+    /// written back.
+    #[test]
+    fn clang_id_with_cache_disabled_probes_inline_without_persistence() {
+        let _env = CLANG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = fresh_cache_dir("nocache");
+        let name = format!("snc-clang-nocache-{}", std::process::id());
+        let probe = dir.join(clang_id_probe_name(&clang_cheap_id(&name).0));
+        std::fs::write(&probe, b"IGNORED-SEED\nIGNORED").unwrap();
+        std::env::set_var("SNC_CACHE", "0");
+        let id = clang_id(&name);
+        std::env::remove_var("SNC_CACHE");
+        // Memoized: still no subprocess, still no file touched.
+        let again = clang_id(&name);
+        let seed = std::fs::read(&probe).ok();
+        drop_cache_dir(&dir);
+        assert!(
+            !id.contains("IGNORED-SEED") && !again.contains("IGNORED-SEED"),
+            "SNC_CACHE=0 must not consult the persisted probe: {id}"
+        );
+        assert_eq!(
+            seed.as_deref(),
+            Some(b"IGNORED-SEED\nIGNORED".as_slice()),
+            "SNC_CACHE=0 must not write probes"
+        );
+        assert_eq!(id, again);
     }
 
     fn rt(bytes: &[u8], triple: &str, opt: &str, cov: bool, g: bool, fs: bool, pt: bool) -> String {
