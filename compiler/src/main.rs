@@ -148,6 +148,10 @@ enum PkgCmd {
         /// Semver-ish version for registry/std deps (default 0.1.0 / 0.2.0)
         #[arg(long)]
         version: Option<String>,
+        /// Disable TLS verification for this registry fetch (dangerous: only
+        /// for registries you control, e.g. a self-signed test registry)
+        #[arg(long)]
+        insecure: bool,
     },
     /// Compile main.sn / src/main.sn using package resolution (refreshes lockfile)
     Build {
@@ -159,6 +163,10 @@ enum PkgCmd {
         opt: String,
         #[arg(long, default_value = "clang")]
         clang: String,
+        /// Disable TLS verification when this build fetches missing registry
+        /// dependencies (dangerous: only for registries you control)
+        #[arg(long)]
+        insecure: bool,
     },
     /// Show sn.toml name, version, and deps
     List,
@@ -432,12 +440,14 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
             path,
             registry,
             version,
+            insecure,
         } => pkg::cmd_add(
             &cwd,
             &name,
             path.as_deref(),
             registry.as_deref(),
             version.as_deref(),
+            insecure,
         ),
         PkgCmd::List => pkg::cmd_list(&cwd),
         PkgCmd::Publish { output } => pkg::cmd_publish(&cwd, output.as_deref()),
@@ -446,14 +456,24 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
             emit_llvm,
             opt,
             clang,
+            insecure,
         } => {
-            let (root, _m) = pkg::cmd_build_prepare(&cwd).unwrap_or_else(|_| {
-                let m = pkg::find_manifest(&cwd)
-                    .and_then(|p| pkg::load_manifest(&p).ok())
-                    .unwrap_or_default();
-                let _ = pkg::write_lockfile(&cwd, &m);
-                (cwd.clone(), m)
-            });
+            // Only the no-manifest case falls back to a bare compile; a
+            // failure while preparing (e.g. a registry fetch whose sha256
+            // mismatched, or an unsafe archive listing) must abort the
+            // build loudly instead of being swallowed.
+            let (root, _m) = match pkg::cmd_build_prepare(&cwd, insecure) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    if pkg::find_manifest(&cwd).is_none() {
+                        let m = pkg::Manifest::default();
+                        let _ = pkg::write_lockfile(&cwd, &m);
+                        (cwd.clone(), m)
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
             let input = pkg::default_build_input(&root)?;
             let opts = CompileOptions {
                 input,

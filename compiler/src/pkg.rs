@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -446,6 +447,7 @@ pub fn cmd_add(
     path: Option<&Path>,
     registry: Option<&str>,
     version: Option<&str>,
+    insecure: bool,
 ) -> Result<String, String> {
     let man_path = find_manifest(dir).unwrap_or_else(|| dir.join("sn.toml"));
     let root = man_path
@@ -472,7 +474,7 @@ pub fn cmd_add(
     let spec = if let Some(reg) = registry {
         let dest = root.join("packages").join(name);
         let ver = version.unwrap_or("0.1.0");
-        let resolved = fetch_registry_package(reg, name, ver, &dest)?;
+        let resolved = fetch_registry_package(reg, name, ver, &dest, insecure)?;
         DepSpec::Registry {
             url: reg.to_string(),
             version: resolved,
@@ -519,24 +521,230 @@ pub fn cmd_add(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Supply-chain hardening (THREAT_MODEL.md §5 "Supply chain (registry mode)"
+// and §7.2). Registry fetches used to download a .tar.gz with no checksum and
+// extract it sight-unseen, while SN_HTTP_INSECURE=1 silently turned TLS
+// verification off — a MITM code-execution path into every downstream build.
+// The helpers below are pure so the guards are unit-testable; the network
+// path itself shells out to curl/tar exactly as before, but now verifies.
+// ---------------------------------------------------------------------------
+
+/// Lowercase-hex SHA-256 of `bytes` (the digest format index.json carries).
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Verify downloaded archive bytes against the registry-declared digest.
+/// Refuses on a malformed digest or a mismatch, naming both digests so the
+/// operator can see whether the bytes or the index are wrong.
+fn verify_package_digest(bytes: &[u8], expected: &str) -> Result<(), String> {
+    let expected = expected.trim().to_ascii_lowercase();
+    let expected = expected.strip_prefix("sha256:").unwrap_or(&expected);
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "registry index.json declares an invalid sha256 digest ({expected:?}); \
+             expected 64 hex characters — refusing unverified archive"
+        ));
+    }
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(format!(
+            "sha256 mismatch for downloaded package archive: registry index.json \
+             says {expected}, but the downloaded bytes hash to {actual} — the archive \
+             is tampered or the index is stale; refusing to extract"
+        ));
+    }
+    Ok(())
+}
+
+/// True for paths that name a location outside any directory: absolute
+/// POSIX (`/x`) or Windows (`\x`) paths, and Windows drive letters
+/// (`C:/evil`, `C:\evil`).
+fn path_is_absolute(p: &str) -> bool {
+    p.starts_with('/')
+        || p.starts_with('\\')
+        || (p.len() >= 2 && p.as_bytes()[1] == b':' && p.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// True when a tar member name would extract outside the destination:
+/// an absolute path or any `..` path segment (checked across both
+/// separators).
+fn tar_member_name_escapes(name: &str) -> bool {
+    path_is_absolute(name) || name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// True when a symlink member `member -> target` points outside the
+/// extraction root once followed: an absolute target, or a relative target
+/// with more `..` segments than the member's directory depth. (A `..` in a
+/// *target* is legitimate while it stays inside the archive — only member
+/// *names* refuse `..` outright.)
+fn symlink_target_escapes(member: &str, target: &str) -> bool {
+    let target = target.trim();
+    if path_is_absolute(target) {
+        return true;
+    }
+    let mut depth: Vec<&str> = member.rsplit(['/', '\\']).skip(1).collect();
+    depth.reverse(); // path segments of the member's directory, in order
+    for seg in target.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth.pop().is_none() {
+                    return true; // popped past the destination root
+                }
+            }
+            _ => depth.push(seg),
+        }
+    }
+    false
+}
+
+/// Pure validator over a normalized tar listing: each entry is a member
+/// name, or `name -> target` when the member is a symlink. Ok(()) means
+/// every member extracts inside the destination directory; Err names the
+/// first offending member. This is the path-traversal guard run before
+/// `tar -xzf`.
+fn archive_members_safe(listing: &[String]) -> Result<(), String> {
+    for entry in listing {
+        if let Some((name, target)) = entry.split_once(" -> ") {
+            if tar_member_name_escapes(name) {
+                return Err(format!(
+                    "archive member {name:?} is an absolute path or contains a '..' \
+                     segment — refusing to extract"
+                ));
+            }
+            if symlink_target_escapes(name, target) {
+                return Err(format!(
+                    "archive member {name:?} is a symlink to {target:?}, which escapes \
+                     the destination directory — refusing to extract"
+                ));
+            }
+        } else if tar_member_name_escapes(entry) {
+            return Err(format!(
+                "archive member {entry:?} is an absolute path or contains a '..' \
+                 segment — refusing to extract"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// List the archive for [`archive_members_safe`]: exact member names from
+/// `tar -tzf`, zipped with the `tar -tvzf` verbose listing to pick up symlink
+/// targets (`name -> target`). Any disagreement between the two listings
+/// refuses extraction — the guard must fail closed, not open.
+fn tar_listing(archive: &Path) -> Result<Vec<String>, String> {
+    let run_tar = |args: [&str; 2]| -> Result<Vec<String>, String> {
+        let out = Command::new("tar")
+            .args(args)
+            .output()
+            .map_err(|e| format!("tar {} failed: {e}", args[0]))?;
+        if !out.status.success() {
+            return Err(format!(
+                "cannot list archive {}: {}",
+                archive.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.to_string())
+            .collect())
+    };
+    let names = run_tar(["-tzf", archive.to_str().unwrap_or_default()])?;
+    let verbose = run_tar(["-tvzf", archive.to_str().unwrap_or_default()])?;
+    if names.len() != verbose.len() {
+        return Err(format!(
+            "cannot verify archive {}: tar -tzf listed {} members but tar -tvzf \
+             listed {} — refusing to extract",
+            archive.display(),
+            names.len(),
+            verbose.len()
+        ));
+    }
+    let mut listing = Vec::with_capacity(names.len());
+    for (name, verb) in names.iter().zip(&verbose) {
+        match verb.split_once(" -> ") {
+            Some((meta, target)) => {
+                // The member name must terminate the verbose entry's metadata
+                // prefix; otherwise the correlation is unproven — refuse.
+                if !meta.ends_with(name.as_str()) {
+                    return Err(format!(
+                        "cannot verify archive member {name:?} against tar's verbose \
+                         listing — refusing to extract"
+                    ));
+                }
+                listing.push(format!("{name} -> {target}"));
+            }
+            None => listing.push(name.clone()),
+        }
+    }
+    Ok(listing)
+}
+
 fn fetch_registry_package(
     registry: &str,
     name: &str,
     want_version: &str,
     dest: &Path,
+    insecure: bool,
 ) -> Result<String, String> {
+    if insecure {
+        eprintln!(
+            "WARNING: --insecure disables TLS verification; do not use with \
+             registries you do not control"
+        );
+    }
     if dest.exists() {
         fs::remove_dir_all(dest).map_err(|e| format!("cannot clear {}: {e}", dest.display()))?;
     }
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let index_url = format!("{}/index.json", registry.trim_end_matches('/'));
-    let index = http_get_text(&index_url)?;
-    let (url, version) = resolve_registry_entry(&index, registry, name, want_version)?;
+    let index = http_get_text(&index_url, insecure)?;
+    let (url, version, digest) = resolve_registry_entry(&index, registry, name, want_version)?;
     let archive = dest
         .parent()
         .unwrap_or(dest)
         .join(format!("{name}-{version}.tar.gz"));
-    http_download(&url, &archive)?;
+    http_download(&url, &archive, insecure)?;
+    // Supply-chain guard 1: verify the downloaded bytes against the digest
+    // the registry declared in index.json before doing anything with them.
+    let refuse = |msg: String| -> Result<String, String> {
+        let _ = fs::remove_file(&archive);
+        let _ = fs::remove_dir_all(dest);
+        Err(msg)
+    };
+    let bytes = match fs::read(&archive) {
+        Ok(b) => b,
+        Err(e) => {
+            return refuse(format!(
+                "cannot read downloaded archive {}: {e}",
+                archive.display()
+            ))
+        }
+    };
+    if let Err(msg) = verify_package_digest(&bytes, &digest) {
+        return refuse(msg);
+    }
+    // Supply-chain guard 2: refuse to extract archives whose members would
+    // write outside dest (absolute paths, `..` segments, escaping symlinks).
+    let listing = match tar_listing(&archive) {
+        Ok(l) => l,
+        Err(e) => return refuse(format!("refusing to extract package '{name}': {e}")),
+    };
+    if let Err(msg) = archive_members_safe(&listing) {
+        return refuse(format!(
+            "refusing to extract package '{name}' from {url}: {msg}"
+        ));
+    }
     let status = Command::new("tar")
         .args([
             "-xzf",
@@ -598,24 +806,28 @@ fn flatten_single_dir(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve `name` against the registry index. Returns the archive URL, the
+/// version, and the **required** sha256 digest the downloaded bytes must
+/// match. Both a missing index entry and a missing digest refuse the fetch:
+/// an unverified download is a MITM code-execution path (THREAT_MODEL.md §5).
+/// This is an intentional breaking change for registries — every index.json
+/// entry must now carry a "sha256" field.
 fn resolve_registry_entry(
     index: &str,
     registry: &str,
     name: &str,
     want_version: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let tarball_key = format!("\"{name}\"");
     if !index.contains(&tarball_key) {
-        return Ok((
-            format!(
-                "{}/packages/{name}-{want_version}.tar.gz",
-                registry.trim_end_matches('/')
-            ),
-            want_version.to_string(),
+        return Err(format!(
+            "registry index.json has no entry for package '{name}' (with its sha256 \
+             digest) — refusing unverified fetch"
         ));
     }
     let snippet = index.split(&tarball_key).nth(1).unwrap_or("");
-    let version = extract_json_string_field(snippet, "version").unwrap_or_else(|| want_version.into());
+    let version =
+        extract_json_string_field(snippet, "version").unwrap_or_else(|| want_version.into());
     let url = extract_json_string_field(snippet, "url")
         .or_else(|| extract_json_string_field(snippet, "tarball"))
         .unwrap_or_else(|| {
@@ -624,6 +836,13 @@ fn resolve_registry_entry(
                 registry.trim_end_matches('/')
             )
         });
+    let Some(digest) = extract_json_string_field(snippet, "sha256") else {
+        return Err(format!(
+            "registry index.json entry for '{name}' is missing the required \"sha256\" \
+             digest — refusing unverified download of {url} (registries must list \
+             every package with a sha256; this is an intentional format change)"
+        ));
+    };
     if want_version != "*"
         && want_version != "latest"
         && version != want_version
@@ -633,7 +852,7 @@ fn resolve_registry_entry(
         // when URL explicitly pinned differently — soft accept listed version.
         let _ = want_version;
     }
-    Ok((url, version))
+    Ok((url, version, digest))
 }
 
 /// Very small semver-ish check: exact match, or `^1.2` / `~1.2.3` / `>=1.0.0` prefixes.
@@ -680,23 +899,20 @@ fn semver_cmp(a: &str, b: &str) -> i32 {
     0
 }
 
-fn curl_insecure() -> bool {
-    matches!(
-        std::env::var("SN_HTTP_INSECURE").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
-    )
-}
-
-fn curl_base_args() -> Vec<String> {
+// TLS verification is on by default and can only be disabled by the explicit
+// `--insecure` CLI flag threaded down here — the old SN_HTTP_INSECURE env
+// var silently weakened every fetch and is no longer read (THREAT_MODEL.md
+// §7.2: refuse env-triggered TLS-off outside an explicit flag).
+fn curl_base_args(insecure: bool) -> Vec<String> {
     let mut args = vec!["-sS".into(), "-L".into()];
-    if curl_insecure() {
+    if insecure {
         args.push("-k".into());
     }
     args
 }
 
-fn http_get_text(url: &str) -> Result<String, String> {
-    let mut args = curl_base_args();
+fn http_get_text(url: &str, insecure: bool) -> Result<String, String> {
+    let mut args = curl_base_args(insecure);
     args.push(url.to_string());
     let out = Command::new("curl")
         .args(&args)
@@ -711,8 +927,8 @@ fn http_get_text(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into())
 }
 
-fn http_download(url: &str, dest: &Path) -> Result<(), String> {
-    let mut args = curl_base_args();
+fn http_download(url: &str, dest: &Path, insecure: bool) -> Result<(), String> {
+    let mut args = curl_base_args(insecure);
     args.push("-o".into());
     args.push(dest.to_str().unwrap().into());
     args.push(url.to_string());
@@ -772,7 +988,7 @@ pub fn cmd_list(dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn cmd_build_prepare(dir: &Path) -> Result<(PathBuf, Manifest), String> {
+pub fn cmd_build_prepare(dir: &Path, insecure: bool) -> Result<(PathBuf, Manifest), String> {
     let man_path = find_manifest(dir).ok_or_else(|| "no sn.toml found".to_string())?;
     let root = man_path
         .parent()
@@ -784,7 +1000,7 @@ pub fn cmd_build_prepare(dir: &Path) -> Result<(PathBuf, Manifest), String> {
         if let DepSpec::Registry { url, version } = spec {
             let dest = root.join("packages").join(name);
             if !dest.exists() {
-                fetch_registry_package(url, name, version, &dest)?;
+                fetch_registry_package(url, name, version, &dest, insecure)?;
             }
         }
     }
@@ -849,11 +1065,21 @@ pub fn cmd_publish(dir: &Path, out_dir: Option<&Path>) -> Result<String, String>
         return Err(format!("tar failed creating {}", archive.display()));
     }
     let _ = write_lockfile(&root, &m);
+    // Registries must now list a sha256 per package (fetch refuses without
+    // it), so print the digest of the archive we just created.
+    let digest = fs::read(&archive)
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|e| format!("cannot read {} to hash it: {e}", archive.display()))?;
     Ok(format!(
-        "published {} -> {}\nServe with a static host: put this file at packages/{} and list it in index.json (see docs/PACKAGES.md)",
+        "published {} -> {}\narchive sha256: {digest}\nList this digest as the \
+         \"sha256\" field for {name} in index.json — snc refuses to install \
+         archives whose digest is missing or mismatched.\nServe with a static \
+         host: put this file at packages/{} and list it in index.json (see \
+         docs/PACKAGES.md)",
         m.name,
         archive.display(),
-        archive_name
+        archive_name,
+        name = m.name
     ))
 }
 
@@ -955,5 +1181,136 @@ foo = { registry = "https://example.com/sn", version = "1.2.3" }
             }
             _ => panic!("expected registry dep"),
         }
+    }
+
+    // ---- Supply-chain hardening (THREAT_MODEL.md §5/§7.2) ----
+
+    /// FIPS 180-4 test vectors, hard-coded so the digest helper is checked
+    /// against the standard rather than against itself.
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn sha256_matches_fips_vectors() {
+        assert_eq!(sha256_hex(b"abc"), ABC_SHA256);
+        assert_eq!(sha256_hex(b""), EMPTY_SHA256);
+    }
+
+    #[test]
+    fn digest_verify_accepts_correct_digest() {
+        assert!(verify_package_digest(b"abc", ABC_SHA256).is_ok());
+        // Tolerated formatting: whitespace, uppercase hex, `sha256:` prefix.
+        assert!(verify_package_digest(b"abc", &format!("  {ABC_SHA256}  ")).is_ok());
+        assert!(verify_package_digest(b"abc", &ABC_SHA256.to_uppercase()).is_ok());
+        assert!(verify_package_digest(b"abc", &format!("sha256:{ABC_SHA256}")).is_ok());
+    }
+
+    #[test]
+    fn digest_verify_refuses_tampered_bytes() {
+        // One flipped byte must fail, and the error must name BOTH digests.
+        let err = verify_package_digest(b"abd", ABC_SHA256).unwrap_err();
+        assert!(
+            err.contains(ABC_SHA256),
+            "must name the registry digest: {err}"
+        );
+        assert!(
+            err.contains(&sha256_hex(b"abd")),
+            "must name the computed digest: {err}"
+        );
+        // Non-empty content that is not what the index declared:
+        assert!(verify_package_digest(b"evil payload", ABC_SHA256).is_err());
+    }
+
+    #[test]
+    fn digest_verify_refuses_invalid_digest_format() {
+        assert!(verify_package_digest(b"abc", "").is_err());
+        assert!(verify_package_digest(b"abc", "not-a-digest").is_err());
+        // 63 hex chars — one short — must not pass.
+        assert!(verify_package_digest(b"abc", &ABC_SHA256[..63]).is_err());
+        // 64 non-hex chars must not pass either.
+        assert!(verify_package_digest(b"abc", &"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn registry_entry_requires_sha256() {
+        let index =
+            r#"{"mylib": {"version": "0.1.0", "url": "https://r.example/mylib-0.1.0.tar.gz"}}"#;
+        // Listed entry without a digest: refuse.
+        let err = resolve_registry_entry(index, "https://r.example", "mylib", "0.1.0").unwrap_err();
+        assert!(
+            err.contains("sha256"),
+            "must name the missing digest: {err}"
+        );
+        assert!(err.contains("mylib"), "must name the package: {err}");
+        // Package not listed at all: no digest exists, refuse.
+        let err = resolve_registry_entry(index, "https://r.example", "other", "2.0.0").unwrap_err();
+        assert!(err.contains("other"), "must name the package: {err}");
+        assert!(err.contains("refusing"), "must say it refuses: {err}");
+    }
+
+    #[test]
+    fn registry_entry_returns_declared_digest() {
+        let index = r#"{"mylib": {"version": "0.1.0", "url": "https://r.example/mylib-0.1.0.tar.gz", "sha256": "abcd0123"}}"#;
+        let (url, version, digest) =
+            resolve_registry_entry(index, "https://r.example", "mylib", "0.1.0").unwrap();
+        assert_eq!(url, "https://r.example/mylib-0.1.0.tar.gz");
+        assert_eq!(version, "0.1.0");
+        assert_eq!(digest, "abcd0123");
+    }
+
+    #[test]
+    fn archive_listing_clean_passes() {
+        let listing = vec![
+            "sn.toml".to_string(),
+            "lib.sn".to_string(),
+            "src/mod.sn".to_string(),
+            "dir with space/file.sn".to_string(),
+            "notes..txt".to_string(), // '..' as a substring, not a segment
+            "a/safe-link -> ../b".to_string(), // resolves inside dest (a/.. = root)
+            "nested/pkg -> ./local".to_string(),
+        ];
+        assert!(archive_members_safe(&listing).is_ok());
+        // An empty archive (no members) is trivially safe.
+        assert!(archive_members_safe(&[]).is_ok());
+    }
+
+    #[test]
+    fn archive_listing_refuses_absolute_members() {
+        let err = archive_members_safe(&["/etc/passwd".to_string()]).unwrap_err();
+        assert!(err.contains("/etc/passwd"), "{err}");
+        assert!(err.contains("refusing"), "{err}");
+        // One bad member poisons the whole archive.
+        assert!(archive_members_safe(&["lib.sn".into(), "/abs".into()]).is_err());
+        // Windows drive-letter and backslash-absolute forms.
+        assert!(archive_members_safe(&["C:/evil".to_string()]).is_err());
+        assert!(archive_members_safe(&["\\windows\\evil".to_string()]).is_err());
+    }
+
+    #[test]
+    fn archive_listing_refuses_dotdot_members() {
+        let err = archive_members_safe(&["foo/../../bar".to_string()]).unwrap_err();
+        assert!(err.contains("foo/../../bar"), "{err}");
+        assert!(archive_members_safe(&["../escape".to_string()]).is_err());
+        assert!(archive_members_safe(&["ok.sn".into(), "a/../b".into()]).is_err());
+        // Backslash-separated traversal must refuse too.
+        assert!(archive_members_safe(&["win\\..\\..\\x".to_string()]).is_err());
+    }
+
+    #[test]
+    fn archive_listing_refuses_escaping_symlinks() {
+        // Absolute symlink target.
+        let err = archive_members_safe(&["link -> /etc/passwd".to_string()]).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(err.contains("/etc/passwd"), "{err}");
+        // Relative target with more `..` than the member's directory depth.
+        assert!(archive_members_safe(&["deep/link -> ../../evil".to_string()]).is_err());
+        assert!(archive_members_safe(&["vendor/inner -> ../../vendor2".to_string()]).is_err());
+        // A top-level symlink pointing at the parent directory.
+        assert!(archive_members_safe(&["up -> ..".to_string()]).is_err());
+        // Drive-letter symlink target.
+        assert!(archive_members_safe(&["win -> C:/Windows/evil".to_string()]).is_err());
+        // ...while a target that stays inside the archive passes:
+        assert!(archive_members_safe(&["a/link -> ../b".to_string()]).is_ok());
+        assert!(archive_members_safe(&["link -> sub/file".to_string()]).is_ok());
     }
 }
