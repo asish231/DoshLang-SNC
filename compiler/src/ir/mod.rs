@@ -143,6 +143,15 @@ impl DbgInfo {
     }
 }
 
+/// S4 (ARCH v4 §2): the content-addressed string-global NAME — same bytes
+/// always produce the same global, so identical literals dedup across
+/// per-module objects at link (`linkonce_odr`). The length suffix (bytes,
+/// without the NUL) hardens against a 64-bit hash collision merging two
+/// different literals. Returned WITHOUT the `@` (call sites add it).
+pub fn str_global(s: &str) -> String {
+    format!(".str.{}_{}", crate::cache::fnv1a64(s.as_bytes()), s.len())
+}
+
 pub fn llvm_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {

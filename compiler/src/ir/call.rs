@@ -2155,14 +2155,14 @@ impl Cx<'_> {
                 let mut names = Vec::new();
                 for j in 0..4 {
                     let s = links.get(j).map(|x| x.1.clone()).unwrap_or_default();
-                    let (id, _) = self.intern(&s);
-                    names.push(format!("@.str.{id}"));
+                    let (sym, _) = self.intern(&s);
+                    names.push(sym);
                 }
                 let mut targets = Vec::new();
                 for j in 0..4 {
                     let s = links.get(j).map(|x| x.2.clone()).unwrap_or_default();
-                    let (id, _) = self.intern(&s);
-                    targets.push(format!("@.str.{id}"));
+                    let (sym, _) = self.intern(&s);
+                    targets.push(sym);
                 }
                 // The labels of an argument expression, for the
                 // diagnostics' {src}/{dst}/{xs} fills.
@@ -2241,7 +2241,7 @@ impl Cx<'_> {
                              i64 {sz}, i64 {nl}, i64 {}, i64 {}, i64 {}, i64 {}, \
                              ptr {}, ptr {}, ptr {}, ptr {}, \
                              ptr {}, ptr {}, ptr {}, ptr {}, \
-                             ptr @.str.{sid}, ptr @.str.{did})",
+                             ptr {sid}, ptr {did})",
                             offs[0], offs[1], offs[2], offs[3],
                             names[0], names[1], names[2], names[3],
                             targets[0], targets[1], targets[2], targets[3],
@@ -2266,7 +2266,7 @@ impl Cx<'_> {
                              i64 {sz}, i64 {nl}, i64 {}, i64 {}, i64 {}, i64 {}, \
                              ptr {}, ptr {}, ptr {}, ptr {}, \
                              ptr {}, ptr {}, ptr {}, ptr {}, \
-                             ptr @.str.{sid}, ptr @.str.{did})",
+                             ptr {sid}, ptr {did})",
                             offs[0], offs[1], offs[2], offs[3],
                             names[0], names[1], names[2], names[3],
                             targets[0], targets[1], targets[2], targets[3],
@@ -2290,7 +2290,7 @@ impl Cx<'_> {
                         self.line(&format!(
                             "{r} = call ptr @sn_link_to_bytes(ptr {p0}, i64 {a}, i64 {b}, \
                              i64 {sz}, i64 {nl}, i64 {}, i64 {}, i64 {}, i64 {}, \
-                             ptr @.str.{xid}, \
+                             ptr {xid}, \
                              ptr {}, ptr {}, ptr {}, ptr {}, \
                              ptr {}, ptr {}, ptr {}, ptr {}, \
                              i64 {raw})",
@@ -3303,10 +3303,9 @@ impl Cx<'_> {
                     for (idx, lbl) in &labels {
                         self.raw(&format!("{lbl}:"));
                         let name = &variants[*idx];
-                        let id = self.strings.len();
-                        self.strings.push(name.clone());
+                        let (id, _) = self.intern(name);
                         let s_ptr = self.t();
-                        self.line(&format!("{s_ptr} = call ptr @sn_str_new(ptr @.str.{id}, i64 {})", name.len()));
+                        self.line(&format!("{s_ptr} = call ptr @sn_str_new(ptr {id}, i64 {})", name.len()));
                         incoming.push(format!("[ {s_ptr}, %{lbl} ]"));
                         self.line(&format!("br label %{sw_end}"));
                     }

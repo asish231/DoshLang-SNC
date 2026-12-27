@@ -1661,12 +1661,10 @@ impl Cx<'_> {
             ExprKind::Bool(b) => (if *b { "1".into() } else { "0".into() }, Type::Bool),
             ExprKind::None => ("null".into(), Type::None),
             ExprKind::Str(s) => {
-                let id = self.strings.len();
-                self.strings.push(s.clone());
+                let (sym, slen) = self.intern(s);
                 let t = self.t();
                 self.line(&format!(
-                    "{t} = call ptr @sn_str_new(ptr @.str.{id}, i64 {})",
-                    s.len()
+                    "{t} = call ptr @sn_str_new(ptr {sym}, i64 {slen})"
                 ));
                 (t, Type::Str)
             }
@@ -1850,12 +1848,10 @@ impl Cx<'_> {
                 for p in parts {
                     let piece = match p {
                         InterpPart::Lit(s) => {
-                            let id = self.strings.len();
-                            self.strings.push(s.clone());
+                            let (sym, slen) = self.intern(s);
                             let t = self.t();
                             self.line(&format!(
-                                "{t} = call ptr @sn_str_new(ptr @.str.{id}, i64 {})",
-                                s.len()
+                                "{t} = call ptr @sn_str_new(ptr {sym}, i64 {slen})"
                             ));
                             t
                         }
@@ -1874,10 +1870,9 @@ impl Cx<'_> {
                     });
                 }
                 (acc.unwrap_or_else(|| {
-                    let id = self.strings.len();
-                    self.strings.push(String::new());
+                    let (sym, _) = self.intern("");
                     let t = self.t();
-                    self.line(&format!("{t} = call ptr @sn_str_new(ptr @.str.{id}, i64 0)"));
+                    self.line(&format!("{t} = call ptr @sn_str_new(ptr {sym}, i64 0)"));
                     t
                 }), Type::Str)
             }
@@ -2409,17 +2404,20 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
-    pub(super) fn intern(&mut self, s: &str) -> (usize, usize) {
-        let id = self.strings.len();
-        self.strings.push(s.to_string());
-        (id, s.len())
+    pub(super) fn intern(&mut self, s: &str) -> (String, usize) {
+        // S4: dedup — the emitter writes each unique literal once; the
+        // reference is the content-addressed symbol, not an index.
+        if !self.strings.iter().any(|x| x == s) {
+            self.strings.push(s.to_string());
+        }
+        (format!("@{}", str_global(s)), s.len())
     }
 
     pub(super) fn panic_msg(&mut self, msg: &str) {
-        let (id, n) = self.intern(msg);
+        let (sym, n) = self.intern(msg);
         let t = self.t();
         self.line(&format!(
-            "{t} = call ptr @sn_str_new(ptr @.str.{id}, i64 {n})"
+            "{t} = call ptr @sn_str_new(ptr {sym}, i64 {n})"
         ));
         self.line(&format!("call void @sn_panic(ptr {t})"));
     }
@@ -2439,9 +2437,9 @@ impl Cx<'_> {
     /// raw @.str global is already NUL-terminated — no SN string
     /// needed for a fprintf).
     pub(super) fn contract_assert(&mut self, cond_val: &str, msg: &str) {
-        let (id, _n) = self.intern(msg);
+        let (sym, _n) = self.intern(msg);
         self.line(&format!(
-            "call void @sn_contract_assert(i64 {cond_val}, ptr @.str.{id})"
+            "call void @sn_contract_assert(i64 {cond_val}, ptr {sym})"
         ));
     }
 
@@ -2673,10 +2671,10 @@ impl Cx<'_> {
         let m = if let Some(v) = method_val {
             v.to_string()
         } else {
-            let (id, n) = self.intern(method);
+            let (sym, n) = self.intern(method);
             let t = self.t();
             self.line(&format!(
-                "{t} = call ptr @sn_str_new(ptr @.str.{id}, i64 {n})"
+                "{t} = call ptr @sn_str_new(ptr {sym}, i64 {n})"
             ));
             t
         };

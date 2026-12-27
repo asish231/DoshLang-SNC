@@ -56,10 +56,19 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
         s.push_str("declare i32 @llvm.wasm.memory.grow.i32(i32, i32)\n");
     }
     s.push('\n');
-    for (i, lit) in module.strings.iter().enumerate() {
+    // S4 (ARCH v4 §2): content-addressed string globals — the name is a
+    // pure function of the bytes (same content => one global; identical
+    // literals across per-module objects dedup at link via linkonce_odr),
+    // and emission is sorted so a module's `.ll` is byte-identical
+    // across runs. The length suffix (bytes, no NUL) hardens against a
+    // 64-bit hash collision merging two different literals.
+    let mut lits: Vec<&String> = module.strings.iter().collect();
+    lits.sort();
+    for lit in lits {
         let (esc, n) = llvm_escape(lit);
         s.push_str(&format!(
-            "@.str.{i} = private unnamed_addr constant [{n} x i8] c\"{esc}\"\n"
+            "@{} = linkonce_odr unnamed_addr constant [{n} x i8] c\"{esc}\"\n",
+            crate::ir::str_global(lit)
         ));
     }
     s.push('\n');
