@@ -169,6 +169,7 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
     let mut files = Vec::new();
     let mut programs = Vec::new();
     let mut loaded = std::collections::HashSet::new();
+    let mut ignored_stamps = Vec::new();
     load_recursive(
         input,
         &mut files,
@@ -176,66 +177,184 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
         &mut loaded,
         input.parent().unwrap_or(Path::new(".")),
         Vec::new(),
+        &mut ignored_stamps,
     )?;
     let mut diag = Diagnostics::default();
     let _db = crate::check::check_programs_opts(&programs, &mut diag, freestanding);
     Ok(crate::ecodes::CheckDump { files, diag })
 }
 
-pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
+/// A file's identity for the `.deps` pre-check: length plus exact mtime,
+/// always stamped BEFORE the file's bytes are read (S3). A file edited
+/// between its stamp and its read produces a recorded stat older than the
+/// next build's — a guaranteed miss, which is always the safe direction.
+#[derive(Clone)]
+struct FileStamp {
+    path: String,
+    len: u64,
+    mtime_s: u64,
+    mtime_ns: u32,
+}
+
+fn stat_stamp(p: &Path) -> Option<FileStamp> {
+    let m = fs::metadata(p).ok()?;
+    let mt = m.modified().ok()?;
+    let d = mt.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(FileStamp {
+        path: p.display().to_string(),
+        len: m.len(),
+        mtime_s: d.as_secs(),
+        mtime_ns: d.subsec_nanos(),
+    })
+}
+
+/// The `.deps` manifest: everything a warm rebuild needs to skip the front
+/// half entirely — the content fingerprint to serve from the build cache,
+/// whether an executable may be linked, the rendered warnings to replay,
+/// and the exact stats of every input file (S3).
+struct DepsManifest {
+    fp: String,
+    can_link: bool,
+    warn: String,
+    files: Vec<FileStamp>,
+}
+
+fn deps_json(m: &DepsManifest) -> String {
+    serde_json::json!({
+        "v": 1,
+        "fp": m.fp,
+        "can_link": m.can_link,
+        "warn": m.warn,
+        "files": m.files.iter().map(|f| serde_json::json!({
+            "p": f.path, "l": f.len, "s": f.mtime_s, "n": f.mtime_ns
+        })).collect::<Vec<_>>()
+    })
+    .to_string()
+}
+
+fn deps_from_json(txt: &str) -> Option<DepsManifest> {
+    let v: serde_json::Value = serde_json::from_str(txt).ok()?;
+    if v.get("v")?.as_u64()? != 1 {
+        return None;
+    }
     let mut files = Vec::new();
-    let mut programs = Vec::new();
-    let mut loaded = std::collections::HashSet::new();
-    load_recursive(
-        &opts.input,
-        &mut files,
-        &mut programs,
-        &mut loaded,
-        opts.input.parent().unwrap_or(Path::new(".")),
-        Vec::new(),
-    )?;
-    let mut diag = Diagnostics::default();
-    let db = crate::check::check_programs_opts(&programs, &mut diag, opts.freestanding);
-    if !diag.is_empty() {
-        return Err(diag.render(&files));
+    for f in v.get("files")?.as_array()? {
+        files.push(FileStamp {
+            path: f.get("p")?.as_str()?.to_string(),
+            len: f.get("l")?.as_u64()?,
+            mtime_s: f.get("s")?.as_u64()?,
+            mtime_ns: f.get("n")?.as_u64()? as u32,
+        });
     }
-    // SWARM RABBIT HOLE — Wave 14 (Impl-S, Cohort Delta): the W-*
-    // warnings (the T5b lexicographic-over-SFC detector) render to
-    // stderr on a SUCCESSFUL build — an advisory about a legal
-    // program wasting the layout, never a gate. Printed before the
-    // cache path: the warning is a property of the SOURCE, not the
-    // build.
-    if !diag.warnings.is_empty() {
-        eprint!("{}", diag.render_warnings(&files));
+    Some(DepsManifest {
+        fp: v.get("fp")?.as_str()?.to_string(),
+        can_link: v.get("can_link")?.as_bool()?,
+        warn: v
+            .get("warn")
+            .and_then(|w| w.as_str())
+            .unwrap_or("")
+            .to_string(),
+        files,
+    })
+}
+
+/// S3a: serve an unchanged rebuild without lexing, parsing, checking,
+/// lowering or emitting a single byte. Every recorded input must stat
+/// exactly as when the build ran and be strictly older than the manifest;
+/// then the recorded warnings replay and the content-keyed artifact is
+/// served from the build cache. Any doubt — missing manifest, vanished
+/// file, one changed stat, a pruned artifact — falls through to the full
+/// pipeline (`Ok(None)`), so the fast path can never serve a wrong build.
+fn deps_fast_path(
+    opts: &CompileOptions,
+    pre: &str,
+    triple: &str,
+) -> Result<Option<CompileResult>, String> {
+    let deps = cache::deps_path(pre);
+    let Some(txt) = fs::read_to_string(&deps).ok() else {
+        return Ok(None);
+    };
+    let Some(man) = deps_from_json(&txt) else {
+        return Ok(None);
+    };
+    let Ok(meta) = fs::metadata(&deps) else {
+        return Ok(None);
+    };
+    let Ok(deps_mtime) = meta.modified() else {
+        return Ok(None);
+    };
+    for f in &man.files {
+        let Ok(m) = fs::metadata(&f.path) else {
+            return Ok(None);
+        };
+        if m.len() != f.len {
+            return Ok(None);
+        }
+        let Ok(mt) = m.modified() else {
+            return Ok(None);
+        };
+        let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) else {
+            return Ok(None);
+        };
+        if d.as_secs() != f.mtime_s || d.subsec_nanos() != f.mtime_ns {
+            return Ok(None);
+        }
+        // Coarse-timestamp guard: a recorded file newer than the manifest
+        // was edited after the manifest was written — miss.
+        if mt > deps_mtime {
+            return Ok(None);
+        }
     }
-    let cov_files: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-    let _ = crate::ir::cov_collect(opts.coverage);
-    // SWARM RABBIT HOLE — D0 gap #2 (Impl-B): -O1+ lowers the inline lane
-    // bump/reset fast path; debug builds (-O0) keep the checked, poisoning
-    // runtime calls on every lane operation.
-    crate::ir::lane_inline(opts.opt != "0");
-    // Wave 6 (Impl-D, bench/RESULTS.md §5): poison emission is a
-    // compiler-level guarantee in debug builds — every lane allocation
-    // fills 0xAA inline, so the T-FIBR guarantee no longer depends on
-    // which codegen path ran (SN_POISON=1 was a silent no-op on the
-    // inline fast path). Release builds without --poison stay O(1).
-    crate::ir::lane_poison(opts.poison || opts.opt == "0");
-    // S1b: DWARF emission only where it is consumed — -O0 (which links
-    // with -g), an explicit --debug-info, or `snc debug` (compile_debug).
-    crate::ir::emit_debug_info_enabled(opts.opt == "0" || opts.debug_info);
-    let ir = lower(&programs, &db, &files);
+    let Some(hit) = cache::get(&man.fp, !opts.emit_llvm) else {
+        return Ok(None);
+    };
+    if !man.warn.is_empty() {
+        eprint!("{}", man.warn);
+    }
+    if opts.emit_llvm {
+        if let Some(out) = &opts.output {
+            fs::write(out, &hit.llvm_ir).map_err(|e| e.to_string())?;
+        }
+        return Ok(Some(CompileResult {
+            llvm_ir: hit.llvm_ir,
+            binary: None,
+            cov_slots: Vec::new(),
+            cov_files: Vec::new(),
+            cached: true,
+        }));
+    }
+    if !man.can_link {
+        return Err("no fn main() or @export found; use --emit-llvm to dump IR\n".into());
+    }
+    let out_bin = output_binary(&opts.output, triple, &opts.input);
+    let bytes = hit
+        .binary
+        .ok_or_else(|| "build cache entry is missing its binary".to_string())?;
+    fs::write(&out_bin, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&out_bin, fs::Permissions::from_mode(0o755));
+    }
+    Ok(Some(CompileResult {
+        llvm_ir: hit.llvm_ir,
+        binary: Some(out_bin),
+        cov_slots: Vec::new(),
+        cov_files: Vec::new(),
+        cached: true,
+    }))
+}
+
+pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
+    // S3: resolve the request-level identity first — triple, runtime
+    // bytes, option key and the `.deps` pre-check key — none of which
+    // needs a single `.sn` byte. All of this was previously computed
+    // after lex/parse/check/lower.
     let triple = match &opts.target {
         Some(t) => resolve_target(t)?,
         None => default_triple(),
     };
-    let llvm_ir = emit_llvm(&ir, &triple);
-    // Unique link libraries in declaration order; part of the cache key.
     let is_wasm = triple.starts_with("wasm");
-    let link_libs = if is_wasm {
-        opts.libs.clone()
-    } else {
-        link_libraries(&db, &opts.libs)
-    };
     let runtime = if opts.no_runtime {
         None
     } else if opts.freestanding {
@@ -258,6 +377,99 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     if let Some(mem) = opts.wasm_initial_memory {
         opt_key.push_str(&format!("+mem{mem}"));
     }
+    // S3a: the two-tier pre-check — an unchanged rebuild must not pay the
+    // front half at all. Coverage builds skip it (their cov_slots come
+    // from a real lower).
+    let pre = if opts.coverage {
+        None
+    } else {
+        Some(cache::pre_fingerprint(
+            &opts
+                .input
+                .canonicalize()
+                .unwrap_or_else(|_| opts.input.clone())
+                .display()
+                .to_string(),
+            &triple,
+            &opt_key,
+            &opts.libs,
+            opts.coverage,
+            &opts.clang,
+            &runtime_bytes,
+        ))
+    };
+    if let Some(pre) = &pre {
+        if cache::cache_enabled() {
+            if let Some(res) = deps_fast_path(opts, pre, &triple)? {
+                return Ok(res);
+            }
+        }
+    }
+    let mut stamps: Vec<FileStamp> = Vec::new();
+    let mut files = Vec::new();
+    let mut programs = Vec::new();
+    let mut loaded = std::collections::HashSet::new();
+    load_recursive(
+        &opts.input,
+        &mut files,
+        &mut programs,
+        &mut loaded,
+        opts.input.parent().unwrap_or(Path::new(".")),
+        Vec::new(),
+        &mut stamps,
+    )?;
+    let mut diag = Diagnostics::default();
+    let db = crate::check::check_programs_opts(&programs, &mut diag, opts.freestanding);
+    if !diag.is_empty() {
+        return Err(diag.render(&files));
+    }
+    // SWARM RABBIT HOLE — Wave 14 (Impl-S, Cohort Delta): the W-*
+    // warnings (the T5b lexicographic-over-SFC detector) render to
+    // stderr on a SUCCESSFUL build — an advisory about a legal
+    // program wasting the layout, never a gate. Printed before the
+    // cache path: the warning is a property of the SOURCE, not the
+    // build. S3a: the rendered text is also what a warm `.deps` rebuild
+    // replays, so an unchanged rebuild shows identical warnings
+    // without paying the front half.
+    let warn_text = if !diag.warnings.is_empty() {
+        let t = diag.render_warnings(&files);
+        eprint!("{t}");
+        t
+    } else {
+        String::new()
+    };
+    let cov_files: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let _ = crate::ir::cov_collect(opts.coverage);
+    // SWARM RABBIT HOLE — D0 gap #2 (Impl-B): -O1+ lowers the inline lane
+    // bump/reset fast path; debug builds (-O0) keep the checked, poisoning
+    // runtime calls on every lane operation.
+    crate::ir::lane_inline(opts.opt != "0");
+    // Wave 6 (Impl-D, bench/RESULTS.md §5): poison emission is a
+    // compiler-level guarantee in debug builds — every lane allocation
+    // fills 0xAA inline, so the T-FIBR guarantee no longer depends on
+    // which codegen path ran (SN_POISON=1 was a silent no-op on the
+    // inline fast path). Release builds without --poison stay O(1).
+    crate::ir::lane_poison(opts.poison || opts.opt == "0");
+    // S1b: DWARF emission only where it is consumed — -O0 (which links
+    // with -g), an explicit --debug-info, or `snc debug` (compile_debug).
+    crate::ir::emit_debug_info_enabled(opts.opt == "0" || opts.debug_info);
+    let ir = lower(&programs, &db, &files);
+    let llvm_ir = emit_llvm(&ir, &triple);
+    // Unique link libraries in declaration order; part of the cache key.
+    let link_libs = if is_wasm {
+        opts.libs.clone()
+    } else {
+        link_libraries(&db, &opts.libs)
+    };
+    // S3a: stamp linked objects before their bytes are read by the
+    // fingerprint — stat-before-read keeps any concurrent edit a miss.
+    for lib in &link_libs {
+        if std::fs::metadata(lib).map(|m| m.is_file()).unwrap_or(false) {
+            if let Some(s) = stat_stamp(Path::new(lib)) {
+                stamps.push(s);
+            }
+        }
+    }
     let fp = cache::fingerprint(
         &files,
         &triple,
@@ -270,6 +482,21 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     let can_link = ir.has_main || (is_wasm && !ir.wasm_exports.is_empty());
     if cache::cache_enabled() {
         if let Some(hit) = cache::get(&fp, !opts.emit_llvm) {
+            // S3a: the front half ran and confirmed the content key —
+            // refresh the manifest with the CURRENT stats so a
+            // same-content touch (new mtime) re-arms the fast path.
+            if let Some(pre) = &pre {
+                cache::put_deps(
+                    pre,
+                    deps_json(&DepsManifest {
+                        fp: fp.clone(),
+                        can_link,
+                        warn: warn_text.clone(),
+                        files: stamps.clone(),
+                    })
+                    .as_bytes(),
+                );
+            }
             if opts.emit_llvm {
                 if let Some(out) = &opts.output {
                     fs::write(out, &hit.llvm_ir).map_err(|e| e.to_string())?;
@@ -310,6 +537,21 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         }
         if cache::cache_enabled() {
             cache::put(&fp, &llvm_ir, None);
+            // S3a: record the manifest only after the artifact it names is
+            // in the store, so a `.deps` hit can never point at a missing
+            // `.ll`.
+            if let Some(pre) = &pre {
+                cache::put_deps(
+                    pre,
+                    deps_json(&DepsManifest {
+                        fp: fp.clone(),
+                        can_link,
+                        warn: warn_text.clone(),
+                        files: stamps.clone(),
+                    })
+                    .as_bytes(),
+                );
+            }
         }
         return Ok(CompileResult {
             llvm_ir,
@@ -420,6 +662,20 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     if cache::cache_enabled() {
         if let Ok(bytes) = fs::read(&out_bin) {
             cache::put(&fp, &llvm_ir, Some(&bytes));
+            // S3a: same ordering rule as the IR store — the manifest is
+            // written only once the binary it names is cached.
+            if let Some(pre) = &pre {
+                cache::put_deps(
+                    pre,
+                    deps_json(&DepsManifest {
+                        fp: fp.clone(),
+                        can_link,
+                        warn: warn_text.clone(),
+                        files: stamps.clone(),
+                    })
+                    .as_bytes(),
+                );
+            }
         }
     }
     Ok(CompileResult {
@@ -864,6 +1120,7 @@ pub fn compile_debug(input: &Path, output: &Path, clang: &str) -> Result<(), Str
     let mut files = Vec::new();
     let mut programs = Vec::new();
     let mut loaded = std::collections::HashSet::new();
+    let mut ignored_stamps = Vec::new();
     load_recursive(
         input,
         &mut files,
@@ -871,6 +1128,7 @@ pub fn compile_debug(input: &Path, output: &Path, clang: &str) -> Result<(), Str
         &mut loaded,
         input.parent().unwrap_or(Path::new(".")),
         Vec::new(),
+        &mut ignored_stamps,
     )?;
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, false);
@@ -962,10 +1220,17 @@ fn load_recursive(
     loaded: &mut std::collections::HashSet<PathBuf>,
     from_dir: &Path,
     module_path: Vec<String>,
+    stamps: &mut Vec<FileStamp>,
 ) -> Result<(), String> {
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !loaded.insert(canon.clone()) {
         return Ok(());
+    }
+    // S3a: stat BEFORE reading — a file edited between the stat and the
+    // read yields a recorded stat older than the next build's, so the
+    // `.deps` fast path misses and recompiles (the safe direction).
+    if let Some(s) = stat_stamp(path) {
+        stamps.push(s);
     }
     let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let id = files.len() as u32;
@@ -985,7 +1250,7 @@ fn load_recursive(
     for p in uses {
         if let Some(found) = crate::pkg::resolve_use_path(&p, from_dir, path) {
             let parent = found.parent().unwrap_or(from_dir).to_path_buf();
-            load_recursive(&found, files, programs, loaded, &parent, p)?;
+            load_recursive(&found, files, programs, loaded, &parent, p, stamps)?;
         } else {
             return Err(format!(
                 "cannot find module '{}' imported from {}",
@@ -1009,5 +1274,58 @@ mod tests {
             resolve_cov_slots(&[(0, 0), (0, 3)], &files),
             vec![(0, 1), (0, 2)]
         );
+    }
+
+    #[test]
+    fn deps_manifest_roundtrip_preserves_fields() {
+        let m = DepsManifest {
+            fp: "abcd0123".into(),
+            can_link: true,
+            warn: "W-CONTRACT: refuted atom 'result > x'\nsecond line\n".into(),
+            files: vec![
+                FileStamp { path: "a.sn".into(), len: 3, mtime_s: 100, mtime_ns: 7 },
+                FileStamp { path: "b.o".into(), len: 42, mtime_s: 9_999, mtime_ns: 999_999_999 },
+            ],
+        };
+        let back = deps_from_json(&deps_json(&m)).expect("roundtrip parses");
+        assert_eq!(back.fp, "abcd0123");
+        assert!(back.can_link);
+        assert_eq!(back.warn, m.warn);
+        assert_eq!(back.files.len(), 2);
+        assert_eq!(back.files[0].path, "a.sn");
+        assert_eq!(back.files[0].len, 3);
+        assert_eq!((back.files[0].mtime_s, back.files[0].mtime_ns), (100, 7));
+        assert_eq!((back.files[1].mtime_s, back.files[1].mtime_ns), (9_999, 999_999_999));
+    }
+
+    #[test]
+    fn deps_manifest_rejects_garbage_and_wrong_version() {
+        assert!(deps_from_json("not json at all").is_none());
+        assert!(deps_from_json("{}").is_none());
+        assert!(deps_from_json(r#"{"v":2,"fp":"x"}"#).is_none());
+        // Missing fields of the right version still parse as None.
+        assert!(deps_from_json(r#"{"v":1}"#).is_none());
+    }
+
+    #[test]
+    fn stat_stamp_matches_only_while_the_file_is_untouched() {
+        let dir = std::env::temp_dir().join(format!("snc_stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.sn");
+        std::fs::write(&p, b"fn main() {}\n").unwrap();
+        let a = stat_stamp(&p).expect("stamps an existing file");
+        assert_eq!(a.len, 13);
+        // Same bytes rewritten: length matches, mtime moves (coarse FS
+        // granularity would too, but APFS gives ns) — the stamp must
+        // differ, which is what forces a `.deps` miss after a touch.
+        std::fs::write(&p, b"fn main() {}\n").unwrap();
+        let b = stat_stamp(&p).expect("stamps again");
+        assert!(
+            a.mtime_s < b.mtime_s || (a.mtime_s == b.mtime_s && a.mtime_ns < b.mtime_ns),
+            "rewriting the same bytes must move the recorded mtime"
+        );
+        assert!(stat_stamp(&dir.join("missing.sn")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,10 @@ struct Cli {
     /// always emit it; -O2 default builds drop it for ~37% smaller IR)
     #[arg(long)]
     debug_info: bool,
+    /// Dev build: force -O0 (clang -O2 costs 10.9× more time on large IR;
+    /// -O0 also enables poison-fill and debug info). Overrides -O.
+    #[arg(long)]
+    dev: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -86,10 +90,16 @@ enum Cmd {
         /// Measure statement coverage with `sn_cov_hit` counters
         #[arg(long)]
         coverage: bool,
-        #[arg(short = 'O', default_value = "2")]
+        /// Optimization level — default 0 for the test/edit loop (clang
+        /// -O2 costs 10.9× more on large IR; -O1 keeps lane-inlining
+        /// parity if wanted)
+        #[arg(short = 'O', default_value = "0")]
         opt: String,
         #[arg(long, default_value = "clang")]
         clang: String,
+        /// Worker threads for compile+run (S3b); default: all cores
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
     },
     /// Language server (JSON-RPC over stdio)
     Lsp,
@@ -204,6 +214,7 @@ fn main() -> ExitCode {
             coverage,
             opt,
             clang,
+            jobs,
         }) => {
             let root = root.unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -214,6 +225,7 @@ fn main() -> ExitCode {
                 opt,
                 filter,
                 coverage,
+                jobs,
             };
             match snc::test::run(&opts) {
                 Ok(run) => {
@@ -270,7 +282,7 @@ fn main() -> ExitCode {
                 emit_llvm: cli.emit_llvm,
                 target: cli.target,
                 clang: cli.clang,
-                opt: cli.opt,
+                opt: if cli.dev { "0".into() } else { cli.opt },
                 poison: cli.poison,
                 libs: cli.libs,
                 coverage: false,

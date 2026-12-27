@@ -129,16 +129,23 @@ pub struct Options {
     pub filter: Option<String>,
     /// Compile with per-statement counters and collect `SN_COVERAGE_OUT`.
     pub coverage: bool,
+    /// Worker threads for compile+run (S3b). `None` uses every available
+    /// core; 1 restores the old sequential behaviour.
+    pub jobs: Option<usize>,
 }
 
 /// Discover, compile and run every matching test. Failures are collected and
-/// reported rather than aborting the run.
+/// reported rather than aborting the run. Cases are distributed across
+/// worker threads (`--jobs`, default: all cores) — every compiler gate
+/// (`COV`, `LANE_INLINE`, `LANE_POISON`, `DBG_INFO`) is thread-local, so
+/// workers are naturally isolated — and results return in discovery order.
 pub fn run(opts: &Options) -> Result<TestRun, String> {
     let files = discover(&opts.root);
     let cases: Vec<TestCase> = files.iter().map(|p| describe(p)).collect();
-    let selected: Vec<&TestCase> = cases
+    let selected: Vec<(usize, &TestCase)> = cases
         .iter()
-        .filter(|c| match &opts.filter {
+        .enumerate()
+        .filter(|(_, c)| match &opts.filter {
             None => true,
             Some(f) => {
                 c.name.contains(f.as_str()) || c.functions.iter().any(|g| g.contains(f.as_str()))
@@ -149,10 +156,74 @@ pub fn run(opts: &Options) -> Result<TestRun, String> {
     let outdir = std::env::temp_dir().join(format!("snc-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&outdir);
     let _ = std::fs::create_dir_all(&outdir);
+    // S3b: build the shared `.rto` runtime object once, on the main thread,
+    // with the same opt the tests use — otherwise N cold workers each pay
+    // the first clang-on-runtime.c compile and race to fill the cache.
+    prewarm_runtime(opts, &outdir);
+
+    let jobs = opts
+        .jobs
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .max(1);
+    let chunk_size = (selected.len() + jobs - 1) / jobs.max(1);
+    let mut worker_results: Vec<(usize, TestResult)> = Vec::new();
+    let mut acc = CovAcc::default();
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let outdir = &outdir;
+        for chunk in selected.chunks(chunk_size.max(1)) {
+            handles.push(s.spawn(move || run_chunk(opts, chunk, outdir)));
+        }
+        for h in handles {
+            match h.join() {
+                Ok((mut rs, a)) => {
+                    worker_results.append(&mut rs);
+                    merge_cov(&mut acc, a);
+                }
+                Err(_) => {
+                    // Surface the panic as a failed pseudo-test so the run
+                    // still reports honestly instead of aborting.
+                    worker_results.push((
+                        selected.len(),
+                        TestResult {
+                            name: "<worker panicked>".into(),
+                            passed: false,
+                            skipped: false,
+                            duration_ms: 0,
+                            stdout: String::new(),
+                            stderr: "a test worker thread panicked".into(),
+                        },
+                    ));
+                }
+            }
+        }
+    });
+    worker_results.sort_by_key(|(i, _)| *i);
+    let results = worker_results.into_iter().map(|(_, r)| r).collect();
+
+    let _ = std::fs::remove_dir_all(&outdir);
+
+    Ok(TestRun {
+        results,
+        covered_declared: opts.coverage.then_some(acc.declared),
+        covered_lines: opts.coverage.then_some(acc.lines),
+    })
+}
+
+/// Compile + run one worker's chunk of tests. Binaries and coverage files
+/// are keyed by the test's global index, so a shared outdir cannot collide.
+fn run_chunk(
+    opts: &Options,
+    chunk: &[(usize, &TestCase)],
+    outdir: &Path,
+) -> (Vec<(usize, TestResult)>, CovAcc) {
     let mut results = Vec::new();
     let mut acc = CovAcc::default();
-
-    for (i, c) in selected.iter().enumerate() {
+    for (i, c) in chunk {
         let stem = c.path.file_stem().and_then(|s| s.to_str()).unwrap_or("t");
         let bin = outdir.join(format!("{stem}-{i}.bin"));
         let copts = CompileOptions {
@@ -176,14 +247,17 @@ pub fn run(opts: &Options) -> Result<TestRun, String> {
             debug_info: false,
         };
         match compile(&copts) {
-            Err(e) => results.push(TestResult {
-                name: c.name.clone(),
-                passed: false,
-                skipped: false,
-                duration_ms: 0,
-                stdout: String::new(),
-                stderr: format!("compile error\n{e}"),
-            }),
+            Err(e) => results.push((
+                *i,
+                TestResult {
+                    name: c.name.clone(),
+                    passed: false,
+                    skipped: false,
+                    duration_ms: 0,
+                    stdout: String::new(),
+                    stderr: format!("compile error\n{e}"),
+                },
+            )),
             Ok(res) => {
                 if opts.coverage {
                     // Record every instrumented line first, so lines that never
@@ -191,10 +265,10 @@ pub fn run(opts: &Options) -> Result<TestRun, String> {
                     accumulate(&mut acc, &res.cov_slots, &res.cov_files, &[]);
                 }
                 let mut cmd = Command::new(&bin);
-                if opts.coverage {
-                    cmd.env("SN_COVERAGE_OUT", outdir.join(format!("{stem}-{i}.cov")));
-                }
                 let cov_file = outdir.join(format!("{stem}-{i}.cov"));
+                if opts.coverage {
+                    cmd.env("SN_COVERAGE_OUT", &cov_file);
+                }
                 let start = std::time::Instant::now();
                 let dur = match cmd.output() {
                     Ok(o) => {
@@ -203,25 +277,31 @@ pub fn run(opts: &Options) -> Result<TestRun, String> {
                         } else {
                             o.status.success()
                         };
-                        results.push(TestResult {
-                            name: c.name.clone(),
-                            passed: ok,
-                            skipped: false,
-                            duration_ms: start.elapsed().as_millis(),
-                            stdout: String::from_utf8_lossy(&o.stdout).into(),
-                            stderr: String::from_utf8_lossy(&o.stderr).into(),
-                        });
+                        results.push((
+                            *i,
+                            TestResult {
+                                name: c.name.clone(),
+                                passed: ok,
+                                skipped: false,
+                                duration_ms: start.elapsed().as_millis(),
+                                stdout: String::from_utf8_lossy(&o.stdout).into(),
+                                stderr: String::from_utf8_lossy(&o.stderr).into(),
+                            },
+                        ));
                         start.elapsed().as_millis()
                     }
                     Err(e) => {
-                        results.push(TestResult {
-                            name: c.name.clone(),
-                            passed: false,
-                            skipped: false,
-                            duration_ms: start.elapsed().as_millis(),
-                            stdout: String::new(),
-                            stderr: format!("failed to run: {e}"),
-                        });
+                        results.push((
+                            *i,
+                            TestResult {
+                                name: c.name.clone(),
+                                passed: false,
+                                skipped: false,
+                                duration_ms: start.elapsed().as_millis(),
+                                stdout: String::new(),
+                                stderr: format!("failed to run: {e}"),
+                            },
+                        ));
                         start.elapsed().as_millis()
                     }
                 };
@@ -239,14 +319,56 @@ pub fn run(opts: &Options) -> Result<TestRun, String> {
             }
         }
     }
+    (results, acc)
+}
 
-    let _ = std::fs::remove_dir_all(&outdir);
+/// Merge a worker's coverage accumulator into the run's.
+fn merge_cov(acc: &mut CovAcc, from: CovAcc) {
+    for (f, lines) in from.declared {
+        let e = acc.declared.entry(f).or_default();
+        for (l, v) in lines {
+            e.entry(l).or_insert(v);
+        }
+    }
+    for (f, lines) in from.lines {
+        let e = acc.lines.entry(f).or_default();
+        for (l, v) in lines {
+            *e.entry(l).or_insert(0) += v;
+        }
+    }
+}
 
-    Ok(TestRun {
-        results,
-        covered_declared: opts.coverage.then_some(acc.declared),
-        covered_lines: opts.coverage.then_some(acc.lines),
-    })
+/// Compile a two-line program with the same opt/clang as the tests so the
+/// shared `.rto` runtime object is built once on the main thread (S3b).
+/// Errors are ignored: a broken toolchain surfaces on the real tests with
+/// a real message.
+fn prewarm_runtime(opts: &Options, outdir: &Path) {
+    let src = outdir.join("prewarm.sn");
+    if std::fs::write(&src, "fn main() {\n    print(0)\n}\n").is_err() {
+        return;
+    }
+    let copts = CompileOptions {
+        input: src.clone(),
+        output: Some(outdir.join("prewarm.bin")),
+        emit_llvm: false,
+        target: None,
+        clang: opts.clang.clone(),
+        opt: if opts.coverage {
+            "0".to_string()
+        } else {
+            opts.opt.clone()
+        },
+        libs: Vec::new(),
+        coverage: false,
+        poison: false,
+        freestanding: false,
+        no_runtime: false,
+        wasm_initial_memory: None,
+        debug_info: false,
+    };
+    let _ = compile(&copts);
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(outdir.join("prewarm.bin"));
 }
 
 /// Accumulate the counters written by `SN_COVERAGE_OUT` into per-file,

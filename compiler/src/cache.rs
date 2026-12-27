@@ -247,6 +247,53 @@ pub fn put_probe(name: &str, content: &[u8]) {
     write_atomic(&dir.join(name), content);
 }
 
+/// S3: pre-check key for the `.deps` manifest — the coarse identity of the
+/// build *request* (canonical entry path, triple, option key, extra libs,
+/// coverage, clang identity, snc identity, runtime bytes), computable
+/// without reading a single `.sn` source. The manifest it names carries the
+/// exact per-file stats and the content fingerprint, so this key is only a
+/// directory entry: a collision or staleness here can never serve a wrong
+/// build — the per-file stat check and the content-keyed lookup decide.
+pub fn pre_fingerprint(
+    input_canon: &str,
+    triple: &str,
+    opt_key: &str,
+    libs: &[String],
+    coverage: bool,
+    clang: &str,
+    runtime_bytes: &[u8],
+) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = mix(h, "deps-v1");
+    h = mix(h, &compiler_id());
+    h = mix(h, input_canon);
+    h = mix(h, triple);
+    h = mix(h, opt_key);
+    h = mix(h, if coverage { "cov=1" } else { "cov=0" });
+    h = mix(h, &clang_id(clang));
+    h = fnv(h, runtime_bytes);
+    h = fnv(h, &[0xff]);
+    for lib in libs {
+        h = mix(h, lib);
+    }
+    format!("{h:016x}")
+}
+
+/// Path of the `.deps` pre-check manifest for `pre` (S3).
+pub fn deps_path(pre: &str) -> PathBuf {
+    cache_dir().join(format!("{pre}.deps"))
+}
+
+/// Store a `.deps` pre-check manifest atomically (S3).
+pub fn put_deps(pre: &str, json: &[u8]) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    write_atomic(&dir.join(format!("{pre}.deps")), json);
+    prune(&dir);
+}
+
 /// Thread-safe atomic replace: the temp name carries the pid AND a
 /// process-global sequence counter, so `snc test -j` workers (and any
 /// multithreaded caller) can never collide on the same temp file the way a
