@@ -115,7 +115,11 @@ Legend: `[ ]` Pending · `[~]` In Progress · `[x]` Done & Verified · `[!]` Blo
 
 ### Stage B — Modular Incremental Architecture (`S4`), Crate Split (`S0.3`), & Hardening (`Track 3`) — **IN PROGRESS**
 
-- [ ] **S0.3** Split [`compiler/src/check.rs`](../compiler/src/check.rs) (`12,109` lines) and [`compiler/src/ir.rs`](../compiler/src/ir.rs) (`8,188` lines) into cohesive submodules (`check/*.rs`, `ir/*.rs`) for parallel Rust compilation and faster incremental compiler edits.
+- [x] **S0.3** Split `check.rs` (12,338 lines) and `ir.rs` (8,286 lines) into cohesive submodules — COMPLETE (merged to main; commit `97295a5`, pure-move split with a byte-comparison purity proof).
+  - `compiler/src/check/`: `mod.rs` 1875 (CheckDb/Checker core, entry, tests) · `stmt.rs` 1840 · `expr.rs` 3359 · `borrow.rs` 1249 · `contracts.rs` 1899 (SiteSolver/DBM engine + goal walk) · `waves.rs` 924 · `collect.rs` 1226.
+  - `compiler/src/ir/`: `mod.rs` 882 (IrModule/DbgInfo/Cx, lower) · `expr_stmt.rs` 2703 · `call.rs` 3332 · `ffi.rs` 402 · `fn_lower.rs` 700 · `lanes.rs` 301.
+  - Gates: **326/326** on merged main, zero warnings, `--stat` shows only check/ir paths, hello + `llm-dump project/os` + `tests/wasm_web` 2/2; 1-line edit rebuild ~2.3x faster (2.4s -> ~1.0s dev, median of 3).
+  - Post-merge incident (fixed): `./project/build.sh` initially FAILED at its wasm32 step with E0463 — the new `rust-toolchain.toml` pin switched the build to the 1.97.1 toolchain, whose `wasm32-unknown-unknown` std component was not installed (pre-pin builds used the default toolchain, which had it). Fixed with `rustup target add wasm32-unknown-unknown`; build.sh re-verified green (rc 0, `snos.wasm` + `snc_web.wasm` + relay binaries). CI is unaffected (`release.yml` already runs `rustup target add`).
 - [ ] **S4.1–S4.5** Implement modular `.ll`/`.o` incremental compilation (`docs/BOOST_COMPILE_SPEED_ARCHITECTURE.md` §4):
   - Canonical module-path function mangling (`sn_m_<mod>__<fn>` instead of DFS `file: u32`)
   - Content-addressed `linkonce_odr` string constants (`@.str.<hash>`)
