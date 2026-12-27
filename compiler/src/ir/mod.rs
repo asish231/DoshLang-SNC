@@ -286,8 +286,14 @@ pub fn modpath_of(p: &Program) -> String {
 /// link in the whole-program path too, so this never turns a broken
 /// build into a wrong one.
 pub fn external_block_lines(names: &[&str], db: &CheckDb) -> Vec<String> {
+    // F36: build the reverse map over SORTED db.funcs keys — first-wins
+    // over HashMap iteration order would make the picked sig (and the
+    // emitted declare text) run-to-run nondeterministic for duplicate
+    // llvm names (e.g. two externs binding the same @symbol).
+    let mut sigs: Vec<(&String, &FuncSig)> = db.funcs.iter().collect();
+    sigs.sort_by(|a, b| a.0.cmp(b.0));
     let mut sig_by_llvm: HashMap<&str, &FuncSig> = HashMap::new();
-    for sig in db.funcs.values() {
+    for (_, sig) in sigs {
         sig_by_llvm.entry(sig.llvm.as_str()).or_insert(sig);
     }
     let g = db.vtable_methods.len();

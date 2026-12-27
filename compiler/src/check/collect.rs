@@ -548,9 +548,40 @@ pub(super) fn walk_stmt_for_mono(s: &Stmt, db: &mut CheckDb, diag: &mut Diagnost
     }
 }
 
+/// S4 (ARCH v4 §1/F17): a span for module-level diagnostics — the
+/// program's first item (a program-level duplicate has no single
+/// offending expression to point at).
+fn program_span(p: &Program) -> Span {
+    match p.items.first() {
+        Some(Item::Use(u)) => u.span,
+        Some(Item::Fn(f)) => f.span,
+        Some(Item::Blueprint(b)) => b.span,
+        Some(Item::Record(r)) => r.span,
+        Some(Item::Enum(e)) => e.span,
+        Some(Item::Extension(e)) => e.span,
+        Some(Item::Contract(c)) => c.span,
+        Some(Item::Extern(x)) => x.span,
+        _ => Span::dummy(),
+    }
+}
+
 pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnostics) {
     for p in programs {
         if !p.module_path.is_empty() {
+            // S4 (ARCH v4 §1/F17): two files reachable under the same
+            // dotted path collide on every canonical symbol
+            // (`sn_f_{modpath}__{fn}`, `@sn_init_mod_{modpath}`) — a hard
+            // error with the clear diagnostic beats a link-time surprise.
+            if db.module_files.iter().any(|(_, mp)| *mp == p.module_path) {
+                diag.error(
+                    program_span(p),
+                    format!(
+                        "duplicate module path '{}': two files resolve under the same use path; their symbols would collide",
+                        p.module_path.join(".")
+                    ),
+                );
+                continue;
+            }
             db.module_files.push((p.file, p.module_path.clone()));
         }
     }

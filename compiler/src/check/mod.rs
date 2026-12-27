@@ -2093,7 +2093,10 @@ fn item_abi(item: &Item, with_body: bool, out: &mut String) {
 
 /// §10's per-fn checker-derived facts: `FnBorrowSummary.scc_accum_params`
 /// and `pinned_lane_req` (the lane pre-coloring a CALLER's IR consumes),
-/// and the `wave_pure_fns` bit — all keyed by the summary key.
+/// the `wave_pure_fns` bit, and the `fns_with_owndrop` membership — the
+/// fn's defer machinery arming (F31c: an `own<Bp>` decl flips it when
+/// another module's blueprint gains/loses its `drop()` — the referrer's
+/// emitted code must follow) — all keyed by the summary key.
 fn fold_fn_fact(db: &CheckDb, text: &mut String, bp: Option<&str>, name: &str) {
     let key = fn_summary_key(bp, name);
     if let Some(s) = db.fn_summaries.get(&key) {
@@ -2105,6 +2108,12 @@ fn fold_fn_fact(db: &CheckDb, text: &mut String, bp: Option<&str>, name: &str) {
     if db.wave_pure_fns.contains(&key) {
         text.push_str(&format!("{key}|pure\n"));
     }
+    // F31(c): bare-name, no use edge — fold the membership bit itself so a
+    // flip anywhere recompiles the module whose emitted code depends on it.
+    text.push_str(&format!(
+        "{key}|owndrop:{}\n",
+        db.fns_with_owndrop.contains(&key) as u8
+    ));
 }
 
 fn fold_fn_facts(p: &Program, db: &CheckDb, text: &mut String) {
@@ -2132,11 +2141,31 @@ fn fold_fn_facts(p: &Program, db: &CheckDb, text: &mut String) {
 /// edge), so every module's emitted code depends on every type's layout;
 /// folding the surface into every ABI hash is the conservative sound
 /// choice (a type edit recompiles all modules).
+///
+/// F31(a)+F31(b): the same bare-name argument covers `db.globals` (the
+/// checker's `lookup` falls through to it with NO use edge, and the
+/// referrer's IR bakes the global's EXACT slot type) and `db.extern_consts`
+/// (folded as i64 literals into referrers' code). All three are folded
+/// here, sorted, so an edit anywhere recompiles every module whose
+/// lowered code consumed the old surface.
 fn fold_global_type_surface(db: &CheckDb, text: &mut String) {
     let mut recs: Vec<(&String, &RecordInfo)> = db.records.iter().collect();
     recs.sort_by(|a, b| a.0.cmp(b.0));
     for (n, r) in recs {
         text.push_str(&format!("rec:{n}={}\n", canon(r)));
+    }
+    // F31(a): the global STORAGE surface — name + exact type.
+    let mut globs: Vec<(&String, &Type)> = db.globals.iter().collect();
+    globs.sort_by(|a, b| a.0.cmp(b.0));
+    for (n, t) in globs {
+        text.push_str(&format!("glob:{n}={}\n", canon(t)));
+    }
+    // F31(b): the foldable extern constants — name + VALUE (a changed C
+    // constant must recompile every module that folded the old literal).
+    let mut ecs: Vec<(&String, &i64)> = db.extern_consts.iter().collect();
+    ecs.sort_by(|a, b| a.0.cmp(b.0));
+    for (n, v) in ecs {
+        text.push_str(&format!("ec:{n}={v}\n"));
     }
     let mut ens: Vec<(&String, &Vec<String>)> = db.enums.iter().collect();
     ens.sort_by(|a, b| a.0.cmp(b.0));

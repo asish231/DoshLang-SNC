@@ -304,7 +304,12 @@ impl IrModule {
             acc = acc.saturating_add(dbg_id_span(&p.dbg));
         }
         // Names defined anywhere in the merge (drives the external-declare
-        // drop). Collected first, over every part's define lines.
+        // drop). Collected first, over every part: `define` lines AND
+        // NON-external global-definition lines — glue's `@sn_g_* = global
+        // ...` storage and `@vtab_*` arrays are definitions just as much
+        // as functions are, so a module's `@sn_g_x = external global ...`
+        // must drop next to them (F32: a duplicate global declaration
+        // next to its definition is invalid `.ll`).
         let mut defined: HashSet<String> = HashSet::new();
         for p in &parts {
             for f in &p.functions {
@@ -313,6 +318,13 @@ impl IrModule {
                         if let Some(name) = crate::llvm::defined_fn_name(line) {
                             defined.insert(name.to_string());
                         }
+                    }
+                }
+            }
+            for g in &p.globals {
+                if !g.contains(" = external ") {
+                    if let Some(name) = global_line_name(g) {
+                        defined.insert(name);
                     }
                 }
             }
