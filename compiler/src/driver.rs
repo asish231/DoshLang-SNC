@@ -326,13 +326,59 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     let tmp = tempfile_ll(&opts.input);
     fs::write(&tmp, &llvm_ir).map_err(|e| e.to_string())?;
     if is_wasm {
-        compile_wasm(&opts, &tmp, &out_bin, &triple, &ir, &link_libs, runtime.as_deref())?;
+        compile_wasm(
+            &opts,
+            &tmp,
+            &out_bin,
+            &triple,
+            &ir,
+            &link_libs,
+            runtime.as_deref(),
+            &runtime_bytes,
+        )?;
         let _ = fs::remove_file(&tmp);
     } else {
+        // S2 / RTO: stop recompiling the unchanged runtime.c on every edit
+        // — fetch (or compile once and cache) its object, keyed by the
+        // inputs that determine it. Flags replicate exactly what the old
+        // single invocation passed to the C compile: -O{opt}, -g at -O0,
+        // --target when explicit, -pthread when the link adds it.
+        let want_pthread = !opts.freestanding && !opts.no_runtime && !triple.contains("windows");
+        let rt_o: Option<PathBuf> = match runtime.as_ref() {
+            Some(rt) => {
+                let explicit_target = opts.target.is_some();
+                let triple_key = if explicit_target {
+                    triple.clone()
+                } else {
+                    format!("host:{triple}")
+                };
+                let fp = cache::runtime_fingerprint(
+                    &runtime_bytes,
+                    &opts.clang,
+                    &triple_key,
+                    &opts.opt,
+                    opts.coverage,
+                    opts.opt == "0",
+                    false,
+                    want_pthread,
+                );
+                Some(runtime_object(
+                    &opts.clang,
+                    rt,
+                    &fp,
+                    explicit_target.then_some(triple.as_str()),
+                    &opts.opt,
+                    opts.opt == "0",
+                    false,
+                    want_pthread,
+                )?)
+            }
+            None => None,
+        };
         let mut cmd = Command::new(&opts.clang);
         cmd.arg(&tmp);
-        if let Some(rt) = &runtime {
-            cmd.arg(rt);
+        if let Some(ro) = &rt_o {
+            cmd.arg(ro);
         }
         cmd.arg(format!("-O{}", opts.opt))
             .arg("-o")
@@ -428,6 +474,69 @@ fn find_wasm_linker() -> Result<(PathBuf, bool), String> {
     Err("no WebAssembly linker found (install `lld` / `wasm-ld`, or ensure rustup's `rust-lld` is available)".into())
 }
 
+/// S2 / RTO (v2_06_rto_cache.md): fetch the cached runtime object for
+/// `fp`, or compile the runtime once and cache it. The object depends only
+/// on the fingerprint's inputs — runtime bytes, clang identity, triple,
+/// opt and the `-g` / `-ffreestanding -fno-builtin` / `-pthread` flags —
+/// never on snc's own identity or the user program, so one object serves
+/// every later edit-build until the toolchain or runtime changes. This
+/// removes the single largest backend tax on the edit loop: recompiling
+/// the unchanged 10.7k-line `runtime.c` was 89.7% of a cold -O2
+/// `hello_world` build (569 ms of 634 ms).
+fn runtime_object(
+    clang: &str,
+    runtime: &Path,
+    fp: &str,
+    target_arg: Option<&str>,
+    opt: &str,
+    debug_g: bool,
+    freestanding_flags: bool,
+    pthread: bool,
+) -> Result<PathBuf, String> {
+    if let Some(hit) = cache::rto_get(fp) {
+        return Ok(hit);
+    }
+    let tmp_obj =
+        std::env::temp_dir().join(format!("snc-rto-{}-{}.o", std::process::id(), next_tmp_seq()));
+    let mut cc = Command::new(clang);
+    if let Some(t) = target_arg {
+        cc.arg(format!("--target={t}"));
+    }
+    if freestanding_flags {
+        cc.arg("-ffreestanding").arg("-fno-builtin");
+    }
+    cc.arg(format!("-O{opt}"));
+    if debug_g {
+        cc.arg("-g");
+    }
+    if pthread {
+        cc.arg("-pthread");
+    }
+    cc.arg("-c").arg(runtime).arg("-o").arg(&tmp_obj);
+    let st = cc
+        .output()
+        .map_err(|e| format!("failed to run clang on runtime: {e}"))?;
+    if !st.status.success() {
+        let _ = fs::remove_file(&tmp_obj);
+        return Err(format!(
+            "clang (runtime) failed:\n{}\n{}",
+            String::from_utf8_lossy(&st.stdout),
+            String::from_utf8_lossy(&st.stderr)
+        ));
+    }
+    if cache::cache_enabled() {
+        if let Ok(bytes) = fs::read(&tmp_obj) {
+            cache::rto_put(fp, &bytes);
+            let _ = fs::remove_file(&tmp_obj);
+            if let Some(hit) = cache::rto_get(fp) {
+                return Ok(hit);
+            }
+        }
+    }
+    // Cache disabled or the write failed: use the fresh temp object.
+    Ok(tmp_obj)
+}
+
 fn compile_wasm(
     opts: &CompileOptions,
     ll_path: &Path,
@@ -436,11 +545,11 @@ fn compile_wasm(
     ir: &crate::ir::IrModule,
     extra_objs: &[String],
     runtime: Option<&Path>,
+    runtime_bytes: &[u8],
 ) -> Result<(), String> {
     let pid = std::process::id();
     let seq = next_tmp_seq();
     let sn_obj = std::env::temp_dir().join(format!("snc-wasm-{pid}-{seq}.o"));
-    let rt_obj = std::env::temp_dir().join(format!("snc-wasm-rt-{pid}-{seq}.o"));
 
     let mut cc = Command::new(&opts.clang);
     cc.arg(format!("--target={triple}"))
@@ -465,25 +574,30 @@ fn compile_wasm(
 
     let mut objs = vec![sn_obj.clone()];
     if let Some(rt) = runtime {
-        let mut rcc = Command::new(&opts.clang);
-        rcc.arg(format!("--target={triple}"))
-            .arg("-ffreestanding")
-            .arg(format!("-O{}", opts.opt))
-            .arg("-c")
-            .arg(rt)
-            .arg("-o")
-            .arg(&rt_obj);
-        let rst = rcc.output().map_err(|e| format!("failed to run clang on runtime: {e}"))?;
-        if !rst.status.success() {
-            let _ = fs::remove_file(&sn_obj);
-            let _ = fs::remove_file(&rt_obj);
-            return Err(format!(
-                "clang (wasm runtime) failed:\n{}\n{}",
-                String::from_utf8_lossy(&rst.stdout),
-                String::from_utf8_lossy(&rst.stderr)
-            ));
-        }
-        objs.push(rt_obj.clone());
+        // S2 / RTO: the wasm runtime object is keyed by its own inputs and
+        // reused across builds; `-ffreestanding -fno-builtin` match the
+        // pre-split invocation. No `-g` on this path today.
+        let fp = cache::runtime_fingerprint(
+            runtime_bytes,
+            &opts.clang,
+            triple,
+            &opts.opt,
+            opts.coverage,
+            false,
+            true,
+            false,
+        );
+        let rt_o = runtime_object(
+            &opts.clang,
+            rt,
+            &fp,
+            Some(triple),
+            &opts.opt,
+            false,
+            true,
+            false,
+        )?;
+        objs.push(rt_o);
     }
 
     let (linker, needs_flavor) = find_wasm_linker()?;
@@ -510,7 +624,6 @@ fn compile_wasm(
     ld.arg("-o").arg(out_wasm);
     let lst = ld.output().map_err(|e| format!("failed to run wasm linker: {e}"))?;
     let _ = fs::remove_file(&sn_obj);
-    let _ = fs::remove_file(&rt_obj);
     if !lst.status.success() {
         return Err(format!(
             "wasm-ld failed:\n{}\n{}",
@@ -603,6 +716,12 @@ enum OpaquePtrFlag {
 /// redirecting output. A `--version` probe cannot catch that, so compile a
 /// tiny opaque-pointer `.ll` for real (flag positioned after `-o`, exactly
 /// like the build command) and use whichever spelling yields the object.
+///
+/// S2: probe `[]` FIRST (the clang 15+ default — one call on every modern
+/// toolchain, instead of the two guaranteed-to-fail legacy probes costing
+/// ~44 ms per cold CLI link on Apple clang 21), then the cc1 passthrough,
+/// then the legacy driver flag; the verdict is persisted per clang identity
+/// in the cache dir, so later runs skip probing entirely.
 fn opaque_pointer_flag(clang: &str) -> Option<OpaquePtrFlag> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<OpaquePtrFlag>>>> =
         std::sync::OnceLock::new();
@@ -613,16 +732,51 @@ fn opaque_pointer_flag(clang: &str) -> Option<OpaquePtrFlag> {
             return *hit;
         }
     }
-    // Try the driver flag first (single arg), then the cc1 passthrough.
-    let found = if probe_opaque_flag(clang, &["-opaque-pointers"]) {
-        Some(OpaquePtrFlag::Driver)
+    // Second path: the persisted per-toolchain verdict.
+    let probe_name = format!(
+        "clang-opaque-{}.probe",
+        cache::id_hash(&cache::clang_id(clang))
+    );
+    if cache::cache_enabled() {
+        if let Ok(txt) = fs::read_to_string(cache::cache_dir().join(&probe_name)) {
+            let found = match txt.trim() {
+                "driver" => Some(OpaquePtrFlag::Driver),
+                "xclang" => Some(OpaquePtrFlag::Xclang),
+                _ => None,
+            };
+            if let Ok(mut map) = cache.lock() {
+                map.insert(clang.to_string(), found);
+            }
+            return found;
+        }
+    }
+    // `[]` first (opaque-by-default), then the cc1 passthrough, then the
+    // legacy driver flag last (some drivers misparse it as `-o`).
+    let default_works = probe_opaque_flag(clang, &[]);
+    let found = if default_works {
+        None
     } else if probe_opaque_flag(clang, &["-Xclang", "-opaque-pointers"]) {
         Some(OpaquePtrFlag::Xclang)
+    } else if probe_opaque_flag(clang, &["-opaque-pointers"]) {
+        Some(OpaquePtrFlag::Driver)
     } else {
-        None
+        // Nothing works; no flag helps. Let the real build surface the
+        // toolchain's error instead of caching a bogus verdict.
+        if let Ok(mut map) = cache.lock() {
+            map.insert(clang.to_string(), None);
+        }
+        return None;
     };
     if let Ok(mut map) = cache.lock() {
         map.insert(clang.to_string(), found);
+    }
+    if cache::cache_enabled() {
+        let tag = match found {
+            Some(OpaquePtrFlag::Driver) => "driver",
+            Some(OpaquePtrFlag::Xclang) => "xclang",
+            None => "none",
+        };
+        cache::put_probe(&probe_name, tag.as_bytes());
     }
     found
 }
@@ -769,14 +923,22 @@ pub fn compile_debug(input: &Path, output: &Path, clang: &str) -> Result<(), Str
     push_opaque_pointer_flag(&mut cc, clang);
     run(cc, "clang -c sn.ll")?;
 
-    let mut cc = Command::new(clang);
-    cc.arg("-c")
-        .arg(&runtime)
-        .arg("-O0")
-        .arg("-g")
-        .arg("-o")
-        .arg(&rt_o);
-    run(cc, "clang -c runtime.c")?;
+    // S2 / RTO: reuse the cached -O0 -g runtime object when present. The
+    // copy into the workdir keeps `snc debug`'s contract of preserved
+    // intermediates for dsymutil/lldb.
+    let rt_bytes = fs::read(&runtime).unwrap_or_default();
+    let rt_fp = cache::runtime_fingerprint(
+        &rt_bytes,
+        clang,
+        &format!("host:{}", default_triple()),
+        "0",
+        false,
+        true,
+        false,
+        false,
+    );
+    let rt_src = runtime_object(clang, &runtime, &rt_fp, None, "0", true, false, false)?;
+    fs::copy(&rt_src, &rt_o).map_err(|e| e.to_string())?;
 
     let mut link = Command::new(clang);
     link.arg(&sn_o).arg(&rt_o).arg("-O0").arg("-g").arg("-o").arg(output);

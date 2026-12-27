@@ -73,6 +73,50 @@ pub fn compiler_id() -> String {
     id
 }
 
+/// S2 / RTO (v2_06_rto_cache.md): fingerprint of the precompiled runtime
+/// object — exactly the inputs that determine `clang -c runtime.c` output:
+///
+/// * `runtime_bytes` — already distinguishes `runtime.c` from
+///   `runtime_freestanding.c`, and covers snc-side edits to the runtime;
+/// * `clang_id` — toolchain identity (resolved path + size/mtime);
+/// * `triple` — pass a key that also encodes whether `--target` was
+///   explicit (`host:<triple>` vs the bare triple), because the flag
+///   changes the object;
+/// * `opt`, `coverage`, `debug_g` (`-g`), `freestanding`
+///   (`-ffreestanding -fno-builtin`), `pthread` — the flag set the three
+///   compile sites actually pass.
+///
+/// Deliberately **excludes** `compiler_id()`: the object depends on clang,
+/// not on snc — rebuilding snc must not invalidate cached runtime objects.
+pub fn runtime_fingerprint(
+    runtime_bytes: &[u8],
+    clang: &str,
+    triple: &str,
+    opt: &str,
+    coverage: bool,
+    debug_g: bool,
+    freestanding: bool,
+    pthread: bool,
+) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = mix(h, "rto-v1");
+    h = fnv(h, runtime_bytes);
+    h = fnv(h, &[0xff]);
+    h = mix(h, &clang_id(clang));
+    h = mix(h, triple);
+    h = mix(h, opt);
+    h = mix(h, if coverage { "cov=1" } else { "cov=0" });
+    h = mix(h, if debug_g { "g=1" } else { "g=0" });
+    h = mix(h, if freestanding { "fstand=1" } else { "fstand=0" });
+    h = mix(h, if pthread { "pthread=1" } else { "pthread=0" });
+    format!("{h:016x}")
+}
+
+/// FNV-1a-64 of a string as a hex key (used for toolchain probe files).
+pub fn id_hash(s: &str) -> String {
+    format!("{:016x}", fnv(0xcbf29ce484222325, s.as_bytes()))
+}
+
 /// Stable fingerprint over everything that can change the build output.
 pub fn fingerprint(
     files: &[SourceFile],
@@ -168,9 +212,50 @@ pub fn put(fp: &str, llvm_ir: &str, binary: Option<&[u8]>) {
     prune(&dir);
 }
 
+/// Path of the cached runtime object for `fp` (S2 / RTO).
+pub fn rto_path(fp: &str) -> PathBuf {
+    cache_dir().join(format!("{fp}.rto"))
+}
+
+/// Look up a precompiled runtime object. `None` when the cache is off or
+/// the object is not present (the caller compiles it and calls `rto_put`).
+pub fn rto_get(fp: &str) -> Option<PathBuf> {
+    if !cache_enabled() {
+        return None;
+    }
+    let p = rto_path(fp);
+    p.is_file().then_some(p)
+}
+
+/// Install compiled runtime-object bytes atomically (S2 / RTO).
+pub fn rto_put(fp: &str, bytes: &[u8]) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    write_atomic(&dir.join(format!("{fp}.rto")), bytes);
+    prune(&dir);
+}
+
+/// Persist a small toolchain probe file (e.g. the opaque-pointer verdict,
+/// "none" / "driver" / "xclang") atomically in the cache dir (S2).
+pub fn put_probe(name: &str, content: &[u8]) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    write_atomic(&dir.join(name), content);
+}
+
+/// Thread-safe atomic replace: the temp name carries the pid AND a
+/// process-global sequence counter, so `snc test -j` workers (and any
+/// multithreaded caller) can never collide on the same temp file the way a
+/// pid-only name could.
 fn write_atomic(path: &Path, bytes: &[u8]) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp-{}",
+        "{}.tmp-{}-{seq}",
         path.extension().and_then(|e| e.to_str()).unwrap_or("dat"),
         std::process::id()
     ));
@@ -180,14 +265,25 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     let _ = std::fs::rename(&tmp, path);
 }
 
-/// Keep the newest 256 entries (by mtime); drop older `.bin`/`.ll` pairs.
+/// Keep the newest entries (by mtime); drop older ones. `.bin`/`.ll` pairs
+/// share the main budget; `.rto` runtime objects, `.deps` pre-check
+/// manifests and `.probe` toolchain probes each get their own small cap so
+/// one kind cannot evict another.
 fn prune(dir: &Path) {
     const KEEP: usize = 256;
+    const KEEP_RTO: usize = 16;
+    const KEEP_DEPS: usize = 128;
+    const KEEP_PROBE: usize = 32;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut bins: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut lone_ll: Vec<PathBuf> = Vec::new();
+    let mut aux: Vec<(&'static str, usize, Vec<(std::time::SystemTime, PathBuf)>)> = vec![
+        ("rto", KEEP_RTO, Vec::new()),
+        ("deps", KEEP_DEPS, Vec::new()),
+        ("probe", KEEP_PROBE, Vec::new()),
+    ];
     for e in entries.flatten() {
         let p = e.path();
         match p.extension().and_then(|x| x.to_str()) {
@@ -203,7 +299,16 @@ fn prune(dir: &Path) {
                     lone_ll.push(p);
                 }
             }
-            _ => {}
+            Some(other) => {
+                if let Some((_, _, v)) = aux.iter_mut().find(|(ext, _, _)| *ext == other) {
+                    if let Ok(m) = e.metadata() {
+                        if let Ok(t) = m.modified() {
+                            v.push((t, p));
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
     bins.sort_by_key(|(t, _)| *t);
@@ -216,6 +321,13 @@ fn prune(dir: &Path) {
     if lone_ll.len() > KEEP {
         let drop = lone_ll.len() - KEEP;
         for p in lone_ll.into_iter().take(drop) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    for (_, keep, mut v) in aux {
+        v.sort_by_key(|(t, _)| *t);
+        let drop = v.len().saturating_sub(keep);
+        for (_, p) in v.into_iter().take(drop) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -278,5 +390,89 @@ mod tests {
         assert_ne!(base, fp(&files(), "2", &["m".to_string()], false, b"rt"));
         assert_ne!(base, fp(&files(), "2", &[], true, b"rt"));
         assert_ne!(base, fp(&files(), "2", &[], false, b"rt2"));
+    }
+
+    #[test]
+    fn runtime_fingerprint_covers_each_input_independently() {
+        let base = rt(b"rt", "t0", "2", false, false, false, false);
+        // Runtime bytes (also distinguishes the freestanding variant's file).
+        assert_ne!(base, rt(b"rt2", "t0", "2", false, false, false, false));
+        // Clang identity (a different clang name resolves differently).
+        let a = runtime_fingerprint(b"rt", "clang-a", "t0", "2", false, false, false, false);
+        let b = runtime_fingerprint(b"rt", "clang-b", "t0", "2", false, false, false, false);
+        assert_ne!(a, b);
+        // Triple / opt / coverage / -g / -ffreestanding / -pthread.
+        assert_ne!(base, rt(b"rt", "t1", "2", false, false, false, false));
+        assert_ne!(base, rt(b"rt", "t0", "0", false, false, false, false));
+        assert_ne!(base, rt(b"rt", "t0", "2", true, false, false, false));
+        assert_ne!(base, rt(b"rt", "t0", "2", false, true, false, false));
+        assert_ne!(base, rt(b"rt", "t0", "2", false, false, true, false));
+        assert_ne!(base, rt(b"rt", "t0", "2", false, false, false, true));
+        assert_eq!(base, rt(b"rt", "t0", "2", false, false, false, false));
+    }
+
+    /// The hash must be byte-exact what the documented mix chain produces —
+    /// which does NOT include `compiler_id()`. Rebuilding snc must not
+    /// invalidate cached runtime objects.
+    #[test]
+    fn runtime_fingerprint_excludes_compiler_identity() {
+        let got = runtime_fingerprint(b"rt", "clang-x", "t0", "2", true, false, false, false);
+        let mut h: u64 = 0xcbf29ce484222325;
+        h = mix(h, "rto-v1");
+        h = fnv(h, b"rt");
+        h = fnv(h, &[0xff]);
+        h = mix(h, &clang_id("clang-x"));
+        h = mix(h, "t0");
+        h = mix(h, "2");
+        h = mix(h, "cov=1");
+        h = mix(h, "g=0");
+        h = mix(h, "fstand=0");
+        h = mix(h, "pthread=0");
+        assert_eq!(got, format!("{h:016x}"));
+    }
+
+    /// `snc test -j` workers race on `.rto` misses: parallel writers must
+    /// never collide on a temp file or corrupt each other's objects. The
+    /// count stays within the prune budget so no writer loses its file to
+    /// the cap.
+    #[test]
+    fn rto_put_is_thread_safe_under_parallel_writers() {
+        let dir = std::env::temp_dir().join(format!("snc_rto_race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("SNC_CACHE_DIR", &dir);
+        const THREADS: usize = 8;
+        const PER: usize = 2;
+        let fps: Vec<String> = (0..THREADS)
+            .map(|t| (0..PER).map(move |i| format!("race{t:02}{i:02}")).collect::<Vec<_>>())
+            .flatten()
+            .collect();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let fps = &fps;
+                s.spawn(move || {
+                    for (i, fp) in fps[t * PER..(t + 1) * PER].iter().enumerate() {
+                        let bytes = format!("payload-{t}-{i}").into_bytes();
+                        rto_put(fp, &bytes);
+                    }
+                });
+            }
+        });
+        for (n, fp) in fps.iter().enumerate() {
+            let t = n / PER;
+            let i = n % PER;
+            let got = std::fs::read(rto_path(fp)).unwrap_or_default();
+            assert_eq!(
+                got,
+                format!("payload-{t}-{i}").into_bytes(),
+                "parallel rto writes must not corrupt each other"
+            );
+        }
+        std::env::remove_var("SNC_CACHE_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rt(bytes: &[u8], triple: &str, opt: &str, cov: bool, g: bool, fs: bool, pt: bool) -> String {
+        runtime_fingerprint(bytes, "clang-probe-nonexistent-xyz", triple, opt, cov, g, fs, pt)
     }
 }
