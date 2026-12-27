@@ -387,6 +387,10 @@ pub fn annotate_all(report: &CheckDump) -> Vec<Annotated<'_>> {
 pub struct CheckDump {
     pub files: Vec<SourceFile>,
     pub diag: Diagnostics,
+    /// Z0.1/GOALBOARD: every contract atom's verdict (all three arms,
+    /// including the silent Discharged one), for the `## Contract goals`
+    /// section and the exit-code gate.
+    pub goals: Vec<crate::check::GoalRecord>,
 }
 
 impl CheckDump {
@@ -398,6 +402,21 @@ impl CheckDump {
     }
     pub fn passed(&self) -> bool {
         self.diag.is_empty()
+    }
+    /// True when any goal was REFUTED — the engine proved the negation, so
+    /// the runtime assertion is a guaranteed abort (Z0.1: this never
+    /// blesses a build as PASSED again).
+    pub fn refuted(&self) -> bool {
+        self.goals.iter().any(|g| g.verdict == "REFUTED")
+    }
+    /// (total, discharged, degraded, refuted) — the header's board counts.
+    pub fn board_summary(&self) -> (usize, usize, usize, usize) {
+        (
+            self.goals.len(),
+            self.goals.iter().filter(|g| g.verdict == "DISCHARGED").count(),
+            self.goals.iter().filter(|g| g.verdict == "DEGRADED").count(),
+            self.goals.iter().filter(|g| g.verdict == "REFUTED").count(),
+        )
     }
 }
 
@@ -448,14 +467,30 @@ pub fn render_catalog_markdown(version: &str) -> String {
 pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> String {
     let mut out = String::new();
     out.push_str("# snc llm-dump — SNlang agent primer\n\n");
-    let status = if report.passed() { "PASSED" } else { "FAILED" };
+    // Z0.1: a file whose contract was REFUTED is never "PASSED" — the
+    // engine proved the negation from the program's own facts, so the
+    // runtime assertion is a guaranteed abort (exit 2 in run_llm_dump).
+    let status = if !report.passed() {
+        "FAILED"
+    } else if report.refuted() {
+        "REFUTED"
+    } else {
+        "PASSED"
+    };
     out.push_str(&format!(
-        "snc version: {version} · registry version: {REGISTRY_VERSION} · file: {file} · check: {status} ({} error{}, {} warning{})\n\n",
+        "snc version: {version} · registry version: {REGISTRY_VERSION} · file: {file} · check: {status} ({} error{}, {} warning{})",
         report.errors(),
         if report.errors() == 1 { "" } else { "s" },
         report.warnings(),
         if report.warnings() == 1 { "" } else { "s" },
     ));
+    if !report.goals.is_empty() {
+        let (total, d, o, r) = report.board_summary();
+        out.push_str(&format!(
+            " · goals: {total} atoms — {d} discharged, {o} degraded, {r} refuted"
+        ));
+    }
+    out.push_str("\n\n");
     out.push_str("## Diagnostics\n\n");
     if report.errors() + report.warnings() == 0 {
         out.push_str("None — the file checks clean.\n\n");
@@ -472,6 +507,43 @@ pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> St
             }
             None => out.push_str("- code: none (uncoded diagnostic; the E03xx-E06xx re-coding band is allocated but not yet emitted)\n\n"),
         }
+    }
+    // Z0.1/GOALBOARD: the contract goal board — every atom's verdict,
+    // including the discharged ones the diagnostics never mention. Names
+    // derive from code shape ({fn}::{clause}#{ordinal}); copy them, never
+    // guess one. Non-discharged rows carry the facts the engine had.
+    if !report.goals.is_empty() {
+        let (total, d, o, r) = report.board_summary();
+        out.push_str(&format!(
+            "## Contract goals — {total} atoms · {d} DISCHARGED · {o} DEGRADED (open) · {r} REFUTED\n\n"
+        ));
+        out.push_str(
+            "A REFUTED atom means the engine proved the negation from the program's own facts: the runtime assertion will always fail — fix the body or the caller, never the clause. A DEGRADED atom is a typed runtime assertion ([E-0702], W-CONTRACT above). `facts the engine had` is what the engine KNEW, not what is true everywhere.\n\n",
+        );
+        for g in &report.goals {
+            let (line, col) = report
+                .files
+                .get(g.span.file as usize)
+                .map(|f| f.loc(g.span.start as usize))
+                .unwrap_or((0, 0));
+            let path = report
+                .files
+                .get(g.span.file as usize)
+                .map(|f| f.path.as_str())
+                .unwrap_or("?");
+            out.push_str(&format!(
+                "- `{}` '{}' — {} — {} at {} ({}:{}:{})",
+                g.name, g.atom_text, g.tier, g.verdict, g.site, path, line, col
+            ));
+            if g.verified {
+                out.push_str(" · verified fn");
+            }
+            out.push('\n');
+            if !g.facts.is_empty() {
+                out.push_str(&format!("    {}\n", g.facts));
+            }
+        }
+        out.push('\n');
     }
     out.push_str(&render_catalog_markdown(version));
     out
@@ -513,6 +585,30 @@ pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_
             })
         })
         .collect();
+    // Z0.1/GOALBOARD: the goal board, machine-shaped.
+    let goals: Vec<serde_json::Value> = report
+        .goals
+        .iter()
+        .map(|g| {
+            let (line, col) = report
+                .files
+                .get(g.span.file as usize)
+                .map(|f| f.loc(g.span.start as usize))
+                .unwrap_or((0, 0));
+            serde_json::json!({
+                "name": g.name,
+                "atom": g.atom_text,
+                "tier": g.tier,
+                "verdict": g.verdict,
+                "site": g.site,
+                "line": line,
+                "col": col,
+                "verified": g.verified,
+                "facts": g.facts,
+            })
+        })
+        .collect();
+    let (total, d, o, r) = report.board_summary();
     serde_json::json!({
         "snc_version": version,
         "registry_version": REGISTRY_VERSION,
@@ -521,8 +617,11 @@ pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_
             "passed": report.passed(),
             "errors": report.errors(),
             "warnings": report.warnings(),
+            "refuted": report.refuted(),
+            "goals": { "total": total, "discharged": d, "degraded": o, "refuted": r },
         },
         "diagnostics": diagnostics,
+        "contract_goals": goals,
         "catalog": render_catalog_json(version)["catalog"],
     })
 }

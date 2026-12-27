@@ -250,7 +250,7 @@ int64_t sn_euclid_mod_i64(int64_t a, int64_t b) {
 
 /* Runtime Lifecycle & ARC */
 void sn_rt_init(int argc, char **argv) { (void)argc; (void)argv; }
-void sn_rt_shutdown(void) {}
+void sn_rt_shutdown(int64_t exit_code) { (void)exit_code; }
 void sn_retain(void *p) { (void)p; }
 void sn_release(void *p) { (void)p; }
 

@@ -676,7 +676,11 @@ fn ffi_extern() {
 
     assert_out(
         "examples/ffi_extern.sn",
-        "42\n7\n1234\n255\n5\n7\n4242\n4243\n65\n",
+        // Z0.3: the 5th value is cast(sqrt(2.5), int) — sqrt of the DEC
+        // 2.5, which the old lowering computed on the raw scaled integer
+        // (25) and printed 5. With the divide-by-10^scale coercion it is
+        // sqrt(2.5) = 1.58 → 1.
+        "42\n7\n1234\n255\n1\n7\n4242\n4243\n65\n",
     );
 }
 

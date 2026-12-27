@@ -132,13 +132,20 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
         if defined.contains("sn_init_globals") {
             s.push_str("  call void @sn_init_globals()\n");
         }
+        // Z0.7: the exit code of `fn main() -> int` is the process exit
+        // code — the old wrapper dropped the i64 and hardcoded
+        // `ret i32 0`. The code also rides into sn_rt_shutdown so the
+        // runtime's teardown sees it.
         if module.main_ret_void {
             s.push_str("  call void @sn_fn_main()\n");
+            s.push_str("  call void @sn_rt_shutdown(i64 0)\n");
+            s.push_str("  ret i32 0\n");
         } else {
-            s.push_str("  call i64 @sn_fn_main()\n");
+            s.push_str("  %rc = call i64 @sn_fn_main()\n");
+            s.push_str("  call void @sn_rt_shutdown(i64 %rc)\n");
+            s.push_str("  %rc32 = trunc i64 %rc to i32\n");
+            s.push_str("  ret i32 %rc32\n");
         }
-        s.push_str("  call void @sn_rt_shutdown()\n");
-        s.push_str("  ret i32 0\n");
         s.push_str("}\n");
     }
     for grp in &attr_groups {
@@ -244,6 +251,7 @@ declare i64 @sn_str_len(ptr)
 declare ptr @sn_str_cstr(ptr)
 declare ptr @sn_str_concat(ptr, ptr)
 declare i64 @sn_str_eq(ptr, ptr)
+declare i64 @sn_str_cmp(ptr, ptr)
 declare ptr @sn_str_slice(ptr, i64, i64)
 declare i64 @sn_str_contains(ptr, ptr)
 declare i64 @sn_str_find(ptr, ptr)
@@ -381,7 +389,7 @@ declare void @sn_lock_rel(ptr)
 declare void @sn_spawn(ptr, ptr)
 declare void @sn_go_spawn(ptr, ptr)
 declare void @sn_rt_init(i32, ptr)
-declare void @sn_rt_shutdown()
+declare void @sn_rt_shutdown(i64)
 declare void @sn_retain(ptr)
 declare void @sn_release(ptr)
 declare ptr @sn_clos_new(ptr, ptr)

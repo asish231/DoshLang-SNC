@@ -3489,6 +3489,19 @@ impl Cx<'_> {
                         }
                         return (eq, Type::Bool);
                     }
+                    if lt == Type::Str && matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) {
+                        // Z0.4: ordered string comparison — lexicographic
+                        // byte order via the runtime. The old lowering fell
+                        // through to `icmp <pred> i64` on the two ptr values
+                        // and died inside clang ("'%t1' defined with type
+                        // 'ptr' but expected 'i64'").
+                        let sc = self.t();
+                        self.line(&format!("{sc} = call i64 @sn_str_cmp(ptr {l}, ptr {r})"));
+                        self.line(&format!("{c} = icmp {pred} i64 {sc}, 0"));
+                        let z = self.t();
+                        self.line(&format!("{z} = zext i1 {c} to i64"));
+                        return (z, Type::Bool);
+                    }
                     if matches!(op, BinOp::Eq | BinOp::Ne) {
                         self.line(&format!("{c} = icmp {pred} ptr {l}, {r}"));
                     } else {
@@ -3818,6 +3831,13 @@ impl Cx<'_> {
                         // integer constant annotated as one.
                         let v2 = if *t == Type::Float {
                             v.clone()
+                        } else if let Type::Dec(_) = t {
+                            // Z0.3: a Dec value is a SCALED integer
+                            // (`2.0` is the i64 20 at scale 1) — coerce
+                            // through the divide-by-10^scale path, never
+                            // sitofp the raw scale: `sqrt(2.0)` used to
+                            // print 4.47… (sqrt(20)).
+                            self.coerce(v.clone(), t, &Type::Float).0
                         } else {
                             let r = self.t();
                             self.line(&format!("{r} = sitofp i64 {v} to double"));
@@ -7164,7 +7184,7 @@ impl Cx<'_> {
             return r;
         }
         // float -> float identity handled above
-        match (from, to) {
+        let v = match (from, to) {
             (_, Type::Str) => self.to_str(v, from),
             (_, Type::Float) if *from == Type::Str => {
                 let r = self.t();
@@ -7188,7 +7208,21 @@ impl Cx<'_> {
             (Type::Dec(_), Type::Int) => v,
             (Type::Int, Type::Bool) | (Type::Bool, Type::Int) => v,
             _ => v,
-        }
+        };
+        // Z0.5: cast(<int>, ptr) is the explicit-address escape — lower it
+        // as a real inttoptr, never by formatting the integer as a pointer
+        // constant (`ptr 0` is invalid LLVM; the implicit raw-int-to-ptr
+        // passthrough at extern params is now a checked error).
+        let v = if matches!(to, Type::Ptr)
+            && (matches!(from, Type::Int | Type::U64) || from.is_fixed_int())
+        {
+            let r = self.t();
+            self.line(&format!("{r} = inttoptr i64 {v} to ptr"));
+            r
+        } else {
+            v
+        };
+        v
     }
 
     fn coerce(&mut self, v: String, from: &Type, to: &Type) -> (String, Type) {

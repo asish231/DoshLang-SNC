@@ -824,6 +824,20 @@ impl<'a, 'b> FnBodyCtx<'a, 'b> {
                     self.i64_const(1);
                     self.op(0x85); // i64.xor
                 }
+                BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                    // Z0.4: ordered string comparison via the runtime — the
+                    // same lexicographic byte order as the native backend
+                    // (was: an "unsupported operator" error here).
+                    self.op_u32(0x10, self.m.imp("rt", "sn_str_cmp"));
+                    self.i64_const(0);
+                    match op {
+                        BinOp::Lt => self.op(0x53),
+                        BinOp::Gt => self.op(0x55),
+                        BinOp::Le => self.op(0x57),
+                        _ => self.op(0x59),
+                    }
+                    self.op(0xAC); // i64.extend_i32_u
+                }
                 _ => return Err("unsupported string binary operator in in-browser snc_web".into()),
             }
             return Ok(());
@@ -947,11 +961,10 @@ impl<'a, 'b> FnBodyCtx<'a, 'b> {
     }
 
     fn finish(mut self, init_stmts: Option<&[Stmt]>) -> Result<Vec<u8>, String> {
-        if let Some(init_id) = self.init_fn_idx {
-            if self.is_main {
-                self.op_u32(0x10, init_id);
-            }
-        }
+        // Z0.6: the globals-init call used to be emitted HERE — after the
+        // body — so `int G = 42; fn main() { print(G) }` read G as 0. The
+        // call is now emitted at the START of main's body (see the emit
+        // loop); this function only finishes what was already emitted.
         if let Some(stmts) = init_stmts {
             self.emit_stmts(stmts)?;
         }
@@ -1009,6 +1022,7 @@ fn emit_wasm_module(prog: &Program, db: &CheckDb) -> Result<Vec<u8>, String> {
     m.add_import("rt", "sn_str_concat", vec![ValType::I32, ValType::I32], Some(ValType::I32));
     m.add_import("rt", "sn_str_len", vec![ValType::I32], Some(ValType::I64));
     m.add_import("rt", "sn_str_eq", vec![ValType::I32, ValType::I32], Some(ValType::I64));
+    m.add_import("rt", "sn_str_cmp", vec![ValType::I32, ValType::I32], Some(ValType::I64));
     m.add_import("rt", "sn_str_from_i64", vec![ValType::I64], Some(ValType::I32));
     m.add_import("rt", "sn_str_from_bool", vec![ValType::I64], Some(ValType::I32));
     m.add_import("rt", "sn_print_str", vec![ValType::I32], None);
@@ -1138,6 +1152,14 @@ fn emit_wasm_module(prog: &Program, db: &CheckDb) -> Result<Vec<u8>, String> {
     for (i, f) in user_fns.iter().enumerate() {
         let (ref p_list, ret_vt, is_main) = fn_sigs_resolved[i];
         let mut ctx = FnBodyCtx::new(&mut m, p_list, ret_vt, pow_fn_idx, init_fn_idx, is_main);
+        // Z0.6: global initializers run BEFORE main's body — the old
+        // placement (inside finish, after the body) made `int G = 42;
+        // fn main() { print(G) }` print 0.
+        if is_main {
+            if let Some(init_id) = init_fn_idx {
+                ctx.op_u32(0x10, init_id);
+            }
+        }
         ctx.emit_stmts(&f.body)?;
         code_bodies.push(ctx.finish(None)?);
     }

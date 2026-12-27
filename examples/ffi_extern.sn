@@ -19,7 +19,7 @@ fn main() {
     print(abs(-42))
     print(labs(7))
     print(atoi("1234"))
-    print(strtol("ff", 0, 16))
+    print(strtol("ff", none, 16))
     print(cast(sqrt(2.5), int))
 
     // Pointer access for FFI out-parameters and buffers.

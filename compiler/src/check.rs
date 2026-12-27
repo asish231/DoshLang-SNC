@@ -241,6 +241,39 @@ pub struct ContractAtom {
 pub struct FnContract {
     pub requires: Vec<ContractAtom>,
     pub ensures: Vec<ContractAtom>,
+    /// Z0.1/GOALBOARD: the owner fn's `verified` flag — the goal board's
+    /// honest-degrade gate semantics price a DEGRADED atom by its owner:
+    /// inside `verified fn` it fails the gate, in a plain fn the degrade
+    /// is the contract layer's designed behavior.
+    pub verified: bool,
+}
+
+/// Z0.1/GOALBOARD: one contract atom's verdict, recorded for EVERY atom —
+/// including the silent Discharged arm, which the old walks discarded — so
+/// `snc llm-dump` can render the goal board, replay the facts the engine
+/// had, and gate the exit code on the verdicts (REFUTED exits 2).
+#[derive(Clone, Debug)]
+pub struct GoalRecord {
+    /// Stable name from code shape: `{fn}::{clause}#{1-based ordinal}` in
+    /// source order (call-site rows dedupe per `(name, verdict)` — the
+    /// first site that produced the verdict is the one recorded).
+    pub name: String,
+    /// The atom's source text (identical to the warning/runtime message).
+    pub atom_text: String,
+    /// Tier label (L / M / D / N…).
+    pub tier: String,
+    /// "DISCHARGED" | "REFUTED" | "DEGRADED".
+    pub verdict: &'static str,
+    /// Where it was judged: "exit" for ensures, "call in '{caller}'" for
+    /// requires.
+    pub site: String,
+    pub span: Span,
+    /// The contract owner's `verified` flag.
+    pub verified: bool,
+    /// "What the engine had" — the flow-insensitive facts table and the
+    /// entry-zone bounds at the verdict site. Rendered with its caveat:
+    /// this is what the engine KNEW, not a claim about what is true.
+    pub facts: String,
 }
 
 /// One atom the engine could not prove (or refuted), with the
@@ -413,8 +446,12 @@ pub struct CheckDb {
     /// (3) The degraded requires atoms that lower AT THE CALL SITE
     /// (the atom's params are all bound there), keyed by the call
     /// span — the ir.rs lowering looks the site up exactly like
-    /// resolved_calls.
+    /// `resolved_calls`.
     pub contract_site_checks: HashMap<(u32, u32, u32), Vec<ContractCheck>>,
+    /// Z0.1/GOALBOARD: every contract atom's verdict (all three arms,
+    /// including the silent Discharged one), rendered into the
+    /// `snc llm-dump` goal board and priced by the exit code.
+    pub goal_report: Vec<GoalRecord>,
     /// (4) The degraded requires atoms that lower AT THE FN ENTRY —
     /// the atom references a parameter the caller defaulted out (the
     /// call site cannot evaluate the default cheaply; the callee's
@@ -866,6 +903,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
         contract_entry_checks: HashMap::new(),
         contract_exit_checks: HashMap::new(),
         contract_zone_memo: ZoneMemo::default(),
+        goal_report: Vec::new(),
         extern_delta_tiers: HashMap::new(),
     };
     collect(&mut db, programs, diag);
@@ -2969,6 +3007,7 @@ fn contract_collect_fn(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Diagn
             }
         }
     }
+    contract.verified = f.is_verified;
     db.fn_contracts.insert(ckey, contract);
 }
 
@@ -3229,16 +3268,22 @@ fn local_fact_of(v: &Expr, facts: &HashMap<String, LocalFact>, int_params: &Hash
                 let r = local_fact_of(rhs, facts, int_params)?;
                 match (l, r) {
                     (LocalFact::Known(a), LocalFact::Known(b)) => {
+                        // Z0.2 (FINAL_BRIEF_V2.md P0, the wrapping-vs-ℤ hole):
+                        // the DBM models saturating ℤ (dbm.rs), so a constant
+                        // folded with wrapping arithmetic is a FALSE fact —
+                        // `i64::MAX * 2` wrapped to -2 can discharge an atom
+                        // the ℤ semantics refute (or refute one ℤ discharges).
+                        // Fold with checked_* and DROP the fact on overflow:
+                        // the fact carries the no-overflow premise, and when
+                        // it cannot be established, every discharge that
+                        // would have used the fact degrades to the honest
+                        // runtime assertion instead. Division by zero and
+                        // i64::MIN / -1 drop the fact for the same reason.
                         let v = match op {
-                            BinOp::Add => a.wrapping_add(b),
-                            BinOp::Sub => a.wrapping_sub(b),
-                            BinOp::Mul => a.wrapping_mul(b),
-                            BinOp::Div => {
-                                if b == 0 {
-                                    return None;
-                                }
-                                a.wrapping_div(b)
-                            }
+                            BinOp::Add => a.checked_add(b)?,
+                            BinOp::Sub => a.checked_sub(b)?,
+                            BinOp::Mul => a.checked_mul(b)?,
+                            BinOp::Div => a.checked_div(b)?,
                             _ => unreachable!(),
                         };
                         Some(LocalFact::Known(v))
@@ -3957,6 +4002,44 @@ fn form_edge(f: &NormForm, op: BinOp) -> Option<(String, String, i64)> {
 /// discharged atoms). Each ensures atom then discharges, refutes, or
 /// degrades against the joined zone — the degraded atoms lower to the
 /// typed runtime assertion at every return.
+/// Z0.1/GOALBOARD: render "what the engine had" at a verdict site — the
+/// flow-insensitive facts table plus the zone's per-vertex interval
+/// readout. The caveat travels with the text: these are the facts the
+/// engine KNEW (a fact is recorded only at a declaration that is never
+/// re-assigned — killed on any assignment), not a claim about what is
+/// true at every point of the function.
+fn goal_facts_line(
+    facts: &HashMap<String, LocalFact>,
+    zone: Option<&Dbm>,
+    vertices: Option<&HashMap<String, usize>>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut names: Vec<&String> = facts.keys().collect();
+    names.sort();
+    for n in names {
+        match &facts[n] {
+            LocalFact::Known(k) => parts.push(format!("{n} = {k}")),
+            LocalFact::Len(l) => parts.push(format!("{n}.length() = {l}")),
+            LocalFact::Mod(_, _) => parts.push(format!("{n} = a % m (mod fact)")),
+            LocalFact::Alias(a) => parts.push(format!("{n} = {a} (alias)")),
+        }
+    }
+    if let (Some(z), Some(vmap)) = (zone, vertices) {
+        let mut vnames: Vec<(&String, &usize)> = vmap.iter().collect();
+        vnames.sort();
+        for (n, i) in vnames {
+            let lb = z.lb(*i).map(|v| v.to_string()).unwrap_or_else(|| "-inf".into());
+            let ub = z.ub(*i).map(|v| v.to_string()).unwrap_or_else(|| "+inf".into());
+            parts.push(format!("{n} ∈ [{lb}, {ub}]"));
+        }
+    }
+    if parts.is_empty() {
+        "facts the engine had: (none)".to_string()
+    } else {
+        format!("facts the engine had: {}", parts.join(", "))
+    }
+}
+
 fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Diagnostics) {
     let ckey = contract_key(file, None, &f.name);
     let Some(contract) = db.fn_contracts.get(&ckey).cloned() else { return };
@@ -4044,9 +4127,31 @@ fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Dia
     }
     let Some(zone) = joined else { return };
     // the per-atom verdict against the joined exit zone.
+    let facts_line = goal_facts_line(&ctx.facts, ctx.entry_zone.as_ref(), Some(&ctx.vertices));
     let mut degraded: Vec<ContractCheck> = Vec::new();
-    for (atom, shape) in contract.ensures.iter().zip(shapes.iter()) {
+    for (aidx, (atom, shape)) in contract.ensures.iter().zip(shapes.iter()).enumerate() {
         let v = contract_verdict(&zone, &sv, shape);
+        // Z0.1/GOALBOARD: every atom's verdict is recorded — including
+        // the silent Discharged arm the old walk discarded, so the board
+        // shows the whole obligation set, not just the failures.
+        db.goal_report.push(GoalRecord {
+            name: format!("{}::ensures#{}", f.name, aidx + 1),
+            atom_text: atom.text.clone(),
+            tier: atom.tier.label().to_string(),
+            verdict: match v {
+                AtomVerdict::Discharged => "DISCHARGED",
+                AtomVerdict::Refuted => "REFUTED",
+                AtomVerdict::Degraded => "DEGRADED",
+            },
+            site: "exit".to_string(),
+            span: atom.span,
+            verified: contract.verified,
+            facts: if matches!(v, AtomVerdict::Discharged) {
+                String::new()
+            } else {
+                facts_line.clone()
+            },
+        });
         match v {
             AtomVerdict::Discharged => {}
             AtomVerdict::Refuted => {
@@ -10276,6 +10381,15 @@ impl Checker<'_> {
                 }
             }
         }
+        // Z0.1/GOALBOARD: the caller's facts line is pre-rendered before
+        // `context` moves into the solver (the goal rows below replay it).
+        let caller_facts_line = {
+            let (z, v) = match &context {
+                Some((z, v)) => (Some(z), Some(v)),
+                None => (None, None),
+            };
+            goal_facts_line(&facts, z, v)
+        };
         let mut sv = SiteSolver::new(context, &facts, &int_params, &list_params, false);
         let mut shapes = Vec::new();
         let mut atoms_ordered = Vec::new();
@@ -10295,7 +10409,7 @@ impl Checker<'_> {
             .current_fn_key
             .clone()
             .unwrap_or_else(|| "<module>".to_string());
-        for (atom, shape) in atoms_ordered.iter().zip(shapes.iter()) {
+        for (raidx, (atom, shape)) in atoms_ordered.iter().zip(shapes.iter()).enumerate() {
             // Tier N atoms never discharge (the stamp governs — A4
             // §4: the classification is part of the obligation
             // record); the refutation/conjoin test is a zone query
@@ -10314,6 +10428,39 @@ impl Checker<'_> {
                 ("the call site", format!("at the call in '{caller_name}'"))
             };
             let verdict = contract_verdict(&zone, &sv, shape);
+            // Z0.1/GOALBOARD: record every verdict, deduped per
+            // (goal, verdict) — N call sites of one atom produce at
+            // most one row per verdict class, and the first site that
+            // produced each verdict is the recorded one (the board
+            // stays greppable; a same-named goal with different
+            // verdicts at different callers honestly shows both).
+            let gname = format!("{}::requires#{}", callee, raidx + 1);
+            let gverdict = match verdict {
+                AtomVerdict::Discharged => "DISCHARGED",
+                AtomVerdict::Refuted => "REFUTED",
+                AtomVerdict::Degraded => "DEGRADED",
+            };
+            if !self
+                .db
+                .goal_report
+                .iter()
+                .any(|g| g.name == gname && g.verdict == gverdict)
+            {
+                self.db.goal_report.push(GoalRecord {
+                    name: gname,
+                    atom_text: atom.text.clone(),
+                    tier: atom.tier.label().to_string(),
+                    verdict: gverdict,
+                    site: format!("call in '{caller_name}'"),
+                    span: atom.span,
+                    verified: contract.verified,
+                    facts: if gverdict == "DISCHARGED" {
+                        String::new()
+                    } else {
+                        caller_facts_line.clone()
+                    },
+                });
+            }
             match verdict {
                 AtomVerdict::Discharged => {}
                 AtomVerdict::Refuted => {
@@ -10481,6 +10628,25 @@ impl Checker<'_> {
             let int_compat = expected.is_fixed_int() && (at == Type::Int || at.is_fixed_int());
             let lit_compat = (matches!(expr.kind, ExprKind::Int(_)) && expected.is_fixed_int())
                 || (matches!(expr.kind, ExprKind::Float(_)) && *expected == Type::Float);
+            // Z0.5 (ZEROTH_VERSION_UPGRADE_PLAN.md Track 0): a raw integer
+            // for an extern `ptr` parameter compiles today (the IR
+            // inttoptr's it) and is the classic SIGSEGV — `qsort(b, 2, 8, 0)`
+            // compiles cleanly, then calls address 0 (rc = -11). Null must
+            // cross as `none` (now accepted here and lowered as LLVM null);
+            // a real address as cast(<int>, ptr).
+            let int_to_ptr = *expected == Type::Ptr
+                && (at == Type::Int || at == Type::U64 || at.is_fixed_int());
+            let none_for_ptr = *expected == Type::Ptr && at == Type::None;
+            if int_to_ptr {
+                self.diag.error(
+                    expr.span,
+                    format!(
+                        "argument {} for '{}' expected ptr: a raw integer is not a pointer — pass none for NULL, or cast(<int>, ptr) for an address",
+                        i + 1, sig.name
+                    ),
+                );
+                continue;
+            }
             if !expected.assignable_from(&at, &self.db.blueprints)
                 && expected != &at
                 && !int_compat
@@ -10491,6 +10657,7 @@ impl Checker<'_> {
                 && !array_compat
                 && !list_compat
                 && !fn_compat
+                && !none_for_ptr
             {
                 self.diag.error(
                     expr.span,
@@ -12105,5 +12272,67 @@ fn none_narrow(cond: &Expr) -> Option<(String, bool)> {
             Some((n.clone(), is_ne))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int_expr(c: i64) -> Expr {
+        Expr {
+            kind: ExprKind::Int(c),
+            span: Span::dummy(),
+        }
+    }
+
+    fn bin(op: BinOp, l: Expr, r: Expr) -> Expr {
+        Expr {
+            kind: ExprKind::Binary {
+                op,
+                lhs: Box::new(l),
+                rhs: Box::new(r),
+            },
+            span: Span::dummy(),
+        }
+    }
+
+    fn fact_of(e: &Expr) -> Option<LocalFact> {
+        local_fact_of(e, &HashMap::new(), &HashSet::new())
+    }
+
+    /// Z0.2 (FINAL_BRIEF_V2.md P0, the wrapping-vs-ℤ hole): the fact folder
+    /// must agree with the DBM's saturating-ℤ semantics — folds that overflow
+    /// drop the fact (the no-overflow premise cannot be established), never
+    /// produce a wrapped constant the solver would discharge or refute on
+    /// false grounds.
+    #[test]
+    fn local_fact_folding_is_checked_not_wrapping() {
+        // In-range folds still produce Known facts.
+        assert!(matches!(
+            fact_of(&bin(BinOp::Add, int_expr(2), int_expr(3))),
+            Some(LocalFact::Known(5))
+        ));
+        assert!(matches!(
+            fact_of(&bin(BinOp::Sub, int_expr(2), int_expr(5))),
+            Some(LocalFact::Known(-3))
+        ));
+        assert!(matches!(
+            fact_of(&bin(BinOp::Mul, int_expr(4), int_expr(5))),
+            Some(LocalFact::Known(20))
+        ));
+        assert!(matches!(
+            fact_of(&bin(BinOp::Div, int_expr(7), int_expr(2))),
+            Some(LocalFact::Known(3))
+        ));
+        // Overflow drops the fact — the wrapping fold used to return
+        // Known(-2) for i64::MAX * 2 and Known(i64::MIN) for MAX + 1.
+        assert!(fact_of(&bin(BinOp::Add, int_expr(i64::MAX), int_expr(1))).is_none());
+        assert!(fact_of(&bin(BinOp::Sub, int_expr(i64::MIN), int_expr(1))).is_none());
+        assert!(fact_of(&bin(BinOp::Mul, int_expr(i64::MAX), int_expr(2))).is_none());
+        // Division hazards: by zero, and i64::MIN / -1 (the division
+        // overflow the wrapping fold silently produced).
+        assert!(fact_of(&bin(BinOp::Div, int_expr(1), int_expr(0))).is_none());
+        assert!(fact_of(&bin(BinOp::Div, int_expr(i64::MIN), int_expr(-1))).is_none());
     }
 }

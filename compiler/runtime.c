@@ -1525,6 +1525,19 @@ int64_t sn_str_eq(void *a, void *b) {
     return memcmp(sn_str_cstr(a), sn_str_cstr(b), (size_t)la) == 0;
 }
 
+/* Z0.4 (ZEROTH_VERSION_UPGRADE_PLAN.md Track 0): lexicographic byte-order
+ * comparison for the ordered str operators (< > <= >=). memcmp over the
+ * common prefix decides; a proper prefix sorts first ("a" < "ab"). The
+ * {-1,0,1} result feeds the IR's `icmp <pred> i64 %r, 0`. */
+int64_t sn_str_cmp(void *a, void *b) {
+    int64_t la = sn_str_len(a), lb = sn_str_len(b);
+    int64_t n = la < lb ? la : lb;
+    int c = n > 0 ? memcmp(sn_str_cstr(a), sn_str_cstr(b), (size_t)n) : 0;
+    if (c != 0) return c < 0 ? -1 : 1;
+    if (la != lb) return la < lb ? -1 : 1;
+    return 0;
+}
+
 int64_t sn_enum_eq(void *a, void *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
@@ -6788,7 +6801,8 @@ static void cov_dump(void) {
     g_cov_used = 0;
 }
 
-void sn_rt_shutdown(void) {
+void sn_rt_shutdown(int64_t exit_code) {
+    (void)exit_code; /* Z0.7: the exit code rides in; teardown is code-neutral today */
 #ifdef _WIN32
     EnterCriticalSection(&g_spawn_mu);
     while (g_live_spawns > 0) SleepConditionVariableCS(&g_spawn_cv, &g_spawn_mu, INFINITE);

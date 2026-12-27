@@ -736,3 +736,97 @@ fn main() {
     assert!(ok, "compile/run failed: {err}");
     assert_eq!(out, "explicit ok\n");
 }
+
+/// Z0.3 (ZEROTH_VERSION_UPGRADE_PLAN.md Track 0): a `dec` value crossing an
+/// extern `float` parameter is a SCALED integer — the lowering must divide
+/// by 10^scale (the `coerce` path), never `sitofp` the raw scale. At
+/// baseline `sqrt(2.0)` emitted `sitofp i64 20 to double` and printed
+/// 4.4721359549996 (sqrt(20)).
+#[test]
+fn extern_float_param_coerces_dec_scale() {
+    let (ok, out, err) = run_one(
+        "dec_ffi",
+        r#"extern "m" {
+    fn sqrt(float x) -> float
+}
+
+fn main() {
+    print(sqrt(2.0))
+    print(sqrt(0.25))
+    dec(2) v = 6.25
+    print(sqrt(v))
+    print(sqrt(2.0f))
+}
+"#,
+    );
+    assert!(ok, "compile/run failed: {err}");
+    assert_eq!(
+        out.trim(),
+        "1.4142135623731\n0.5\n2.5\n1.4142135623731",
+        "dec values must divide by 10^scale at the FFI boundary"
+    );
+}
+
+/// Z0.4 (ZEROTH_VERSION_UPGRADE_PLAN.md Track 0): ordered string comparison
+/// (`< > <= >=`) lowers through `sn_str_cmp` — lexicographic byte order —
+/// instead of `icmp <pred> i64` on ptr values, which passed the checker and
+/// then died inside clang ("'%t1' defined with type 'ptr' but expected
+/// 'i64'").
+#[test]
+fn ordered_string_comparison_compiles_and_orders_lexicographically() {
+    let (ok, out, err) = run_one(
+        "str_cmp",
+        r#"fn main() {
+    print("abc" < "abd")
+    print("abc" >= "abc")
+    print("a" < "ab")
+    print("b" > "a")
+    print("z" <= "a")
+    print("abc" != "abd")
+}
+"#,
+    );
+    assert!(ok, "compile/run failed: {err}");
+    assert_eq!(out.trim(), "true\ntrue\ntrue\ntrue\nfalse\ntrue");
+}
+
+/// Z0.5 (ZEROTH_VERSION_UPGRADE_PLAN.md Track 0): a raw integer for an
+/// extern `ptr` parameter compiled cleanly (inttoptr) and SIGSEGV'd at run
+/// time — `qsort(b, 2, 8, 0)` called address 0 (rc = -11). The checker now
+/// rejects it with the remedy in the message; NULL crosses as `none`
+/// (lowered as LLVM null) and a real address as cast(<int>, ptr) (lowered
+/// as a real inttoptr — `ptr 0` was invalid LLVM).
+#[test]
+fn extern_ptr_param_rejects_raw_int_and_accepts_none_and_cast() {
+    // The SIGSEGV shape is now a checked error.
+    compile_error_contains(
+        "qsort_zero",
+        r#"extern "c" {
+    fn qsort(ptr b, int n, int sz, ptr cmp)
+}
+
+fn main() {
+    qsort(0, 2, 8, 0)
+}
+"#,
+        "a raw integer is not a pointer",
+    );
+    // `none` and cast(<int>, ptr) are the sanctioned forms and RUN:
+    // free(NULL) is well-defined C.
+    let (ok, out, err) = run_one(
+        "null_ffi",
+        r#"extern "c" {
+    fn free(ptr p)
+    fn getpid() -> int
+}
+
+fn main() {
+    free(none)
+    free(cast(0, ptr))
+    print(getpid() > 0)
+}
+"#,
+    );
+    assert!(ok, "compile/run failed: {err}");
+    assert_eq!(out.trim(), "true");
+}

@@ -180,8 +180,14 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
         &mut ignored_stamps,
     )?;
     let mut diag = Diagnostics::default();
-    let _db = crate::check::check_programs_opts(&programs, &mut diag, freestanding);
-    Ok(crate::ecodes::CheckDump { files, diag })
+    let db = crate::check::check_programs_opts(&programs, &mut diag, freestanding);
+    // Z0.1/GOALBOARD: the goal board rides the check-only pass — every
+    // contract atom's verdict, including the discharged ones.
+    Ok(crate::ecodes::CheckDump {
+        files,
+        diag,
+        goals: db.goal_report,
+    })
 }
 
 /// A file's identity for the `.deps` pre-check: length plus exact mtime,

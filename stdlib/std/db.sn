@@ -64,7 +64,7 @@ fn db_close(ptr db) -> int {
 
 // Runs a statement that returns no rows. Returns SQLite's result code.
 fn db_exec(ptr db, str sql) -> int {
-    return sqlite3_exec(db, sql, 0, 0, 0)
+    return sqlite3_exec(db, sql, none, none, none)
 }
 
 fn db_error(ptr db) -> str {
@@ -75,7 +75,7 @@ fn db_error(ptr db) -> str {
 fn db_prepare(ptr db, str sql) -> ptr {
     ptr slot = ptr_alloc(8)
     ptr_store(slot, 0, 0)
-    int rc = sqlite3_prepare_v2(db, sql, -1, slot, 0)
+    int rc = sqlite3_prepare_v2(db, sql, -1, slot, none)
     ptr st = int_ptr(ptr_load(slot, 0))
     ptr_free(slot)
     if (rc != 0) {

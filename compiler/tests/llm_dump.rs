@@ -181,3 +181,146 @@ fn main() {
     assert!(stdout2.contains("E-NO-GC-IN-FREESTANDING"), "must name the code:\n{stdout2}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Z0.1 / GOALBOARD: the goal board, the REFUTED exit-2 terminal signal, and
+// the --gate=contracts honest-degrade gate.
+// ---------------------------------------------------------------------------
+
+fn run_llm_dump_code(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(snc_bin())
+        .args(args)
+        .output()
+        .expect("run snc llm-dump");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into(),
+        String::from_utf8_lossy(&out.stderr).into(),
+    )
+}
+
+#[test]
+fn refuted_contract_exits_two_and_names_the_goal() {
+    let dir = workdir("refuted");
+    // Z0.1's conviction demo: the DBM engine proves the negation of
+    // `result > x` from bad's own facts — previously the dump printed
+    // "check: PASSED" and exited 0 while the runtime assertion was a
+    // guaranteed abort.
+    let src = r#"fn bad(int x) -> int
+    ensures(result > x) {
+    return x
+}
+
+fn main() {
+    print(bad(1))
+}
+"#;
+    let file = write_sn(&dir, "t1_refuted", src);
+    let (code, stdout, stderr) = run_llm_dump_code(&["llm-dump", file.to_str().unwrap()]);
+    assert_eq!(code, 2, "REFUTED must exit 2, never bless as PASSED: {stderr}\n{stdout}");
+    assert!(stdout.contains("check: REFUTED"), "header must say REFUTED:\n{stdout}");
+    assert!(stdout.contains("## Contract goals"), "board must render:\n{stdout}");
+    assert!(
+        stdout.contains("`bad::ensures#1` 'result > x'"),
+        "board must name the goal:\n{stdout}"
+    );
+    assert!(stdout.contains("REFUTED at exit"), "the row must carry the verdict:\n{stdout}");
+    assert!(
+        stdout.contains("facts the engine had"),
+        "the facts line must render (with its caveat):\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn goal_board_lists_discharged_atoms_and_stays_deterministic() {
+    let dir = workdir("board");
+    // A clean verified fn: both atoms DISCHARGED — the silent arm the old
+    // walk discarded. The board must show them, and byte-identical output
+    // across runs (names derive from code shape, not HashMap order).
+    let src = r#"verified fn ok(int y) -> int
+    requires(y >= 0)
+    ensures(result >= 0) {
+    return y + 1
+}
+
+fn main() {
+    print(ok(1))
+}
+"#;
+    let file = write_sn(&dir, "clean", src);
+    let (code, stdout, stderr) = run_llm_dump_code(&["llm-dump", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "all-discharged exits 0: {stderr}\n{stdout}");
+    assert!(stdout.contains("goals: 2 atoms — 2 discharged, 0 degraded, 0 refuted"), "header summary:\n{stdout}");
+    assert!(stdout.contains("`ok::ensures#1` 'result >= 0'"), "ensures row:\n{stdout}");
+    assert!(stdout.contains("`ok::requires#1` 'y >= 0'"), "requires row:\n{stdout}");
+    assert!(stdout.contains("DISCHARGED at call in 'main'"), "call-site row:\n{stdout}");
+    assert!(stdout.contains("· verified fn"), "verified tag:\n{stdout}");
+    let (code2, stdout2, _) = run_llm_dump_code(&["llm-dump", file.to_str().unwrap()]);
+    assert_eq!(code2, 0);
+    assert_eq!(stdout, stdout2, "same file must render byte-identical boards");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gate_contracts_prices_degraded_atoms_by_their_owner() {
+    let dir = workdir("gate");
+    // Honest-degrade semantics: a DEGRADED atom inside a `verified fn`
+    // fails --gate=contracts (exit 1); in a plain fn the degrade is the
+    // contract layer's designed behavior (exit 0 even gated).
+    let verified_src = r#"verified fn v(int y) -> int
+    requires(y >= 0)
+    ensures(result >= y) {
+    return 0
+}
+
+fn main() {
+    print(v(1))
+}
+"#;
+    let plain_src = r#"fn double(int x) -> int ensures(result <= 100) {
+    return x * 2
+}
+
+fn main() {
+    print(double(60))
+}
+"#;
+    let vfile = write_sn(&dir, "vgated", verified_src);
+    let (code, stdout, stderr) = run_llm_dump_code(&["llm-dump", vfile.to_str().unwrap()]);
+    assert_eq!(code, 0, "degraded-in-verified stays exit 0 ungated: {stderr}\n{stdout}");
+    assert!(stdout.contains("DEGRADED (open)"), "board shows the open goal:\n{stdout}");
+    let (code, stdout, stderr) = run_llm_dump_code(&["llm-dump", "--gate=contracts", vfile.to_str().unwrap()]);
+    assert_eq!(code, 1, "gated: degraded-in-verified must exit 1: {stderr}\n{stdout}");
+    let (code, _, stderr) = run_llm_dump_code(&["llm-dump", "--gate=bogus", vfile.to_str().unwrap()]);
+    assert_eq!(code, 1, "unknown gate value is an error: {stderr}");
+
+    let pfile = write_sn(&dir, "plain", plain_src);
+    let (code, _, stderr) = run_llm_dump_code(&["llm-dump", "--gate=contracts", pfile.to_str().unwrap()]);
+    assert_eq!(code, 0, "gated: plain-fn degrade is designed behavior: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_dump_carries_the_goal_board() {
+    let dir = workdir("jsonboard");
+    let src = r#"fn bad(int x) -> int
+    ensures(result > x) {
+    return x
+}
+
+fn main() {
+    print(bad(1))
+}
+"#;
+    let file = write_sn(&dir, "t1", src);
+    let (code, stdout, stderr) = run_llm_dump_code(&["llm-dump", "--json", file.to_str().unwrap()]);
+    assert_eq!(code, 2, "REFUTED exits 2 in JSON mode too: {stderr}\n{stdout}");
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("parseable JSON ({e}):\n{stdout}"));
+    assert_eq!(v["check"]["refuted"], true);
+    assert_eq!(v["check"]["goals"]["refuted"], 1);
+    assert_eq!(v["contract_goals"][0]["name"], "bad::ensures#1");
+    assert_eq!(v["contract_goals"][0]["verdict"], "REFUTED");
+    let _ = std::fs::remove_dir_all(&dir);
+}

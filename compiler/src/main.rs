@@ -121,6 +121,13 @@ enum Cmd {
         /// Check in freestanding / bare-metal mode (matches `snc --freestanding`)
         #[arg(long)]
         freestanding: bool,
+        /// Gate the exit code on contract discharge (`--gate=contracts`):
+        /// exit 1 while any DEGRADED atom belongs to a `verified fn`
+        /// (honest-degrade semantics — plain-fn degradation is the
+        /// contract layer's designed behavior). REFUTED atoms already
+        /// exit 2 by default, gated or not.
+        #[arg(long)]
+        gate: Option<String>,
     },
 }
 
@@ -270,7 +277,8 @@ fn main() -> ExitCode {
             input,
             json,
             freestanding,
-        }) => run_llm_dump(input, freestanding, json),
+            gate,
+        }) => run_llm_dump(input, freestanding, json, gate.as_deref()),
         None => {
             let Some(input) = cli.input else {
                 eprintln!("usage: snc file.sn -o app\n       snc translate --from python file.py -o out.sn\n       snc fmt file.sn ...\n       snc pkg init|add|build|list|publish\n       snc llm-dump [file.sn] [--json]");
@@ -297,8 +305,26 @@ fn main() -> ExitCode {
 
 /// `snc llm-dump [FILE] [--json]` — the P1 agent primer. The payload goes to
 /// stdout (house convention: payload to stdout, chatter to stderr); the
-/// exit code reflects the check, so scripts can gate on it.
-fn run_llm_dump(input: Option<PathBuf>, freestanding: bool, json: bool) -> ExitCode {
+/// exit code reflects the check, so scripts can gate on it:
+///   0 — every obligation discharged (and no errors)
+///   1 — check errors, or `--gate=contracts` found an open goal
+///   2 — a contract atom was REFUTED: the engine proved the negation from
+///       the program's own facts, so the runtime assertion is a guaranteed
+///       abort. Z0.1: this can never be blessed as PASSED again — the
+///       header says REFUTED and the board names the atom.
+fn run_llm_dump(
+    input: Option<PathBuf>,
+    freestanding: bool,
+    json: bool,
+    gate: Option<&str>,
+) -> ExitCode {
+    if let Some(g) = gate {
+        if g != "contracts" {
+            eprintln!("unknown --gate '{g}' (use --gate=contracts)");
+            return ExitCode::FAILURE;
+        }
+    }
+    let gate_contracts = gate == Some("contracts");
     let version = env!("CARGO_PKG_VERSION");
     let Some(input) = input else {
         // Catalog-only mode: the stable code table agents pin against.
@@ -321,10 +347,25 @@ fn run_llm_dump(input: Option<PathBuf>, freestanding: bool, json: bool) -> ExitC
                 snc::ecodes::render_dump_markdown(version, &path, &report)
             };
             println!("{payload}");
-            if report.passed() {
-                ExitCode::SUCCESS
-            } else {
+            if !report.passed() {
+                // Check errors dominate: the board is partial.
                 ExitCode::FAILURE
+            } else if report.refuted() {
+                // Z0.1: REFUTED exits 2 — the distinct, honest terminal
+                // signal for "this contract is a guaranteed crash".
+                ExitCode::from(2)
+            } else if gate_contracts
+                && report
+                    .goals
+                    .iter()
+                    .any(|g| g.verdict == "DEGRADED" && g.verified)
+            {
+                // Honest-degrade gate: a degraded atom inside a
+                // `verified fn` fails the gate (plain-fn degradation is
+                // the designed W-CONTRACT behavior).
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
             }
         }
         Err(e) => {
