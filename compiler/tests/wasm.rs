@@ -26,6 +26,7 @@ fn wasm_opts(input: PathBuf, output: PathBuf) -> CompileOptions {
         freestanding: false,
         no_runtime: true,
         wasm_initial_memory: Some(16 * 1024 * 1024),
+        debug_info: false,
     }
 }
 

@@ -173,6 +173,7 @@ pub fn run(opts: &Options) -> Result<TestRun, String> {
             freestanding: false,
             no_runtime: false,
             wasm_initial_memory: None,
+            debug_info: false,
         };
         match compile(&copts) {
             Err(e) => results.push(TestResult {

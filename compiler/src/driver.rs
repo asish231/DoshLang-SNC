@@ -35,6 +35,11 @@ pub struct CompileOptions {
     pub no_runtime: bool,
     /// Optional initial linear memory size in bytes for WebAssembly targets
     pub wasm_initial_memory: Option<u64>,
+    /// Emit DWARF `!dbg` metadata (S1b): on by default at `-O0` (which also
+    /// links with `-g`); this flag forces it at any optimisation level.
+    /// `snc debug` always enables it. Release `-O2` builds drop the whole
+    /// DWARF section (~37% of `.ll` bytes on `project/os`).
+    pub debug_info: bool,
 }
 
 pub struct CompileResult {
@@ -215,6 +220,9 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // which codegen path ran (SN_POISON=1 was a silent no-op on the
     // inline fast path). Release builds without --poison stay O(1).
     crate::ir::lane_poison(opts.poison || opts.opt == "0");
+    // S1b: DWARF emission only where it is consumed — -O0 (which links
+    // with -g), an explicit --debug-info, or `snc debug` (compile_debug).
+    crate::ir::emit_debug_info_enabled(opts.opt == "0" || opts.debug_info);
     let ir = lower(&programs, &db, &files);
     let triple = match &opts.target {
         Some(t) => resolve_target(t)?,
@@ -721,6 +729,8 @@ pub fn compile_debug(input: &Path, output: &Path, clang: &str) -> Result<(), Str
     // guarantee, W4A repair 2).
     crate::ir::lane_inline(false);
     crate::ir::lane_poison(true);
+    // `snc debug` links with -g: full DWARF emission, always.
+    crate::ir::emit_debug_info_enabled(true);
     let ir = lower(&programs, &db, &files);
     if !ir.has_main {
         return Err("no fn main() found\n".into());

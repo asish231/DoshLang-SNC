@@ -24,6 +24,7 @@ fn incremental_cache_reuses_identical_builds() {
         freestanding: false,
         no_runtime: false,
         wasm_initial_memory: None,
+        debug_info: false,
     };
 
     let first = compile(&opts("a.bin")).expect("cold build");

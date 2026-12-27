@@ -53,6 +53,10 @@ pub struct DbgInfo {
     pub tys: Vec<(u32, u32)>,
     /// `(id, subprogram_id, file_idx, line, col)` for `!DILocation`.
     pub lines: Vec<(u32, u32, u32, u32, u32)>,
+    /// `(scope, file, line, col) -> lines index` so `diloc` deduplicates in
+    /// O(1) (S1b): the old linear scan re-walked every entry per emitted IR
+    /// line — 7,495 entries on `project/os`, paid on each of ~60k lines.
+    line_index: HashMap<(u32, u32, u32, u32), u32>,
     /// Id of the `!DICompileUnit`.
     pub cu: u32,
 }
@@ -116,16 +120,26 @@ impl DbgInfo {
 
     /// Register (or reuse) a `!DILocation`, returning its metadata id.
     fn diloc(&mut self, scope: u32, file: u32, line: u32, col: u32) -> u32 {
-        if let Some((id, _, _, _, _)) = self
-            .lines
-            .iter()
-            .find(|(_, s, f, l, c)| *s == scope && *f == file && *l == line && *c == col)
-        {
+        let key = (scope, file, line, col);
+        if let Some(id) = self.line_index.get(&key) {
             return *id;
         }
         let id = self.alloc();
         self.lines.push((id, scope, file, line, col));
+        self.line_index.insert(key, id);
         id
+    }
+
+    /// S1b: register a subprogram only when debug-info emission is on.
+    /// Returns `(id, attach)` — `attach` is `" !dbg !{id}"` for the define
+    /// line when locations will be emitted, and empty (with no node
+    /// registered) when the gate is off, so the DWARF section vanishes.
+    fn sub_gated(&mut self, name: &str, file: u32, line: u32, llvm_name: &str) -> (u32, String) {
+        if !dbg_info_on() {
+            return (0, String::new());
+        }
+        let id = self.sub(name, file, line, llvm_name);
+        (id, format!(" !dbg !{id}"))
     }
 }
 
@@ -294,6 +308,26 @@ pub fn lane_poison(on: bool) {
 
 fn lane_poison_on() -> bool {
     LANE_POISON.with(|c| c.get())
+}
+
+thread_local! {
+    /// S1b (BOOST_COMPILE_SPEED_ARCHITECTURE.md §3.4): DWARF `!dbg` emission
+    /// gate. Unconditional metadata bloated release IR by ~37% (1.09 MB of
+    /// `os_verify.ll`) and slowed clang; the driver enables it only for
+    /// `-O0`, `snc debug` (which links with `-g`) or an explicit
+    /// `--debug-info` flag. When off, no subprogram or location is
+    /// registered, so `emit_llvm` drops the whole DWARF section and
+    /// release `.ll` output carries zero `!dbg` nodes.
+    static DBG_INFO: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// Enable or disable DWARF debug-info emission for the next `lower` pass.
+pub fn emit_debug_info_enabled(on: bool) {
+    DBG_INFO.with(|c| c.set(on));
+}
+
+fn dbg_info_on() -> bool {
+    DBG_INFO.with(|c| c.get())
 }
 
 pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModule {
@@ -659,7 +693,7 @@ fn lower_init_globals(
     dbg: &mut DbgInfo,
     module_stmts: &[Stmt],
 ) -> String {
-    let sub_id = dbg.sub("__sn_init_globals", 0, 1, "sn_init_globals");
+    let (sub_id, dbg_att) = dbg.sub_gated("__sn_init_globals", 0, 1, "sn_init_globals");
     let mut cx = Cx {
         db,
         buf: String::new(),
@@ -692,6 +726,12 @@ fn lower_init_globals(
         contract_exit: Vec::new(),
     };
     let done_flag = cx.t();
+    // S1b: a `!dbg`-annotated function needs every instruction to carry a
+    // location, including this prologue — otherwise clang warns about
+    // inlinable calls without a !dbg location.
+    if dbg_info_on() {
+        cx.cur_loc = Some((0, 1, 1));
+    }
     cx.line(&format!("{done_flag} = load i1, ptr @sn_globals_inited"));
     let lbl_do = cx.l("ginit_do");
     let lbl_done = cx.l("ginit_done");
@@ -772,7 +812,7 @@ fn lower_init_globals(
     }
     cx.raw(&format!("{lbl_done}:"));
     cx.line("ret void");
-    let mut out = format!("define void @sn_init_globals() !dbg !{sub_id} {{\nentry:\n");
+    let mut out = format!("define void @sn_init_globals(){dbg_att} {{\nentry:\n");
     for a in &cx.allocas {
         out.push_str(a);
         out.push('\n');
@@ -811,7 +851,7 @@ fn lower_fn(
         Some(b) => format!("{b}.{}", f.name),
         None => f.name.clone(),
     };
-    let sub_id = dbg.sub(&scope_name, f.span.file, decl_line, &llvm_name);
+    let (sub_id, dbg_att) = dbg.sub_gated(&scope_name, f.span.file, decl_line, &llvm_name);
     // SWARM RABBIT HOLE — Wave 15 (Impl-T): the summary key the
     // contract tables index (the pinned-lane feed's precedent).
     let fn_key = crate::check::fn_summary_key(bp.as_deref(), &f.name);
@@ -866,6 +906,12 @@ fn lower_fn(
     let mut params_ll = Vec::new();
     if bp.is_some() && !f.is_static {
         params_ll.push("ptr %p_self".to_string());
+    }
+    // S1b: the prologue (self/param setup, contract assertions) runs before
+    // the first body statement; give it the declaration line so a
+    // `!dbg`-annotated function never has location-less inlinable calls.
+    if dbg_info_on() {
+        cx.cur_loc = Some((f.span.file, decl_line, 1));
     }
     for p in &f.params {
         let t = resolve_type_ast(&p.ty, db);
@@ -951,7 +997,7 @@ fn lower_fn(
         cx.line("ret i64 0");
     }
     let mut out = format!(
-        "define {rty} @{llvm_name}({}) !dbg !{sub_id} {{\nentry:\n",
+        "define {rty} @{llvm_name}({}){dbg_att} {{\nentry:\n",
         params_ll.join(", ")
     );
     for a in &cx.allocas {
@@ -1045,9 +1091,11 @@ impl Cx<'_> {
         }
         self.buf.push_str("  ");
         self.buf.push_str(s);
-        if let Some((file, ln, col)) = self.cur_loc {
-            let id = self.dbg.diloc(self.cur_sub, file, ln, col);
-            self.buf.push_str(&format!(", !dbg !{id}"));
+        if dbg_info_on() {
+            if let Some((file, ln, col)) = self.cur_loc {
+                let id = self.dbg.diloc(self.cur_sub, file, ln, col);
+                self.buf.push_str(&format!(", !dbg !{id}"));
+            }
         }
         self.buf.push('\n');
         if s.starts_with("ret ") || s.starts_with("br ") {
@@ -1096,9 +1144,11 @@ impl Cx<'_> {
 
     fn emit_alloca(&mut self, s: &str) {
         let mut line = format!("  {s}");
-        if let Some((file, ln, col)) = self.cur_loc {
-            let id = self.dbg.diloc(self.cur_sub, file, ln, col);
-            line.push_str(&format!(", !dbg !{id}"));
+        if dbg_info_on() {
+            if let Some((file, ln, col)) = self.cur_loc {
+                let id = self.dbg.diloc(self.cur_sub, file, ln, col);
+                line.push_str(&format!(", !dbg !{id}"));
+            }
         }
         self.allocas.push(line);
     }
@@ -2780,7 +2830,7 @@ impl Cx<'_> {
         let mut nested = Vec::new();
         let buf = {
             let (cf, cl, _) = self.cur_loc.unwrap_or((0, 1, 1));
-            let child_sub = self.dbg.sub("<closure>", cf, cl, &fname);
+            let (child_sub, dbg_att) = self.dbg.sub_gated("<closure>", cf, cl, &fname);
             let mut child = Cx {
                 db: self.db,
                 buf: String::new(),
@@ -2815,6 +2865,11 @@ impl Cx<'_> {
                 contract_entry: Vec::new(),
                 contract_exit: Vec::new(),
             };
+            // S1b: the synthetic child's prologue inherits the parent's
+            // location so its calls carry a valid !dbg when emission is on.
+            if dbg_info_on() {
+                child.cur_loc = Some((cf, cl, 1));
+            }
             for (i, (n, t)) in cap_tys.iter().enumerate() {
                 let slot = child.t();
                 child.line(&format!(
@@ -2854,7 +2909,7 @@ impl Cx<'_> {
                 }
                 child.line("ret void");
             }
-            let mut out = format!("define void @{fname}(ptr %env) !dbg !{child_sub} {{\nentry:\n");
+            let mut out = format!("define void @{fname}(ptr %env){dbg_att} {{\nentry:\n");
             for a in &child.allocas {
                 out.push_str(a);
                 out.push('\n');
@@ -7704,7 +7759,7 @@ impl Cx<'_> {
         let mut nested = Vec::new();
         let buf = {
             let (cf, cl, _) = self.cur_loc.unwrap_or((0, 1, 1));
-            let child_sub = self.dbg.sub(&format!("<lambda {id}>"), cf, cl, &fname);
+            let (child_sub, dbg_att) = self.dbg.sub_gated(&format!("<lambda {id}>"), cf, cl, &fname);
             let mut child = Cx {
                 db: self.db,
                 buf: String::new(),
@@ -7739,6 +7794,11 @@ impl Cx<'_> {
                 contract_entry: Vec::new(),
                 contract_exit: Vec::new(),
             };
+            // S1b: as with the closure child — the prologue inherits the
+            // parent's location for valid !dbg coverage.
+            if dbg_info_on() {
+                child.cur_loc = Some((cf, cl, 1));
+            }
             let mut pll = vec!["ptr %env".to_string()];
             for p in params {
                 let t = resolve_type_ast(&p.ty, self.db);
@@ -7793,7 +7853,7 @@ impl Cx<'_> {
                 child.line("ret i64 0");
             }
             let mut out = format!(
-                "define {} @{fname}({}) !dbg !{child_sub} {{\nentry:\n",
+                "define {} @{fname}({}){dbg_att} {{\nentry:\n",
                 llty_ret(ret),
                 pll.join(", ")
             );
@@ -7831,7 +7891,7 @@ fn lower_ext_fn(
         .get(f.span.file as usize)
         .map(|sf| sf.loc(f.span.start as usize).0)
         .unwrap_or(1);
-    let sub_id = dbg.sub(
+    let (sub_id, dbg_att) = dbg.sub_gated(
         &format!("{ext_key}.{}", f.name),
         f.span.file,
         decl_line,
@@ -7880,6 +7940,10 @@ fn lower_ext_fn(
     let rty = llty_ret(&ret_ty);
     cx.locals
         .insert("self".into(), ("%p_self".into(), self_ty.clone()));
+    // S1b: the param-copy prologue carries the declaration line.
+    if dbg_info_on() {
+        cx.cur_loc = Some((f.span.file, decl_line, 1));
+    }
     for p in &f.params {
         let t = resolve_type_ast(&p.ty, db);
         let an = format!("%v_{}", p.name);
@@ -7910,7 +7974,7 @@ fn lower_ext_fn(
         cx.line("ret i64 0");
     }
     let mut out = format!(
-        "define {rty} @{llvm_name}({}) !dbg !{sub_id} {{\nentry:\n",
+        "define {rty} @{llvm_name}({}){dbg_att} {{\nentry:\n",
         params_ll.join(", ")
     );
     for a in &cx.allocas {

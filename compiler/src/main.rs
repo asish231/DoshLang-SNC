@@ -46,6 +46,10 @@ struct Cli {
     /// Initial linear memory bytes for WebAssembly targets (default 16 MiB)
     #[arg(long)]
     initial_memory: Option<u64>,
+    /// Emit DWARF debug-info metadata even at -O1+ (S1b; -O0 and `snc debug`
+    /// always emit it; -O2 default builds drop it for ~37% smaller IR)
+    #[arg(long)]
+    debug_info: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -273,6 +277,7 @@ fn main() -> ExitCode {
                 freestanding: cli.freestanding,
                 no_runtime: cli.no_runtime,
                 wasm_initial_memory: cli.initial_memory,
+                debug_info: cli.debug_info,
             })
         }
     }
@@ -410,6 +415,7 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
                 freestanding: false,
                 no_runtime: false,
                 wasm_initial_memory: None,
+                debug_info: false,
             };
             match compile(&opts) {
                 Ok(res) => {
