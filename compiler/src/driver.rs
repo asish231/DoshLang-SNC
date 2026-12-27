@@ -235,9 +235,13 @@ pub fn verify(input: &Path) -> Result<String, Vec<String>> {
     let store = crate::proof_corpus::store_path(input);
     let text = fs::read_to_string(&store)
         .map_err(|e| vec![format!("cannot read {}: {e}", store.display())])?;
-    let (verdict_count, records) =
+    let (_store_count, records) =
         crate::cert::parse_store(&text).map_err(|e| vec![e])?;
-    match crate::cert::check_all(&programs, &db, &records, verdict_count) {
+    // [critic BLK-2 fix] The count cross-check uses the FRESH re-run's
+    // verdict_count (the re-derived check just computed it), NOT the
+    // store's own header count — a tampered store that deletes a cert
+    // and decrements its own count must NOT self-verify.
+    match crate::cert::check_all(&programs, &db, &records, db.verdict_count) {
         Ok(()) => Ok(format!(
             "verified {} certificates (kernel: {} OK, 0 rejected) — {}",
             records.len(),

@@ -1717,6 +1717,7 @@ fn check_cycle_path(
     Ok(())
 }
 
+#[allow(dead_code)] // payload-only after the BLK-1 fix; retained for E1202 rendering
 fn check_assignment(
     rd: &ReDerived,
     site: &ReSite,
@@ -1961,15 +1962,27 @@ fn check_record(
                 }
                 continue;
             }
-            if r.vacuous {
-                // the assumptions zone is trivially contradictory —
-                // accepted as a valid refutation shape (ruling B4).
-                continue;
-            }
-            if r.fallback {
-                if let Err(detail) = check_assignment(rd, site, &r.assignment) {
+            // [critic BLK-1 fix] Every kernel-ACCEPTED refuted cert
+            // carries a CHECKABLE negative cycle. The `vacuous` marker
+            // alone is not evidence (a forger can set it); the `fallback`
+            // assignment is payload only — it proves the assumptions are
+            // satisfiable, NOT that assumptions+atom are contradictory.
+            // Both arms now FAIL CLOSED: they require a non-empty path
+            // that passes the same cycle check as the normal arm.
+            if r.vacuous || r.fallback {
+                // The marker arms may still carry a real extracted cycle
+                // (the emitter does extract them); accept ONLY if that
+                // cycle passes the check. Otherwise refuse.
+                if r.path.is_empty() {
                     fail(
-                        "the fallback assignment fails the per-edge self-check",
+                        "the refutation evidence is insufficient: the vacuous/fallback                          marker carries no checkable negative cycle — tamper-evident                          refusal (the assignment is payload, never proof)",
+                        &format!("zone {} (marker: {})", r.zone,
+                                 if r.vacuous { "vacuous" } else { "fallback" }),
+                    );
+                }
+                if let Err(detail) = check_cycle_path(rd, site, &r.path, le, ge) {
+                    fail(
+                        "the vacuous/fallback refutation cycle fails the check",
                         &detail,
                     );
                 }
