@@ -492,5 +492,11 @@ fn main() { a()  b() }
 "#,
     );
     assert!(ok, "compile/run failed: {err}");
-    assert_eq!(out.trim(), "a\nb");
+    // The test's point is that BOTH symbols live (a collision would emit
+    // one or neither); the two green threads' print order is scheduler
+    // noise, so compare as a set — the old `assert_eq!(out.trim(), "a\nb")`
+    // flaked under loaded full-suite runs.
+    let mut lines: Vec<&str> = out.trim().lines().collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec!["a", "b"], "both spawn bodies must print");
 }

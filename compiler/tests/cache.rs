@@ -188,3 +188,59 @@ fn deps_manifest_replays_warnings_on_warm_rebuild() {
     assert!(warm_err.contains("REFUTED"), "replay keeps the verdict: {warm_err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The audit's false-hit class: flags that change the emitted IR or the
+/// CHECK must ride the option key — `--debug-info` alters the IR and
+/// `--freestanding` alters the check (even under `--no-runtime`, where the
+/// runtime bytes are identical for both). Toggling them used to serve the
+/// other variant straight from the content cache.
+#[test]
+fn flag_toggles_invalidate_the_cache_key() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("snc-toggle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_dir = dir.join("cache");
+    std::env::set_var("SNC_CACHE_DIR", &cache_dir);
+    let src = dir.join("toggle.sn");
+    std::fs::write(&src, "fn main() {\n    print(\"ok\")\n}\n").unwrap();
+    let opts = |debug_info: bool, freestanding: bool| CompileOptions {
+        input: src.clone(),
+        output: Some(dir.join("out.ll")),
+        emit_llvm: true,
+        target: None,
+        clang: "clang".into(),
+        opt: "2".into(),
+        poison: false,
+        libs: Vec::new(),
+        coverage: false,
+        freestanding,
+        no_runtime: true,
+        wasm_initial_memory: None,
+        debug_info,
+    };
+
+    // -O2 default: real build, IR carries no !dbg.
+    let a = compile(&opts(false, false)).expect("plain build");
+    assert!(!a.cached, "cold build must be real");
+    assert!(!a.llvm_ir.contains("!dbg"), "default -O2 IR has no debug info");
+
+    // -O2 --debug-info: MUST rebuild (was a false cache hit) and carry !dbg.
+    let b = compile(&opts(true, false)).expect("debug-info build");
+    assert!(!b.cached, "--debug-info must not reuse the no-dbg artifact");
+    assert!(b.llvm_ir.contains("!dbg"), "--debug-info IR carries DWARF");
+
+    // Back to default: warm hit under its own key, and the RIGHT variant.
+    let c = compile(&opts(false, false)).expect("plain again");
+    assert!(c.cached, "same-key rebuild still hits");
+    assert!(!c.llvm_ir.contains("!dbg"), "the hit must serve the no-dbg variant");
+
+    // --freestanding under --no-runtime: identical runtime bytes, a
+    // different CHECK — must rebuild rather than hit the plain entry.
+    let d = compile(&opts(false, true)).expect("freestanding build");
+    assert!(!d.cached, "--freestanding must not reuse the hosted-check artifact");
+    let e = compile(&opts(false, true)).expect("freestanding again");
+    assert!(e.cached, "freestanding has its own warm key now");
+    std::env::remove_var("SNC_CACHE_DIR");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -383,6 +383,18 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     if let Some(mem) = opts.wasm_initial_memory {
         opt_key.push_str(&format!("+mem{mem}"));
     }
+    // Key completeness (the audit's false-hit class): --debug-info changes
+    // the emitted IR and --freestanding changes the CHECK (even under
+    // --no-runtime, where the runtime bytes are empty for both variants,
+    // the checker's freestanding mode accepts/rejects different programs).
+    // Both must ride the option key or toggling the flag serves the other
+    // variant from the content cache / .deps pre-check.
+    if opts.freestanding {
+        opt_key.push_str("+fs");
+    }
+    if opts.debug_info {
+        opt_key.push_str("+dbg");
+    }
     // S3a: the two-tier pre-check — an unchanged rebuild must not pay the
     // front half at all. Coverage builds skip it (their cov_slots come
     // from a real lower).
@@ -424,6 +436,31 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         Vec::new(),
         &mut stamps,
     )?;
+    // Key completeness (audit #3, the .deps side): the package manifest
+    // and lockfile decide which modules `resolve_use_path` loads — stamp
+    // every sn.toml / sn.lock.toml on the walk up from the entry (the same
+    // bound find_manifest uses) so editing them misses the pre-check
+    // instead of serving a stale dependency set.
+    {
+        let mut dir = opts
+            .input
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        loop {
+            for name in ["sn.toml", "sn.lock.toml"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    if let Some(s) = stat_stamp(&p) {
+                        stamps.push(s);
+                    }
+                }
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+    }
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, opts.freestanding);
     if !diag.is_empty() {

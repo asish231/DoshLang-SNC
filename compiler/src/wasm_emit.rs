@@ -230,7 +230,6 @@ struct FnBodyCtx<'a, 'b> {
     ctrl: Vec<CtrlFrame>,
     ret_vt: Option<ValType>,
     pow_fn_idx: u32,
-    init_fn_idx: Option<u32>,
     is_main: bool,
 }
 
@@ -240,7 +239,6 @@ impl<'a, 'b> FnBodyCtx<'a, 'b> {
         params: &[(String, ValType)],
         ret_vt: Option<ValType>,
         pow_fn_idx: u32,
-        init_fn_idx: Option<u32>,
         is_main: bool,
     ) -> Self {
         let mut param_map = HashMap::new();
@@ -256,7 +254,6 @@ impl<'a, 'b> FnBodyCtx<'a, 'b> {
             ctrl: Vec::new(),
             ret_vt,
             pow_fn_idx,
-            init_fn_idx,
             is_main,
         }
     }
@@ -1144,14 +1141,14 @@ fn emit_wasm_module(prog: &Program, db: &CheckDb) -> Result<Vec<u8>, String> {
     code_bodies.push(emit_pow_body());
 
     if init_fn_idx.is_some() {
-        let mut ctx = FnBodyCtx::new(&mut m, &[], None, pow_fn_idx, None, false);
+        let mut ctx = FnBodyCtx::new(&mut m, &[], None, pow_fn_idx, false);
         ctx.emit_stmts(&init_assigns)?;
         code_bodies.push(ctx.finish(None)?);
     }
 
     for (i, f) in user_fns.iter().enumerate() {
         let (ref p_list, ret_vt, is_main) = fn_sigs_resolved[i];
-        let mut ctx = FnBodyCtx::new(&mut m, p_list, ret_vt, pow_fn_idx, init_fn_idx, is_main);
+        let mut ctx = FnBodyCtx::new(&mut m, p_list, ret_vt, pow_fn_idx, is_main);
         // Z0.6: global initializers run BEFORE main's body — the old
         // placement (inside finish, after the body) made `int G = 42;
         // fn main() { print(G) }` print 0.
