@@ -907,6 +907,23 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
         extern_delta_tiers: HashMap::new(),
     };
     collect(&mut db, programs, diag);
+    // S4 (ARCH v4 §4): canonical vtable slot layout — a pure function of
+    // the method NAMES, not the first-seen discovery order (which
+    // shifted every slot when a `use` moved). Placement: after collect(),
+    // before any Checker pass (the only consumers — build_vtable and
+    // vcall — read at LOWER time; nothing check-side touches slots,
+    // verified by the S4 context map). The invariant assert pins
+    // ir/mod.rs's documented "slot i in the emitted array MUST match
+    // db.method_slots[db.vtable_methods[i]]".
+    db.vtable_methods.sort();
+    db.method_slots.clear();
+    for (i, m) in db.vtable_methods.iter().enumerate() {
+        let prev = db.method_slots.insert(m.clone(), i);
+        debug_assert!(prev.is_none(), "duplicate vtable method name");
+    }
+    for (i, m) in db.vtable_methods.iter().enumerate() {
+        debug_assert_eq!(db.method_slots.get(m), Some(&i), "slot invariant");
+    }
     check_contracts(&mut db, diag);
     for p in programs {
         let mut imported_modules = HashMap::new();
