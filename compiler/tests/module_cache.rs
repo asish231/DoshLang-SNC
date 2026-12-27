@@ -47,6 +47,7 @@ fn opts(input: &Path, out: &Path, emit_llvm: bool, opt: &str) -> CompileOptions 
         no_runtime: false,
         wasm_initial_memory: None,
         debug_info: false,
+        certify: false,
     }
 }
 

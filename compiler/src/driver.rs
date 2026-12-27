@@ -40,6 +40,15 @@ pub struct CompileOptions {
     /// `snc debug` always enables it. Release `-O2` builds drop the whole
     /// DWARF section (~37% of `.ll` bytes on `project/os`).
     pub debug_info: bool,
+    /// P2 (CERT-KERNEL, ARCH v3 ruling B7): run the closure-free proof
+    /// kernel on every emitted certificate and REFUSE the build on any
+    /// kernel event (E1206 through the `diag` error path → exit 1).
+    /// Opt-in (default builds change nothing); forces `pre = None`
+    /// (the `.deps` fast path is bypassed — the `--coverage` precedent:
+    /// a warm build must never skip the check pass the kernel rides).
+    /// The proof store always writes (default builds too — a rendered
+    /// artifact, not a gate); `--certify` only controls refusal.
+    pub certify: bool,
 }
 
 pub struct CompileResult {
@@ -188,6 +197,55 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
         diag,
         goals: db.goal_report,
     })
+}
+
+/// P2 (CERT-KERNEL, ARCH v3 ruling B2): `snc verify <entry.sn>` — the
+/// standalone re-check. Takes the ENTRY FILE (not the record): the CLI
+/// re-parses the source (the import closure via `load_recursive` +
+/// parse), runs the trusted front half (`check_programs_opts` into a
+/// scratch `Diagnostics` — E0701 etc. discarded), then the kernel
+/// re-derives every record's assumption set from the tree (a fresh
+/// `SiteSolver` re-seeded per verdict site) and runs the closure-free
+/// check steps over the store's records. Exits 0 when every
+/// certificate re-checks; any kernel event is an E1206 line naming
+/// the obligation, the edge, and the failing sum (exit 1). The store
+/// is read from the entry file's directory (`sn.proof.toml`, ruling
+/// S5's ONE store per build).
+pub fn verify(input: &Path) -> Result<String, Vec<String>> {
+    let mut files = Vec::new();
+    let mut programs = Vec::new();
+    let mut loaded = std::collections::HashSet::new();
+    let mut ignored_stamps = Vec::new();
+    load_recursive(
+        input,
+        &mut files,
+        &mut programs,
+        &mut loaded,
+        input.parent().unwrap_or(Path::new(".")),
+        Vec::new(),
+        &mut ignored_stamps,
+    )
+    .map_err(|e| vec![e])?;
+    // The trusted front half — the scratch diagnostics are discarded
+    // (the kernel re-checks CERTIFICATES, not the program's lint
+    // state); the pass's tables (fn_contracts, fn_contract_ctx) are
+    // what the per-record re-derivation re-seeds from.
+    let mut diag = Diagnostics::default();
+    let db = crate::check::check_programs_opts(&programs, &mut diag, false);
+    let store = crate::proof_corpus::store_path(input);
+    let text = fs::read_to_string(&store)
+        .map_err(|e| vec![format!("cannot read {}: {e}", store.display())])?;
+    let (verdict_count, records) =
+        crate::cert::parse_store(&text).map_err(|e| vec![e])?;
+    match crate::cert::check_all(&programs, &db, &records, verdict_count) {
+        Ok(()) => Ok(format!(
+            "verified {} certificates (kernel: {} OK, 0 rejected) — {}",
+            records.len(),
+            records.len(),
+            store.display()
+        )),
+        Err(events) => Err(events.into_iter().map(|e| e.message).collect()),
+    }
 }
 
 /// A file's identity for the `.deps` pre-check: length plus exact mtime,
@@ -397,8 +455,10 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     }
     // S3a: the two-tier pre-check — an unchanged rebuild must not pay the
     // front half at all. Coverage builds skip it (their cov_slots come
-    // from a real lower).
-    let pre = if opts.coverage {
+    // from a real lower). P2 (CERT-KERNEL, ruling B7): --certify skips it
+    // too — the kernel rides the check pass, so a warm build must never
+    // serve the .deps fast path around it (the --coverage precedent).
+    let pre = if opts.coverage || opts.certify {
         None
     } else {
         Some(cache::pre_fingerprint(
@@ -465,6 +525,37 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     let db = crate::check::check_programs_opts(&programs, &mut diag, opts.freestanding);
     if !diag.is_empty() {
         return Err(diag.render(&files));
+    }
+    // P2 (CERT-KERNEL, ARCH v3 ruling B7): the kernel invocation + the
+    // store write — AFTER check_programs_opts and BEFORE the
+    // content-cache GET / compile_mo (the check pass ran once for the
+    // whole program; the .mo path is safe because this sits between
+    // check and lowering). (d) The proof store ALWAYS writes — default
+    // builds included (a rendered artifact, not a gate; SNC_CACHE=0
+    // disables writes); (c) --certify runs the kernel on every
+    // emitted certificate and renders any event as E1206 through the
+    // diag error path → the build exits FAILURE(1). Warm .deps builds
+    // skip check → the store is not regenerated (stale-by-design,
+    // same-source-identical); --certify never takes that path.
+    if let Err(e) = crate::proof_corpus::write_store(
+        &opts.input,
+        &db.certificates,
+        db.verdict_count,
+    ) {
+        eprintln!(
+            "warning: could not write the proof store {}: {e}",
+            crate::proof_corpus::store_path(&opts.input).display()
+        );
+    }
+    if opts.certify {
+        if let Err(events) =
+            crate::cert::check_all(&programs, &db, &db.certificates, db.verdict_count)
+        {
+            for ev in &events {
+                diag.error(crate::span::Span::dummy(), ev.message.clone());
+            }
+            return Err(diag.render(&files));
+        }
     }
     // SWARM RABBIT HOLE — Wave 14 (Impl-S, Cohort Delta): the W-*
     // warnings (the T5b lexicographic-over-SFC detector) render to

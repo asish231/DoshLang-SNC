@@ -26,7 +26,7 @@ use super::*;
 
 /// The atom text renderer (the diagnostics and the runtime messages
 /// name the identical atom — captured once at extraction).
-pub(super) fn contract_atom_text(e: &Expr) -> String {
+pub(crate) fn contract_atom_text(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Int(v) => v.to_string(),
         ExprKind::Bool(b) => b.to_string(),
@@ -309,7 +309,7 @@ pub(super) fn contract_e0701(atom: &ContractAtom, fn_name: &str) -> String {
 /// Collect one function's contract: validate the clauses against the
 /// fn's signature, split to atoms, stamp the tiers, fire E0701 for
 /// Tier N in a verified fn, and record the fn table entry.
-pub(super) fn contract_collect_fn(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Diagnostics) {
+pub(crate) fn contract_collect_fn(f: &FnItem, file: u32, db: &mut CheckDb, diag: &mut Diagnostics) {
     let ckey = contract_key(file, None, &f.name);
     if f.is_abstract {
         diag.error(
@@ -407,7 +407,7 @@ pub(super) fn contract_collect_fn(f: &FnItem, file: u32, db: &mut CheckDb, diag:
 /// The per-fn context build: the local-facts pre-walk, the return set,
 /// the fall-through flag, and (for contracted fns) the entry zone —
 /// the caller-side fast path every call site inside the fn reads.
-pub(super) fn contract_build_ctx(f: &FnItem, file: u32, db: &mut CheckDb) {
+pub(crate) fn contract_build_ctx(f: &FnItem, file: u32, db: &mut CheckDb) {
     let ckey = contract_key(file, None, &f.name);
     let mut int_params = HashSet::new();
     let mut list_params = HashSet::new();
@@ -716,23 +716,23 @@ pub(super) fn local_fact_of(v: &Expr, facts: &HashMap<String, LocalFact>, int_pa
 /// discharged, only degraded — sound but not complete, priced per
 /// atom.
 #[derive(Clone, Debug)]
-pub(super) struct NormForm {
-    terms: Vec<(String, i64)>,
-    konst: i64,
-    opaque: bool,
+pub(crate) struct NormForm {
+    pub(crate) terms: Vec<(String, i64)>,
+    pub(crate) konst: i64,
+    pub(crate) opaque: bool,
 }
 
 impl NormForm {
-    pub(super) fn konst(c: i64) -> Self {
+    pub(crate) fn konst(c: i64) -> Self {
         NormForm { terms: Vec::new(), konst: c, opaque: false }
     }
-    pub(super) fn vert(name: &str, coeff: i64) -> Self {
+    pub(crate) fn vert(name: &str, coeff: i64) -> Self {
         NormForm { terms: vec![(name.to_string(), coeff)], konst: 0, opaque: false }
     }
-    pub(super) fn opaque() -> Self {
+    pub(crate) fn opaque() -> Self {
         NormForm { terms: Vec::new(), konst: 0, opaque: true }
     }
-    pub(super) fn add(self, other: NormForm, sign: i64) -> NormForm {
+    pub(crate) fn add(self, other: NormForm, sign: i64) -> NormForm {
         let mut terms = self.terms;
         for (v, c) in other.terms {
             if let Some(slot) = terms.iter_mut().find(|(t, _)| t == &v) {
@@ -763,7 +763,7 @@ pub(super) enum AtomVerdict {
 /// The per-site solver: resolves terms to vertices, seeds the zone
 /// (caller-zone projection + len seeds + the mod range axiom), and
 /// tests atoms against the closed matrix.
-pub(super) struct SiteSolver {
+pub(crate) struct SiteSolver {
     /// The context zone (closed): the caller's entry zone at a call
     /// site, the fn's own entry zone at the ensures pass, None at the
     /// entry-zone build itself.
@@ -772,13 +772,20 @@ pub(super) struct SiteSolver {
     int_params: HashSet<String>,
     list_params: HashSet<String>,
     allow_result: bool,
-    vmap: HashMap<String, usize>,
-    names: Vec<String>,
+    pub(crate) vmap: HashMap<String, usize>,
+    pub(crate) names: Vec<String>,
     edges: Vec<(usize, usize, i64)>,
+    /// P2 (CERT-KERNEL, ARCH v3 ruling B3): the COMPLETE edge capture
+    /// with provenance — every seed site tags here (EdgeKind);
+    /// `edges` is still drained by `finish()` exactly as before, so
+    /// the zone path is byte-identical, while this list is what the
+    /// certificate emitters snapshot as the site's assumption record
+    /// (and what the kernel independently re-derives). Never drained.
+    pub(crate) retained_edges: Vec<(usize, usize, i64, EdgeKind)>,
 }
 
 impl SiteSolver {
-    pub(super) fn new(
+    pub(crate) fn new(
         context: Option<(Dbm, HashMap<String, usize>)>,
         facts: &HashMap<String, LocalFact>,
         int_params: &HashSet<String>,
@@ -799,10 +806,11 @@ impl SiteSolver {
             vmap,
             names: vec!["0".into()],
             edges: Vec::new(),
+            retained_edges: Vec::new(),
         }
     }
 
-    pub(super) fn vert(&mut self, name: &str) -> usize {
+    pub(crate) fn vert(&mut self, name: &str) -> usize {
         if let Some(i) = self.vmap.get(name) {
             return *i;
         }
@@ -812,28 +820,32 @@ impl SiteSolver {
         i
     }
 
-    pub(super) fn seed(&mut self, i: usize, j: usize, c: i64) {
+    /// Seed one edge, tagged with its provenance (ruling B3): the
+    /// live `edges` list (drained by finish, unchanged) AND the
+    /// retained capture (never drained — the emitters' record).
+    pub(crate) fn seed(&mut self, i: usize, j: usize, c: i64, kind: EdgeKind) {
         self.edges.push((i, j, c));
+        self.retained_edges.push((i, j, c, kind));
     }
 
     /// x ≥ lo ⟺ 0 − x ≤ −lo (a zero-var difference edge).
-    pub(super) fn seed_lb(&mut self, x: usize, lo: i64) {
-        self.seed(0, x, -lo);
+    pub(crate) fn seed_lb(&mut self, x: usize, lo: i64, kind: EdgeKind) {
+        self.seed(0, x, -lo, kind);
     }
 
     /// x ≤ hi ⟺ x − 0 ≤ hi.
-    pub(super) fn seed_ub(&mut self, x: usize, hi: i64) {
-        self.seed(x, 0, hi);
+    pub(crate) fn seed_ub(&mut self, x: usize, hi: i64, kind: EdgeKind) {
+        self.seed(x, 0, hi, kind);
     }
 
     /// The context zone's closed bound on a context vertex name
     /// (the mod range axiom's gate reads the modulus's interval).
-    pub(super) fn ctx_lb(&self, name: &str) -> Option<i64> {
+    pub(crate) fn ctx_lb(&self, name: &str) -> Option<i64> {
         let (z, vmap) = self.context.as_ref()?;
         let i = vmap.get(name)?;
         z.lb(*i)
     }
-    pub(super) fn ctx_ub(&self, name: &str) -> Option<i64> {
+    pub(crate) fn ctx_ub(&self, name: &str) -> Option<i64> {
         let (z, vmap) = self.context.as_ref()?;
         let i = vmap.get(name)?;
         z.ub(*i)
@@ -854,7 +866,7 @@ impl SiteSolver {
     /// degrades unless the dividend's non-negativity is itself a
     /// fact, which the DBM cannot combine here — the octagon/QF-PA
     /// rungs).
-    pub(super) fn axiom_mod_edges(&mut self, mod_name: &str, modulus_form: &NormForm) -> bool {
+    pub(crate) fn axiom_mod_edges(&mut self, mod_name: &str, modulus_form: &NormForm) -> bool {
         let r = self.vert(mod_name);
         if modulus_form.opaque {
             return false;
@@ -866,11 +878,11 @@ impl SiteSolver {
                 let (lb, ub) = (self.ctx_lb(m), self.ctx_ub(m));
                 if lb.map(|l| l >= 1).unwrap_or(false) {
                     let mi = self.vert(m);
-                    self.seed(r, mi, -1);
+                    self.seed(r, mi, -1, EdgeKind::Axiom);
                     if let Some(hi) = ub {
                         // r ≤ m−1 ≤ hi−1 and r ≥ 1−m ≥ 1−hi
-                        self.seed_ub(r, hi - 1);
-                        self.seed_lb(r, 1 - hi);
+                        self.seed_ub(r, hi - 1, EdgeKind::Axiom);
+                        self.seed_lb(r, 1 - hi, EdgeKind::Axiom);
                     }
                     true
                 } else {
@@ -882,8 +894,8 @@ impl SiteSolver {
                 // interval edges directly.
                 let k = modulus_form.konst;
                 if k >= 1 {
-                    self.seed_ub(r, k - 1);
-                    self.seed_lb(r, 1 - k);
+                    self.seed_ub(r, k - 1, EdgeKind::Axiom);
+                    self.seed_lb(r, 1 - k, EdgeKind::Axiom);
                     true
                 } else {
                     false
@@ -896,7 +908,7 @@ impl SiteSolver {
     /// Resolve one term to a normalized form, allocating vertices and
     /// seeding derivable edges (the mod axiom) as it goes. Idempotent:
     /// re-resolving the same term allocates nothing new.
-    pub(super) fn resolve(&mut self, e: &Expr) -> NormForm {
+    pub(crate) fn resolve(&mut self, e: &Expr) -> NormForm {
         match &e.kind {
             ExprKind::Int(v) => NormForm::konst(*v),
             ExprKind::Bool(_) => NormForm::opaque(),
@@ -1037,7 +1049,7 @@ impl SiteSolver {
                                 let v = format!("len:p:{n}");
                                 let i = self.vert(&v);
                                 let _ = i;
-                                self.seed_lb(i, 0);
+                                self.seed_lb(i, 0, EdgeKind::Fact);
                                 return NormForm::vert(&v, 1);
                             }
                             if let Some(LocalFact::Len(k)) = self.facts.get(n) {
@@ -1055,7 +1067,7 @@ impl SiteSolver {
     /// Seed one atom's own edge into the zone (the entry-zone build:
     /// the fn's requires atoms are FACTS, assumed at entry — recorded
     /// as edges, not tested).
-    pub(super) fn seed_atom_edges(&mut self, atom: &Expr) {
+    pub(crate) fn seed_atom_edges(&mut self, atom: &Expr) {
         let Some((lhs, rhs, op)) = cmp_shape_of(atom) else {
             return; // or/other shapes: the entry build records only
                     // comparison facts (sound — fewer facts, never more)
@@ -1080,18 +1092,18 @@ impl SiteSolver {
                 _ => true,
             };
             if !holds {
-                self.seed(0, 0, -1);
+                self.seed(0, 0, -1, EdgeKind::Seed);
             }
             return;
         }
         let Some((i, j, c)) = form_edge(&f, op) else { return };
         let (i, j) = (self.vert_index(&i), self.vert_index(&j));
         if let (Some(i), Some(j)) = (i, j) {
-            self.seed(i, j, c);
+            self.seed(i, j, c, EdgeKind::Seed);
         }
     }
 
-    pub(super) fn vert_index(&self, name: &str) -> Option<usize> {
+    pub(crate) fn vert_index(&self, name: &str) -> Option<usize> {
         if name == "0" {
             return Some(0);
         }
@@ -1103,11 +1115,18 @@ impl SiteSolver {
     /// of a closed DBM is the closed projection, so no re-closure is
     /// lost) + every seeded edge. NOT closed — the caller closes
     /// (through the memo when it has one).
-    pub(super) fn finish(&mut self) -> Dbm {
+    pub(crate) fn finish(&mut self) -> Dbm {
         let n = self.names.len();
         let mut z = Dbm::top(n);
-        // the context projection
-        if let Some((cz, cvmap)) = &self.context {
+        // the context projection — cloned off self first: the loop
+        // below reads the pair while tagging `retained_edges` (P2,
+        // ruling B3: every projected cell is captured as an EdgeKind::Ctx
+        // assumption — this HashMap-iteration site is exactly the
+        // nondeterministic ordering the record's canonical sort fixes,
+        // ruling B6). Trivial identity projections (x_i − x_i ≤ c with
+        // c ≥ 0) carry no information and are not captured; a projected
+        // negative self-loop IS captured — it is a real bound.
+        if let Some((cz, cvmap)) = self.context.clone() {
             for (an, ai) in &self.vmap {
                 let Some(&cai) = cvmap.get(an) else { continue };
                 for (bn, bi) in &self.vmap {
@@ -1115,6 +1134,9 @@ impl SiteSolver {
                         let c = cz.d[cz.idx(cai, cbi)];
                         if c < INF {
                             z.seed(*ai, *bi, c);
+                            if !(*ai == *bi && c >= 0) {
+                                self.retained_edges.push((*ai, *bi, c, EdgeKind::Ctx));
+                            }
                         }
                     }
                 }
@@ -1132,7 +1154,7 @@ impl SiteSolver {
 /// The comparison shape of an atom: (lhs, rhs, op) with `not`
 /// negations pushed in (not (a < b) ⟹ a >= b). None for non-
 /// comparison atoms (or/eq handled by their own arms).
-pub(super) fn cmp_shape_of(e: &Expr) -> Option<(Expr, Expr, BinOp)> {
+pub(crate) fn cmp_shape_of(e: &Expr) -> Option<(Expr, Expr, BinOp)> {
     match &e.kind {
         ExprKind::Binary { op, lhs, rhs }
             if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) =>
@@ -1182,7 +1204,7 @@ pub(super) fn atom_refs_unbound_param(e: &Expr, bound: &HashSet<String>) -> bool
 /// terms (the site discharge runs on the caller's side of the edge;
 /// the stored site check keeps the ORIGINAL atom — the IR binds the
 /// callee's params to the evaluated argument values).
-pub(super) fn contract_subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
+pub(crate) fn contract_subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
     match &e.kind {
         ExprKind::Ident(n) => map.get(n).cloned().unwrap_or_else(|| e.clone()),
         ExprKind::Binary { op, lhs, rhs } => Expr {
@@ -1232,7 +1254,7 @@ pub(super) fn contract_subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
 /// One atom's resolved shape at a site (phase A's output; the closed
 /// zone is phase B; the verdict is phase C — resolution allocates
 /// vertices so it must complete before the zone is built).
-pub(super) enum SiteAtom {
+pub(crate) enum SiteAtom {
     Cmp { l: NormForm, r: NormForm, op: BinOp },
     /// A non-comparison shape (an `or`, a bare term): folded when
     /// constant, degraded otherwise.
@@ -1325,7 +1347,7 @@ impl SiteSolver {
     /// sums of same-sign variables (the octagon rung ±x±y ≤ c),
     /// |coeff| ≠ 1, opaque terms, and != (non-convex — A4 §2: parity
     /// is not a zone).
-    pub(super) fn edge_index(&self, f: &NormForm, op: BinOp) -> Option<(usize, usize, i64)> {
+    pub(crate) fn edge_index(&self, f: &NormForm, op: BinOp) -> Option<(usize, usize, i64)> {
         let (i, j, c) = form_edge(f, op)?;
         let i = self.vert_index(&i)?;
         let j = self.vert_index(&j)?;
@@ -1335,7 +1357,7 @@ impl SiteSolver {
 
 /// The canonical edge reduction of a resolved form F under op:
 /// "zone ⟹ x_i − x_j ≤ bound" is exactly "zone ⟹ F ⊲ 0".
-pub(super) fn form_edge(f: &NormForm, op: BinOp) -> Option<(String, String, i64)> {
+pub(crate) fn form_edge(f: &NormForm, op: BinOp) -> Option<(String, String, i64)> {
     if f.opaque {
         return None;
     }
@@ -1489,7 +1511,13 @@ pub(super) fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, dia
     let _ = &vmap;
     // per-site zones: the base + the site's binding edges, closed,
     // then the over-approximating join across sites (Miné Thm 4.2).
+    // P2 (CERT-KERNEL, ruling B3(b)): each site's PRE-closure seeded
+    // matrix is retained alongside the join loop — the certificate's
+    // operand zone (the exit cert carries one witness per site: each
+    // site's path through its own traced zone, never a mixed-site
+    // walk over the joined matrix).
     let mut joined: Option<Dbm> = None;
+    let mut site_seeded: Vec<Dbm> = Vec::with_capacity(sites.len());
     for binding in &sites {
         let mut z = base.clone();
         match binding.terms.first() {
@@ -1499,12 +1527,23 @@ pub(super) fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, dia
                     let k = binding.konst;
                     z.seed(ridx, vi, k);
                     z.seed(vi, ridx, -k);
+                    // P2 (CERT-KERNEL, ARCH v3 ruling B3/S13): the
+                    // per-return-site result binding — BOTH the
+                    // variable-binding offset pair and the constant-
+                    // binding interval pair are captured as
+                    // EdgeKind::Binding assumptions (the certificate's
+                    // exit-zone construction record; the kernel
+                    // re-derives the same union from its own replay).
+                    sv.retained_edges.push((ridx, vi, k, EdgeKind::Binding));
+                    sv.retained_edges.push((vi, ridx, -k, EdgeKind::Binding));
                 }
             }
             None if !binding.opaque => {
                 // result := the constant k
                 z.seed(ridx, 0, binding.konst);
                 z.seed(0, ridx, -binding.konst);
+                sv.retained_edges.push((ridx, 0, binding.konst, EdgeKind::Binding));
+                sv.retained_edges.push((0, ridx, -binding.konst, EdgeKind::Binding));
             }
             _ => {
                 // result := a term with no DBM-expressible binding
@@ -1512,6 +1551,7 @@ pub(super) fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, dia
                 // result vertex stays unbounded — the honest degrade
             }
         }
+        site_seeded.push(z.clone());
         z = db.contract_zone_memo.close(z);
         joined = Some(match joined {
             Some(j) => j.join(&z),
@@ -1524,6 +1564,28 @@ pub(super) fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, dia
     let mut degraded: Vec<ContractCheck> = Vec::new();
     for (aidx, (atom, shape)) in contract.ensures.iter().zip(shapes.iter()).enumerate() {
         let v = contract_verdict(&zone, &sv, shape);
+        // P2 (CERT-KERNEL, ARCH v3 rulings B1/B7): the exit cert
+        // emitter + the verdict ledger — every Discharged/Refuted
+        // verdict counts and emits exactly one certificate (Degraded
+        // gets none: its exact current runtime path is unchanged,
+        // nothing to certify). Native only: the wasm32 build carries
+        // an empty ledger (the emitters + the store are gated).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if matches!(v, AtomVerdict::Discharged | AtomVerdict::Refuted) {
+                db.verdict_count += 1;
+                crate::proof_corpus::emit_exit(
+                    db,
+                    &ckey,
+                    aidx as u32 + 1,
+                    &atom.text,
+                    &sv,
+                    shape,
+                    &site_seeded,
+                    matches!(v, AtomVerdict::Discharged),
+                );
+            }
+        }
         // Z0.1/GOALBOARD: every atom's verdict is recorded — including
         // the silent Discharged arm the old walk discarded, so the board
         // shows the whole obligation set, not just the failures.
@@ -1601,7 +1663,7 @@ pub(super) fn contract_ensures_pass(f: &FnItem, file: u32, db: &mut CheckDb, dia
 }
 
 /// Resolve one atom into its site shape (phase A).
-pub(super) fn site_atom_shape(sv: &mut SiteSolver, atom: &Expr) -> SiteAtom {
+pub(crate) fn site_atom_shape(sv: &mut SiteSolver, atom: &Expr) -> SiteAtom {
     if let ExprKind::Bool(b) = &atom.kind {
         return SiteAtom::Fold(Some(*b));
     }
@@ -1739,6 +1801,13 @@ impl Checker<'_> {
             atoms_ordered.push(atom);
         }
         let mut zone = sv.finish();
+        // P2 (CERT-KERNEL): the call's operand zone, PRE-closure —
+        // the certificate's zone (the emitter traces it with
+        // `close_traced` for the witness/cycle extraction; the kernel
+        // re-derives the same matrix from its own replay and compares
+        // zone OIDs). Native only (the emitters are gated).
+        #[cfg(not(target_arch = "wasm32"))]
+        let seeded = zone.clone();
         // the signature-keyed zone memo (§7.3's memoized fast path,
         // second layer): two call sites with identical fact
         // signatures share one closure
@@ -1768,6 +1837,34 @@ impl Checker<'_> {
                 ("the call site", format!("at the call in '{caller_name}'"))
             };
             let verdict = contract_verdict(&zone, &sv, shape);
+            // P2 (CERT-KERNEL, ARCH v3 rulings B1/B7): the call cert
+            // emitter + the verdict ledger — every Discharged/Refuted
+            // requires verdict counts and emits exactly one
+            // certificate, identified by (callee key, caller key, call
+            // span, atom ordinal) — ruling B2's identity fields (the
+            // kernel's replay needs exactly these to rebuild the
+            // substitution and re-seed its own solver). Native only.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if matches!(verdict, AtomVerdict::Discharged | AtomVerdict::Refuted) {
+                    self.db.verdict_count += 1;
+                    crate::proof_corpus::emit_call(
+                        self.db,
+                        callee_key,
+                        &self
+                            .current_contract_key
+                            .clone()
+                            .unwrap_or_default(),
+                        span,
+                        raidx as u32 + 1,
+                        &atom.text,
+                        &sv,
+                        shape,
+                        &seeded,
+                        matches!(verdict, AtomVerdict::Discharged),
+                    );
+                }
+            }
             // Z0.1/GOALBOARD: record every verdict, deduped per
             // (goal, verdict) — N call sites of one atom produce at
             // most one row per verdict class, and the first site that

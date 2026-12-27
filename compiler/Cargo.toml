@@ -25,6 +25,20 @@ sha2 = "0.10"
 [dev-dependencies]
 serde_json = "1.0.151"
 
+# P2 (CERT-KERNEL, ARCH v3 ruling B5): the planted-bug rig's compile-time
+# solver mutations. NEVER enabled by default or in release; the CI job runs
+# `cargo test --features planted-m3` (and planted-m1) to prove the
+# certificate kernel catches a corrupt solver fail-closed (E1206), and the
+# unmutated suite proves the same tests pass against honest code.
+[features]
+# M1 — the gross lie: `implies()` returns true unconditionally (every atom
+# "discharges"); the kernel's witness re-check must refuse (missing_witness).
+planted-m1 = []
+# M3 — the classic unsound tightening: the lattice join's pointwise `max`
+# becomes `min` (0/9 goldens catch it today; the kernel must catch 100% of
+# the examples that produce certificates).
+planted-m3 = []
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 clap = { version = "4", features = ["derive"] }
 

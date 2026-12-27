@@ -1,0 +1,67 @@
+// SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta) / P2 (CERT-KERNEL,
+// ARCH v3 ruling B5): the MULTI-RETURN-SITE join corpus entry — the
+// one example where the ensures pass's over-approximating lattice
+// join actually executes (`sites.len() == 2` → `j.join(&z)`), so a
+// certificate's exit evidence is a WITNESS COVER: one derivation
+// path per operand zone (each return site's own traced zone — never
+// a mixed-site walk over the joined matrix).
+//
+//   band(7)        — atom 1 (`0 <= result`): DISCHARGED through the
+//                    join — BOTH return sites prove it (site A: the
+//                    literal 100; site B: result := x against the
+//                    entry zone x >= 0), so the exit certificate
+//                    carries two witnesses, one per site. Atom 2
+//                    (`result <= 100`): DEGRADED (tier L) — site A
+//                    proves it but site B cannot (x is unbounded
+//                    above the fold-insensitive facts know nothing of
+//                    the `x > 100` guard), and the join's max keeps
+//                    the honest INF bound. This atom is the M3
+//                    shape: under the planted min-join mutation the
+//                    joined zone tightens to site A's bound and the
+//                    verdict flips Degraded→"Discharged" — a FALSE
+//                    discharge the certificate kernel refuses
+//                    (E1206: site B has no witness; never skip,
+//                    never panic, fail closed).
+//   classify(5/-3)— the same M3 shape without a requires: the
+//                    `return x` site cannot prove `result >= 0`
+//                    (x unconstrained), so the honest verdict is
+//                    DEGRADED and the min-join's false discharge
+//                    dies at the kernel too.
+//   passthrough(9) — the Eq atom `result == x`: two implies edges
+//                    (result−x <= 0, x−result <= 0), both derived
+//                    from the per-site result bindings — an
+//                    Eq-Discharged exit certificate with the
+//                    positional witness pairing (one witness per
+//                    site per edge).
+//
+// The runtime assertions the degraded atoms lower (band's atom 2 at
+// every return, classify's atom at every return) PASS on these
+// inputs — the honest degrade, priced per atom.
+
+fn band(int x) -> int requires(x >= 0) ensures(0 <= result <= 100) {
+    if (x > 100) {
+        return 100
+    }
+    return x
+}
+
+fn classify(int x) -> int ensures(result >= 0) {
+    if (x > 0) {
+        return x
+    }
+    return 0
+}
+
+fn passthrough(int x) -> int ensures(result == x) {
+    if (x > 0) {
+        return x
+    }
+    return x
+}
+
+fn main() {
+    print(band(7))
+    print(classify(5))
+    print(classify(-3))
+    print(passthrough(9))
+}

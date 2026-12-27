@@ -128,6 +128,19 @@ static REGISTRY: &[ECode] = &[
         "A contract atom that degraded to a typed runtime assertion failed at run time: the process prints `runtime error: ...` and exits 1 (fail-fast, by design). A REFUTED atom (the solver proved the negation) always fails here.",
         "Fix the call site or inputs so the atom holds; if the contract itself is wrong, correct it — do not delete the clause. A refuted atom is a guaranteed crash: fix it before shipping.",
     ),
+    // P2 (CERT-KERNEL, v2_01_cert_kernel.md): E1206 taken from the free
+    // E12xx WARRANT band (a new code in an EXISTING band — no new band,
+    // no registry version bump, rulings/E_CODE_ALLOCATION.md rule 3).
+    // The kernel-check failure event: a certificate exists and failed
+    // the closure-free re-check. Flipped Allocated→Emitted here (the
+    // registry self-test pattern extends per ecodes.rs's own tests).
+    emitted(
+        "E1206",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "A discharge/refutation certificate was rejected by the proof kernel's re-check: a tampered weight or OID, an edge outside the tree's re-derived assumption set, a broken telescoping path or negative cycle, an incomplete witness/refutation cover, a missing witness, or a count mismatch on the unbacked side.",
+        "The certificate does not match what the source actually entails — re-run the build (the store is regenerated per build); if it persists, the solver or the store was corrupted or hand-edited: trust the kernel, fix the toolchain or restore the source, never the certificate.",
+    ),
     emitted(
         "E0801",
         CodeKind::Error,

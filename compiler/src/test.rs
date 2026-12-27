@@ -245,6 +245,7 @@ fn run_chunk(
             no_runtime: false,
             wasm_initial_memory: None,
             debug_info: false,
+            certify: false,
         };
         match compile(&copts) {
             Err(e) => results.push((
@@ -365,6 +366,7 @@ fn prewarm_runtime(opts: &Options, outdir: &Path) {
         no_runtime: false,
         wasm_initial_memory: None,
         debug_info: false,
+        certify: false,
     };
     let _ = compile(&copts);
     let _ = std::fs::remove_file(&src);

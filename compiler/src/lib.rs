@@ -1,5 +1,10 @@
 pub mod ast;
 pub mod check;
+// P2 (CERT-KERNEL): the strict proof kernel — record types, the
+// canonical format, the OID scheme, and the closure-free check steps
+// (pure math + SHA-256; UNGATED: the record types must exist on
+// every target because CheckDb carries the certificate ledger).
+pub mod cert;
 // SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt ε's DBM
 // zone layer — the contract engine's arithmetic backbone (compile
 // time only; the runtime sees just the degraded assertions).
@@ -27,6 +32,11 @@ pub mod llvm;
 pub mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pkg;
+// P2 (CERT-KERNEL): the certificate EMITTERS + the proof store —
+// gated like modhash (the store's file I/O is native-only; the
+// in-browser build emits nothing).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod proof_corpus;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod test;
 #[cfg(not(target_arch = "wasm32"))]

@@ -54,6 +54,14 @@ struct Cli {
     /// -O0 also enables poison-fill and debug info). Overrides -O.
     #[arg(long)]
     dev: bool,
+    /// P2 (CERT-KERNEL): run the closure-free proof kernel on every
+    /// emitted certificate and refuse the build on any kernel event
+    /// (E1206, exit 1). Opt-in — default builds change nothing. The
+    /// proof store (sn.proof.toml, next to the input) always writes;
+    /// this flag only controls refusal. Bypasses the .deps warm-build
+    /// fast path (the kernel rides the check pass).
+    #[arg(long)]
+    certify: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -128,6 +136,18 @@ enum Cmd {
         /// exit 2 by default, gated or not.
         #[arg(long)]
         gate: Option<String>,
+    },
+    /// P2 (CERT-KERNEL): re-check the proof store (sn.proof.toml, next
+    /// to FILE) with the closure-free kernel — re-derives every
+    /// certificate's assumption set from the tree and verifies every
+    /// witness path and refutation cycle with pure membership +
+    /// saturating sums (never calls the DBM closure). Exit 0 = all
+    /// certificates re-checked; exit 1 = E1206 naming the obligation,
+    /// the edge, and the failing sum.
+    Verify {
+        /// The ENTRY .sn file whose store is re-checked (not the record:
+        /// the kernel re-derives from the tree).
+        input: PathBuf,
     },
 }
 
@@ -287,6 +307,18 @@ fn main() -> ExitCode {
             freestanding,
             gate,
         }) => run_llm_dump(input, freestanding, json, gate.as_deref()),
+        Some(Cmd::Verify { input }) => match snc::driver::verify(&input) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(msgs) => {
+                for m in msgs {
+                    eprintln!("{m}");
+                }
+                ExitCode::FAILURE
+            }
+        },
         None => {
             let Some(input) = cli.input else {
                 eprintln!("usage: snc file.sn -o app\n       snc translate --from python file.py -o out.sn\n       snc fmt file.sn ...\n       snc pkg init|add|build|list|publish\n       snc llm-dump [file.sn] [--json]");
@@ -306,6 +338,7 @@ fn main() -> ExitCode {
                 no_runtime: cli.no_runtime,
                 wasm_initial_memory: cli.initial_memory,
                 debug_info: cli.debug_info,
+                certify: cli.certify,
             })
         }
     }
@@ -489,6 +522,7 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
                 no_runtime: false,
                 wasm_initial_memory: None,
                 debug_info: false,
+                certify: false,
             };
             match compile(&opts) {
                 Ok(res) => {

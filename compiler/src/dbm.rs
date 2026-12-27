@@ -126,11 +126,76 @@ impl Dbm {
         (0..self.n).any(|i| self.d[self.idx(i, i)] < 0)
     }
 
+    /// P2 (CERT-KERNEL, ARCH v3 ruling B4): the TRACED closure — the
+    /// certificate extractor's opt-in hook. Identical FW loop to
+    /// `close()` (the same k-order, the same INF-leg skips, the same
+    /// final saturation — the closed matrix is bit-identical), but
+    /// recording `pred[i·n+j] = k` on every IMPROVING triple: the
+    /// textbook Floyd–Warshall parent pointers. Closes `self` in
+    /// place and returns `(closed, pred)`; the caller keeps both —
+    /// the emitter walks `pred` to decompose a closed bound into the
+    /// seed edges that justified it (Discharged → a witness path;
+    /// Refuted → the negative cycle), and the kernel re-checks those
+    /// decompositions with pure membership + saturating sums, never
+    /// calling `close()`.
+    ///
+    /// `pred[cell] == usize::MAX` means the cell was never improved
+    /// through an intermediate vertex: its value is the ORIGINAL
+    /// seeded bound — a leaf edge of any decomposition, and a member
+    /// of the seed set. Identity cells (`i == j` with value 0) are
+    /// leaves that carry no information and are skipped by the
+    /// emitter's walk.
+    pub fn close_traced(&mut self) -> (Dbm, Vec<usize>) {
+        let n = self.n;
+        let mut pred = vec![usize::MAX; n * n];
+        for k in 0..n {
+            // The detour row is snapshotted first (the classic
+            // in-place FW hazard — identical to close()).
+            let dk: Vec<i64> = self.d[k * n..(k + 1) * n].to_vec();
+            for i in 0..n {
+                let dik = self.d[i * n + k];
+                if dik >= INF {
+                    continue;
+                }
+                for j in 0..n {
+                    if dk[j] >= INF {
+                        continue;
+                    }
+                    let via = dik.saturating_add(dk[j]);
+                    let cell = i * n + j;
+                    if via < self.d[cell] {
+                        self.d[cell] = via;
+                        pred[cell] = k;
+                    }
+                }
+            }
+        }
+        for v in self.d.iter_mut() {
+            if *v > INF {
+                *v = INF;
+            }
+        }
+        (self.clone(), pred)
+    }
+
     /// Does the closed zone imply x_i − x_j ≤ c? (The discharge test:
     /// an atom normalizing to this edge is proven when the closed
     /// bound is at least as tight.)
     pub fn implies(&self, i: usize, j: usize, c: i64) -> bool {
-        self.d[self.idx(i, j)] <= c
+        // P2 (CERT-KERNEL, ARCH v3 ruling B5): the planted-bug rig's M1
+        // mutation — the gross lie — is a compile-time swap under
+        // `--features planted-m1`. Never on by default; the rig proves
+        // the certificate kernel refuses a solver that discharges
+        // everything (the witness re-check finds no path with sum ≤ c).
+        #[cfg(feature = "planted-m1")]
+        {
+            let _ = (i, j, c);
+            true
+        }
+        #[cfg(not(feature = "planted-m1"))]
+        {
+            self.d[self.idx(i, j)] <= c
+        }
     }
 
     /// The tightened zone (conjoin one edge), re-closed — Miné Thm
@@ -175,6 +240,15 @@ impl Dbm {
         debug_assert_eq!(self.n, other.n);
         let mut d = Vec::with_capacity(self.d.len());
         for (a, b) in self.d.iter().zip(other.d.iter()) {
+            // P2 (CERT-KERNEL, ARCH v3 ruling B5): the planted-bug rig's
+            // M3 mutation — the classic unsound tightening — is a
+            // compile-time swap under `--features planted-m3`. Never on
+            // by default; the rig proves the certificate kernel catches
+            // a solver that "discharges" through a tightened join (the
+            // witness-cover re-check finds no path in any operand zone).
+            #[cfg(feature = "planted-m3")]
+            d.push((*a).min(*b));
+            #[cfg(not(feature = "planted-m3"))]
             d.push((*a).max(*b));
         }
         // Pointwise max of closed matrices is closed; a re-close is a

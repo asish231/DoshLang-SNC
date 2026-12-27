@@ -338,6 +338,59 @@ pub enum LocalFact {
     Alias(String),
 }
 
+/// P2 (CERT-KERNEL, ARCH v3 ruling B3): the provenance tag on every
+/// edge the site solver retains for the certificate emitters — the
+/// assumption taxonomy of the proof record. Variant order IS the
+/// canonical sort rank (ruling B6: Seed=0, Ctx=1, Fact=2, Axiom=3,
+/// Binding=4). The `Join` variant is dropped (ruling S13): the
+/// lattice join is a cellwise max over closed matrices and produces
+/// no new edges — the exit cert carries one witness per operand
+/// site instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EdgeKind {
+    /// The fn's own requires atoms, seeded as assumed facts by
+    /// `seed_atom_edges` (the entry-zone build — the callee's
+    /// obligation, assumed).
+    Seed,
+    /// The caller-context projection (the closed caller entry zone
+    /// restricted to this site's vertices — captured in `finish()`).
+    Ctx,
+    /// A DBM-seeded relation of an opaque symbol (the len() ≥ 0 edge).
+    Fact,
+    /// The Tier-D remainder-range axiom (r = a % m ⇒ r's interval
+    /// edges, gated on the modulus's known-positive interval).
+    Axiom,
+    /// A per-return-site result binding (result := v + k or
+    /// result := k — the ensures pass's exit-zone construction).
+    Binding,
+}
+
+impl EdgeKind {
+    /// The canonical assumption-kind string of the proof record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeKind::Seed => "seed",
+            EdgeKind::Ctx => "ctx",
+            EdgeKind::Fact => "fact",
+            EdgeKind::Axiom => "axiom",
+            EdgeKind::Binding => "binding",
+        }
+    }
+
+    /// Parse the record's kind string (the kernel's reader — strict,
+    /// fail-closed on anything else).
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "seed" => Some(EdgeKind::Seed),
+            "ctx" => Some(EdgeKind::Ctx),
+            "fact" => Some(EdgeKind::Fact),
+            "axiom" => Some(EdgeKind::Axiom),
+            "binding" => Some(EdgeKind::Binding),
+            _ => None,
+        }
+    }
+}
+
 pub struct CheckDb {
     pub funcs: HashMap<String, FuncSig>,
     pub module_funcs: HashMap<(u32, String), FuncSig>,
@@ -463,6 +516,21 @@ pub struct CheckDb {
     /// (6) The zone-closure memo (the second memoization layer: two
     /// sites with identical fact signatures share one closure).
     pub contract_zone_memo: ZoneMemo,
+    /// P2 (CERT-KERNEL, ARCH v3): the emitted certificate ledger —
+    /// one record per Discharged/Refuted verdict at the two verdict
+    /// walks (Degraded gets none), in emission order (= source
+    /// order). The types are ungated (cert.rs) so the field exists on
+    /// every target; the EMITTERS are wasm32-gated (proof_corpus.rs),
+    /// so the in-browser build carries this empty.
+    pub certificates: Vec<crate::cert::CertRecord>,
+    /// P2 (CERT-KERNEL, ARCH v3 ruling B2): the verdict ledger's
+    /// count side — incremented at BOTH `contract_verdict` call sites
+    /// for every Discharged/Refuted verdict (NOT Degraded). The
+    /// emitter's sync point (end of `check_programs_opts`) asserts
+    /// `certificates.len() == verdict_count`; the kernel refuses the
+    /// mismatch (Discharged-without-cert = generator silence, an open
+    /// goal named E1203; cert-without-verdict = E1206).
+    pub verdict_count: u64,
     /// SWARM RABBIT HOLE — Wave 16 (Impl-U, Cohort Delta): the
     /// tape's E1 table (W2C §38 — typed extern deltas). extern name
     /// → the declared result tier: 1 = G (the ℤ[X] carrier), 2 = L
@@ -903,6 +971,8 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
         contract_entry_checks: HashMap::new(),
         contract_exit_checks: HashMap::new(),
         contract_zone_memo: ZoneMemo::default(),
+        certificates: Vec::new(),
+        verdict_count: 0,
         goal_report: Vec::new(),
         extern_delta_tiers: HashMap::new(),
     };
@@ -1100,6 +1170,19 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     // instances) has been checked, then evaluate the deferred Rule-1b
     // allocation-site checks (the E0802 wiring).
     scc_accum_fixpoint(&mut db, diag);
+    // P2 (CERT-KERNEL, ARCH v3 ruling B2): the emitter's post-pass
+    // sync point — every Discharged/Refuted verdict must have
+    // produced exactly one certificate. This is the count
+    // cross-check's GENERATOR side (the kernel does the refusing:
+    // Discharged-without-cert = generator silence, an open goal named
+    // E1203; cert-without-verdict = E1206). Native-only: the wasm32
+    // build's emitters are gated off with the store.
+    #[cfg(not(target_arch = "wasm32"))]
+    debug_assert_eq!(
+        db.certificates.len(),
+        db.verdict_count as usize,
+        "P2 cert emission out of sync with the verdict ledger"
+    );
     db
 }
 
@@ -1177,7 +1260,13 @@ pub fn contract_key(file: u32, bp: Option<&str>, name: &str) -> String {
 
 mod borrow;
 mod collect;
-mod contracts;
+// P2 (CERT-KERNEL): the solver primitives (SiteSolver, the atom
+// reduction, the collect/ctx passes) are consumed by cert.rs's
+// re-derivation and proof_corpus.rs's emitters OUTSIDE the check
+// module — the kernel re-seeds fresh solvers "the same way the
+// generator did" (ARCH v3 ruling B2), which requires crate visibility
+// on exactly those items.
+pub(crate) mod contracts;
 mod expr;
 mod stmt;
 mod waves;
