@@ -149,10 +149,10 @@ Legend: `[ ]` Pending · `[~]` In Progress · `[x]` Done & Verified · `[!]` Blo
   - 3 adversarial design review rounds + 1 implementation review: 7 + 4 + 2 blockers all caught and fixed. The 2 implementation blockers were both soundness holes (BLK-1: vacuous/fallback arms accepted forged refutations on zero checkable evidence — now fail closed; BLK-2: snc verify used the store's own count for the cross-check — now uses the fresh re-run's).
   - Gates: cargo test **346/346** (332 + 14 new, zero existing weakened), zero warnings, wasm32 lib green, build.sh green, wasm_web 2/2, S3/S4 speed gates hold (llm-dump 27ms, hello warm 3ms). Kernel benchmark: snc verify 2.5-2.7ms for 17 certs (well under the 5µs/obligation check-step budget).
   - P3/P5-P7 remain (see REPORT.md).
-  - **Known P2 quality items (not soundness holes — the kernel never accepts anything wrong):**
-    - SF-3: a vacuously-discharged atom (contradictory requires like `x >= 0 and x < 0`) refuses under `--certify` with "missing witness" instead of accepting vacuity — mathematically true, loudly refused.
-    - SF-4: `snc verify` discards check-pass diagnostics; a source with check errors shows misleading kernel errors instead of "your source doesn't check".
-    - SF-5: the emitter's `atom_of` and the kernel's `reduce_atom` are parallel implementations (future drift = false E1206; share one fn).
+  - **Resolved P2 quality items (SF-3 / SF-4 / SF-5):**
+    - [x] SF-3: vacuous discharges/refutations (contradictory assumptions like `x >= 0 and x < 0`) now emit a checkable Bellman-Ford pure-assumption negative cycle (`vacuous = true` + closed negative loop) verified by `cert.rs` (forged/empty vacuous markers still fail closed with E1206).
+    - [x] SF-4: `snc verify` now surfaces check-pass errors directly (`!diag.is_empty()`) before reading/checking `sn.proof.toml`.
+    - [x] SF-5: `proof_corpus.rs` now calls `crate::cert::reduce_atom` directly (single source of truth; duplicate `atom_of` deleted).
   - **Other doc gaps:** `docs/PACKAGES.md` doesn't document the sha256 index.json format (Track 3's breaking change); `cache::fingerprint` still folds `f.id` (spurious content-cache miss on use-additions — an S4 follow-up).
  `P2–P6` per [`FINAL_BRIEF_V2.md`](../approch/rattle_lab/FINAL_BRIEF_V2.md)):**
   - `P2`: Strict offline cert checker + DBM witness/negative-cycle emitters + `snc verify` + SHA-256 proof store (`sn.proof.toml`, `stable_since`) + in-tree fuzz oracle (`dbm.rs:246`) & planted-bug corpus CI gate (`M3` join mutation `0/9 -> 9/9`).

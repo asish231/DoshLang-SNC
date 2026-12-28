@@ -372,6 +372,7 @@ struct Cx<'a> {
     /// set up only when the body contains at least one defer/errdefer.
     defer_mark: Option<String>,
     current_nursery: Option<String>,
+    spawn_parent_nursery: Option<String>,
     active_locks: Vec<String>,
     active_nurseries: Vec<String>,
     active_regions: Vec<String>,

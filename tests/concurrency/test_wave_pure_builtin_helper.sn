@@ -1,0 +1,23 @@
+// Regression test: wave_purity_fixpoint must allow pure helper functions
+// that call pure builtins (like morton_index) without firing E0812.
+
+ptr seam_hi = lcell_new(0)
+
+fn pure_score(int x, int y) -> int {
+    return morton_index(x, y)
+}
+
+fn main() {
+    wave {
+        for (int i = 0, i <= 3, i += 1) {
+            contrib(seam_hi, pure_score(i, i), 0)
+        }
+    }
+    int v = lcell_value(seam_hi)
+    print(v)
+    if (v == 15) {
+        print("PASS: wave accepted pure helper calling pure builtin")
+    } else {
+        print("FAIL: unexpected seam_hi value")
+    }
+}

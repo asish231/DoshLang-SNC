@@ -226,12 +226,14 @@ pub fn verify(input: &Path) -> Result<String, Vec<String>> {
         &mut ignored_stamps,
     )
     .map_err(|e| vec![e])?;
-    // The trusted front half — the scratch diagnostics are discarded
-    // (the kernel re-checks CERTIFICATES, not the program's lint
-    // state); the pass's tables (fn_contracts, fn_contract_ctx) are
-    // what the per-record re-derivation re-seeds from.
+    // The trusted front half — SF-4: surface real check errors directly
+    // instead of silently discarding them and producing a misleading
+    // E1206 against partially-populated contract tables.
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, false);
+    if !diag.is_empty() {
+        return Err(vec![diag.render(&files)]);
+    }
     let store = crate::proof_corpus::store_path(input);
     let text = fs::read_to_string(&store)
         .map_err(|e| vec![format!("cannot read {}: {e}", store.display())])?;
@@ -1944,6 +1946,7 @@ mod tests {
         // Same bytes rewritten: length matches, mtime moves (coarse FS
         // granularity would too, but APFS gives ns) — the stamp must
         // differ, which is what forces a `.deps` miss after a touch.
+        std::thread::sleep(std::time::Duration::from_millis(15));
         std::fs::write(&p, b"fn main() {}\n").unwrap();
         let b = stat_stamp(&p).expect("stamps again");
         assert!(

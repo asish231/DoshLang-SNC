@@ -37,10 +37,10 @@
 
 use crate::cache;
 use crate::cert::{
-    canonical_assumptions, cert_oid, render_store, zone_oid, Assumption, Atom, AtomOp, CertRecord,
+    canonical_assumptions, cert_oid, render_store, zone_oid, Assumption, CertRecord,
     Refutation, Witness,
 };
-use crate::check::contracts::{form_edge, SiteAtom, SiteSolver};
+use crate::check::contracts::{SiteAtom, SiteSolver};
 use crate::check::CheckDb;
 use crate::dbm::Dbm;
 use crate::span::Span;
@@ -244,6 +244,75 @@ fn extract_cycle(
     None
 }
 
+/// Pure-assumption negative-cycle extraction for vacuous sites (SF-3):
+/// runs Bellman-Ford directly on the unclosed site's seeded assumption edges
+/// (strictly `0..assumptions.len()`, no atom sentinels) so Floyd-Warshall's
+/// negative-diagonal predecessor self-loops can never stall extraction.
+fn extract_assumption_cycle(
+    seeded: &Dbm,
+    assumptions: &[Assumption],
+) -> Option<Vec<usize>> {
+    let n = seeded.n;
+    let mut edges: Vec<(usize, usize, usize, i64)> = Vec::new();
+    for (idx, a) in assumptions.iter().enumerate() {
+        if a.i < n && a.j < n && seeded.d[seeded.idx(a.i, a.j)] == a.c {
+            edges.push((idx, a.i, a.j, a.c));
+        }
+    }
+    if edges.is_empty() {
+        return None;
+    }
+    let mut dist = vec![0i64; n];
+    let mut parent_v = vec![usize::MAX; n];
+    let mut parent_e = vec![usize::MAX; n];
+    let mut last_updated = None;
+    for step in 0..n {
+        last_updated = None;
+        for &(idx, u, v, w) in &edges {
+            let cand = dist[u].saturating_add(w);
+            if cand < dist[v] {
+                dist[v] = cand;
+                parent_v[v] = u;
+                parent_e[v] = idx;
+                last_updated = Some(v);
+            }
+        }
+        if last_updated.is_none() {
+            return None;
+        }
+        if step + 1 < n {
+            continue;
+        }
+    }
+    let mut cur = last_updated?;
+    for _ in 0..n {
+        if cur >= n || parent_v[cur] == usize::MAX {
+            return None;
+        }
+        cur = parent_v[cur];
+    }
+    let start = cur;
+    let mut rev_edges = Vec::new();
+    let mut sum = 0i64;
+    for _ in 0..=n {
+        let e = parent_e[cur];
+        if e == usize::MAX {
+            return None;
+        }
+        rev_edges.push(e);
+        sum = sum.saturating_add(assumptions[e].c);
+        cur = parent_v[cur];
+        if cur == start {
+            break;
+        }
+    }
+    if cur != start || rev_edges.is_empty() || sum >= 0 {
+        return None;
+    }
+    rev_edges.reverse();
+    Some(rev_edges)
+}
+
 /// The satisfying assignment `w[v] = d[v][0]` of a PRE-conjoin zone —
 /// total only when every vertex is bounded (a partial assignment is
 /// no evidence; None disables the fallback).
@@ -264,18 +333,6 @@ fn assignment_of(zone: &Dbm) -> Option<Vec<i64>> {
 // The atom record (ruling S12: Cmp edge or Fold constant)
 // ---------------------------------------------------------------------
 
-fn atom_op_of(op: crate::ast::BinOp) -> Option<AtomOp> {
-    use crate::ast::BinOp::*;
-    Some(match op {
-        Le => AtomOp::Le,
-        Lt => AtomOp::Lt,
-        Ge => AtomOp::Ge,
-        Gt => AtomOp::Gt,
-        Eq => AtomOp::Eq,
-        Ne => AtomOp::Ne,
-        _ => return None,
-    })
-}
 
 /// The resolved atom's record form. `None` = the shape degrades
 /// (the caller emits no certificate — Degraded keeps its exact
@@ -288,77 +345,6 @@ fn atom_op_of(op: crate::ast::BinOp) -> Option<AtomOp> {
 /// - a DBM-testable edge → `Cmp {i, j, c, op}` with (i, j, c) the
 ///   PRIMARY (le-direction) edge; the ge edge of an Eq atom is the
 ///   exact negation-flip `(j, i, −c)` (derived, never stored twice).
-fn atom_of(sv: &SiteSolver, shape: &SiteAtom) -> Option<(Atom, Option<(usize, usize, i64)>)> {
-    match shape {
-        SiteAtom::Fold(Some(b)) => Some((
-            Atom {
-                op: AtomOp::Bool,
-                i: -1,
-                j: -1,
-                c: 0,
-                fold_val: *b as i64,
-                formula: String::new(),
-            },
-            None,
-        )),
-        SiteAtom::Fold(None) => None,
-        SiteAtom::Cmp { l, r, op } => {
-            let f = l.clone().add(r.clone(), -1);
-            if f.opaque {
-                return None;
-            }
-            if f.terms.is_empty() {
-                let op = atom_op_of(*op)?;
-                return Some((
-                    Atom {
-                        op,
-                        i: -1,
-                        j: -1,
-                        c: 0,
-                        fold_val: f.konst,
-                        formula: String::new(),
-                    },
-                    None,
-                ));
-            }
-            let op_rec = atom_op_of(*op)?;
-            if *op == crate::ast::BinOp::Eq {
-                let le = form_edge(&f, crate::ast::BinOp::Le)?;
-                let ge = form_edge(&f, crate::ast::BinOp::Ge)?;
-                let i = sv.vert_index(&le.0)?;
-                let j = sv.vert_index(&le.1)?;
-                let gi = sv.vert_index(&ge.0)?;
-                let gj = sv.vert_index(&ge.1)?;
-                return Some((
-                    Atom {
-                        op: op_rec,
-                        i: i as i64,
-                        j: j as i64,
-                        c: le.2,
-                        fold_val: 0,
-                        formula: String::new(),
-                    },
-                    Some((gi, gj, ge.2)),
-                ));
-            }
-            let (ni, nj, c) = form_edge(&f, *op)?;
-            let i = sv.vert_index(&ni)?;
-            let j = sv.vert_index(&nj)?;
-            Some((
-                Atom {
-                    op: op_rec,
-                    i: i as i64,
-                    j: j as i64,
-                    c,
-                    fold_val: 0,
-                    formula: String::new(),
-                },
-                None,
-            ))
-        }
-    }
-}
-
 // ---------------------------------------------------------------------
 // The emitters (the emit hooks at the two verdict walks call these)
 // ---------------------------------------------------------------------
@@ -391,7 +377,7 @@ fn build_record(
     verdict: &str,
     zones: &[Dbm],
 ) -> Option<CertRecord> {
-    let Some((mut atom, atom_ge)) = atom_of(sv, shape) else {
+    let Some((mut atom, atom_ge)) = crate::cert::reduce_atom(sv, shape) else {
         return None; // a degrading shape never reaches here (no certificate)
     };
     atom.formula = atom_text.to_string();
@@ -408,6 +394,31 @@ fn build_record(
             for z in zones {
                 let t = traced_of(z);
                 let zone = zone_oid(&names, z);
+                if t.closed.is_empty() {
+                    // SF-3: vacuous discharge (contradictory assumptions) —
+                    // emit a checkable negative cycle of assumption edges
+                    // alone (fail closed if no cycle can be extracted).
+                    match extract_assumption_cycle(z, &assumptions) {
+                        Some(cycle) => {
+                            witnesses.push(Witness {
+                                zone: zone.clone(),
+                                edge: 0,
+                                path: cycle.clone(),
+                                vacuous: true,
+                            });
+                            if atom_ge.is_some() {
+                                witnesses.push(Witness {
+                                    zone: zone.clone(),
+                                    edge: 1,
+                                    path: cycle,
+                                    vacuous: true,
+                                });
+                            }
+                        }
+                        None => missing_witness = true,
+                    }
+                    continue;
+                }
                 // the primary (le) edge — every operand zone must
                 // derive it (witness-cover completeness, AC1).
                 match extract_witness(&t.closed, &t.pred, i, j, atom.c, &lookup, &assumptions) {
@@ -415,6 +426,7 @@ fn build_record(
                         zone: zone.clone(),
                         edge: 0,
                         path,
+                        vacuous: false,
                     }),
                     None => missing_witness = true,
                 }
@@ -425,6 +437,7 @@ fn build_record(
                             zone: zone.clone(),
                             edge: 1,
                             path,
+                            vacuous: false,
                         }),
                         None => missing_witness = true,
                     }
@@ -444,7 +457,25 @@ fn build_record(
                 let site_empty = t.closed.is_empty();
                 // replay the Eq order — `le` first (ruling S1's `||`).
                 let mut entry: Option<Refutation> = None;
+                if site_empty {
+                    // SF-3: the un-conjoined operand zone itself is empty —
+                    // extract the negative cycle directly from `t.closed`/`t.pred`
+                    // (cloning `t.closed` into a fresh `close_traced()` loses the
+                    // predecessor trace on the already-negative diagonal).
+                    if let Some(path) = extract_assumption_cycle(z, &assumptions) {
+                        entry = Some(Refutation {
+                            zone: zone.clone(),
+                            path,
+                            vacuous: true,
+                            fallback: false,
+                            assignment: Vec::new(),
+                        });
+                    }
+                }
                 for (ai, aj, ac) in std::iter::once(le).chain(ge.into_iter()) {
+                    if entry.is_some() {
+                        break;
+                    }
                     let mut conj = t.closed.clone();
                     conj.seed(ai, aj, ac);
                     let mut c2 = conj.clone();

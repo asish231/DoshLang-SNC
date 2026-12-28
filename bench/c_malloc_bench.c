@@ -39,7 +39,20 @@
 #include <stdint.h>
 #include <time.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
 #include <malloc/malloc.h> /* malloc_good_size (macOS) */
+static inline size_t sn_malloc_good_size(size_t n) { return malloc_good_size(n); }
+#elif defined(__linux__)
+#include <malloc.h> /* malloc_usable_size (Linux glibc) */
+static inline size_t sn_malloc_good_size(size_t n) {
+    void *p = malloc(n);
+    size_t u = p ? malloc_usable_size(p) : n;
+    free(p);
+    return u;
+}
+#else
+static inline size_t sn_malloc_good_size(size_t n) { return n; }
+#endif
 
 static long long now_ns(void) {
     struct timespec ts;
@@ -166,8 +179,8 @@ int main(int argc, char **argv) {
 
     free(scratch);
     printf("rss_kb=%lld\n", rss_kb());
-    printf("malloc_good_size_16=%zu\n", malloc_good_size(16));
-    printf("malloc_good_size_4096=%zu\n", malloc_good_size(4096));
+    printf("malloc_good_size_16=%zu\n", sn_malloc_good_size(16));
+    printf("malloc_good_size_4096=%zu\n", sn_malloc_good_size(4096));
     printf("C_BENCH_DONE\n");
     return 0;
 }

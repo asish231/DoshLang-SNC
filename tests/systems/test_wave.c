@@ -79,6 +79,8 @@ void sn_wave_capture(void *wave, int64_t i, void *cell);
 int64_t sn_wave_read_w(void *wave, void *cell);
 void sn_wave_contrib(void *wave, void *cell, int64_t a, int64_t b);
 void sn_wave_join(void *wave);
+void sn_wave_run_tiles(void *wave, int64_t ntiles,
+                       void (*tile_fn)(void *, void *, int64_t), void *ctx);
 
 /* LCELL_MAX / LCELL_GSET / LCELL_LWW — mirror of runtime.c's enum */
 enum { T_MAX = 0, T_GSET = 1, T_LWW = 2 };
@@ -331,6 +333,74 @@ static void probe_capture_oor(void) {
     _exit(0);
 }
 
+/* --- 9. Parallel multi-tile wave determinism (sn_wave_run_tiles) ------ */
+typedef struct ParWaveCtx {
+    void *c_max;
+    void *c_gset;
+    void *c_lww;
+    int64_t per_tile;
+    int64_t bad_reads;
+} ParWaveCtx;
+
+static void par_wave_tile(void *wave, void *vctx, int64_t tid) {
+    ParWaveCtx *ctx = (ParWaveCtx *)vctx;
+    if (sn_wave_read_w(wave, ctx->c_max) != 50) {
+        __atomic_fetch_add(&ctx->bad_reads, 1, __ATOMIC_RELAXED);
+    }
+    if (sn_wave_read_w(wave, ctx->c_lww) != 50) {
+        __atomic_fetch_add(&ctx->bad_reads, 1, __ATOMIC_RELAXED);
+    }
+    int64_t base = tid * ctx->per_tile;
+    for (int64_t i = 0; i < ctx->per_tile; i++) {
+        int64_t v = base + i;
+        sn_wave_contrib(wave, ctx->c_max, 100 + v, 0);
+        sn_wave_contrib(wave, ctx->c_gset, 1000 + v, 0);
+        sn_wave_contrib(wave, ctx->c_gset, 7, 0); /* already in κ₀ */
+        sn_wave_contrib(wave, ctx->c_lww, 200 + v, v % 17);
+    }
+}
+
+static void parallel_tiles_round(void) {
+    const int64_t NTILES = 16;
+    const int64_t PER_TILE = 200;
+    const int64_t TOTAL = NTILES * PER_TILE;
+
+    void *c_max = sn_lcell_new(T_MAX);
+    void *c_gset = sn_lcell_new(T_GSET);
+    void *c_lww = sn_lcell_new(T_LWW);
+    sn_lcell_inflate(c_max, 50, 0);
+    sn_lcell_inflate(c_gset, 7, 0);
+    sn_lcell_inflate(c_lww, 50, 0);
+
+    void *r_max = sn_lcell_new(T_MAX);
+    void *r_gset = sn_lcell_new(T_GSET);
+    void *r_lww = sn_lcell_new(T_LWW);
+    sn_lcell_inflate(r_max, 50, 0);
+    sn_lcell_inflate(r_gset, 7, 0);
+    sn_lcell_inflate(r_lww, 50, 0);
+    for (int64_t v = 0; v < TOTAL; v++) {
+        sn_lcell_inflate(r_max, 100 + v, 0);
+        sn_lcell_inflate(r_gset, 1000 + v, 0);
+        sn_lcell_inflate(r_lww, 200 + v, v % 17);
+    }
+
+    ParWaveCtx ctx = { c_max, c_gset, c_lww, PER_TILE, 0 };
+    void *w = sn_wave_new(3);
+    sn_wave_capture(w, 0, c_max);
+    sn_wave_capture(w, 1, c_gset);
+    sn_wave_capture(w, 2, c_lww);
+    sn_wave_run_tiles(w, NTILES, par_wave_tile, &ctx);
+    sn_wave_join(w);
+
+    ck(ctx.bad_reads, 0, "parallel wave: frozen-κ read_W invariant across all tiles");
+    ck_eq(c_max, r_max, "parallel wave: MAX fold matches sequential reference");
+    ck_eq(c_gset, r_gset, "parallel wave: GSET fold matches sequential reference");
+    ck_eq(c_lww, r_lww, "parallel wave: LWW fold matches sequential reference");
+
+    sn_release(c_max); sn_release(c_gset); sn_release(c_lww);
+    sn_release(r_max); sn_release(r_gset); sn_release(r_lww);
+}
+
 int main(void) {
     sn_rt_init(0, NULL);
 
@@ -358,6 +428,8 @@ int main(void) {
        "backstop: a cell captured twice dies [E-R1]");
     ck(probe_dies_with_er1(probe_capture_oor), 1,
        "backstop: an out-of-range slot dies [E-R1]");
+
+    parallel_tiles_round();
 
     if (g_fail == 0) {
         printf("PASS: test_wave (capture/staging/join round trip, staging "

@@ -1,0 +1,54 @@
+// Regression test:
+// 1) Early `return` inside a `spawn` block nested in a `nursery` must still
+//    invoke `sn_nursery_leave_task` (previously deadlocked `sn_nursery_wait`).
+// 2) Deeply nested `nursery { spawn { nursery { spawn { ... } } } }` with more
+//    outer tasks than CPU cores must never deadlock the work-stealing pool.
+
+blueprint Counter {
+    int count = 0
+}
+
+fn main() {
+    new Counter c()
+    lock mu
+
+    // Part 1: early returns inside spawned nursery tasks
+    nursery {
+        for (int i = 0, i < 100, i += 1) {
+            int idx = i
+            spawn {
+                if (idx % 2 == 0) {
+                    return
+                }
+                lock(mu) {
+                    c.count += 1
+                }
+            }
+        }
+    }
+
+    // Part 2: deeply nested nurseries exceeding nproc (tests cooperative work-stealing)
+    nursery {
+        for (int i = 0, i < 16, i += 1) {
+            spawn {
+                nursery {
+                    for (int j = 0, j < 8, j += 1) {
+                        spawn {
+                            lock(mu) {
+                                c.count += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Expected: 50 (odd indices from Part 1) + 16 * 8 = 128 (Part 2) = 178
+    print(c.count)
+    if (c.count == 178) {
+        print("PASS: spawn early return and nested nurseries completed without deadlock")
+    } else {
+        print("FAIL: unexpected count")
+    }
+}

@@ -314,6 +314,89 @@ fn join_example_runs_and_certifies_green() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(any(feature = "planted-m1", feature = "planted-m3")))]
+#[test]
+fn sf3_vacuous_discharge_certifies_and_rejects_forgery() {
+    let dir = std::env::temp_dir().join(format!("snc-certk-sf3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("vacuous.sn");
+    std::fs::write(
+        &src,
+        "fn impossible(int x) -> int\n\
+         requires(x >= 0 and x < 0)\n\
+         ensures(result >= 100)\n\
+         {\n\
+             return x\n\
+         }\n\
+         fn main() {\n\
+             print(0)\n\
+         }\n",
+    )
+    .unwrap();
+    let (rc, _, err) = run_snc(&[src.to_str().unwrap(), "--certify", "-o", "vac.bin"], &dir);
+    assert_eq!(rc, 0, "SF-3: vacuous discharge must certify with a checkable cycle: {err}");
+    let store = dir.join("sn.proof.toml");
+    let text = std::fs::read_to_string(&store).expect("sn.proof.toml written");
+    assert!(text.contains("vacuous = true"), "expected vacuous witness marker in store:\n{text}");
+    let (rc, out, err) = run_snc(&["verify", src.to_str().unwrap()], &dir);
+    assert_eq!(rc, 0, "SF-3: snc verify must accept vacuous cycle: {out} {err}");
+
+    // Tamper: blank out the vacuous cycle path -> must fail closed with E1206.
+    let p_start = text.find("path = [").expect("path = [ present");
+    let p_end = text[p_start..].find(']').expect("closing ]") + p_start + 1;
+    let tampered = format!("{}path = []{}", &text[..p_start], &text[p_end..]);
+    assert_ne!(tampered, text, "tamper edit must modify store:\n{text}");
+    std::fs::write(&store, tampered).unwrap();
+    let (rc, _, err) = run_snc(&["verify", src.to_str().unwrap()], &dir);
+    assert_eq!(rc, 1, "SF-3: forged empty vacuous cycle must be rejected");
+    assert!(err.contains("E1206"), "expected E1206 on forged vacuous cycle: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(any(feature = "planted-m1", feature = "planted-m3")))]
+#[test]
+fn sf4_verify_surfaces_check_errors_on_broken_source() {
+    let dir = std::env::temp_dir().join(format!("snc-certk-sf4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("broken.sn");
+    std::fs::write(
+        &src,
+        "fn inc(int x) -> int\n\
+         requires(x >= 0)\n\
+         ensures(result >= 1)\n\
+         {\n\
+             return x + 1\n\
+         }\n\
+         fn main() {\n\
+             print(inc(5))\n\
+         }\n",
+    )
+    .unwrap();
+    let (rc, _, err) = run_snc(&[src.to_str().unwrap(), "--certify", "-o", "ok.bin"], &dir);
+    assert_eq!(rc, 0, "initial certify failed: {err}");
+    // Introduce a real type error into the source file without rebuilding.
+    std::fs::write(
+        &src,
+        "fn inc(int x) -> int\n\
+         requires(x >= 0)\n\
+         ensures(result >= 1)\n\
+         {\n\
+             int bad = \"not_an_int\"\n\
+             return x + 1\n\
+         }\n\
+         fn main() {\n\
+             print(inc(5))\n\
+         }\n",
+    )
+    .unwrap();
+    let (rc, _, err) = run_snc(&["verify", src.to_str().unwrap()], &dir);
+    assert_eq!(rc, 1, "SF-4: verify on broken source must fail");
+    assert!(!err.contains("E1206"), "SF-4: must report the type error, not a misleading E1206: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------
 // THE PLANTED-BUG RIG (ARCH v3 ruling B5). Per-example assertion:
 // "unmutated: expected verdict class; mutated: E1206 or

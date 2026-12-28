@@ -2580,11 +2580,19 @@ static void lcell_guard_pair(void *a, void *b, const char *op) {
 static int g_lattice_check_state = 0; /* 0 unresolved, 1 on, -1 off */
 
 static int sn_lattice_check_on(void) {
+#ifdef _WIN32
     int s = g_lattice_check_state;
+#else
+    int s = __atomic_load_n(&g_lattice_check_state, __ATOMIC_ACQUIRE);
+#endif
     if (s != 0) return s > 0;
     const char *e = getenv("SN_LATTICE_CHECK");
     s = (e && e[0] == '1' && e[1] == '\0') ? 1 : -1;
+#ifdef _WIN32
     g_lattice_check_state = s;
+#else
+    __atomic_store_n(&g_lattice_check_state, s, __ATOMIC_RELEASE);
+#endif
     return s > 0;
 }
 
@@ -2997,32 +3005,45 @@ int64_t sn_lcell_carrier(void *p) {
 /*  concurrently.                                                        */
 /* --------------------------------------------------------------------- */
 typedef struct SnWaveSlot {
-    SnLCell *cell;  /* the seam cell — pointer identity is the key */
-    int64_t n;      /* |𝒰_W(cell)| — staged payloads */
-    int64_t cap;
-    int64_t *pa;    /* payload a (value/element/HWM offer) */
-    int64_t *pb;    /* payload b (the LWW logical clock; 0 elsewhere) */
+    SnLCell *cell;    /* the seam cell — pointer identity is the key */
+    int64_t carrier;  /* cached cell->carrier for branch-free fast staging */
+    int64_t snap_val; /* frozen-κ snapshot taken at sn_wave_capture (W2B §3) */
+    int64_t has_offer;/* 1 iff at least one contrib arrived for MAX/LWW */
+    int64_t acc_a;    /* O(1) folded payload a (MAX hwm / LWW value) */
+    int64_t acc_b;    /* O(1) folded payload b (LWW clock) */
+    SnLCell *offer;   /* lazy offer cell for LCELL_GSET (zero intermediate pa/pb copy) */
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+#else
+    pthread_mutex_t mu;
+#endif
 } SnWaveSlot;
+
+#define SN_WAVE_INLINE_SLOTS 8
 
 typedef struct SnWave {
     int64_t nslots;
+    int parallel;     /* 0 = single-tile fast path; 1 = multi-tile thread-safe path */
+    int mu_inited;
     SnWaveSlot *slots;
+    SnWaveSlot inline_slots[SN_WAVE_INLINE_SLOTS];
 } SnWave;
 
 void *sn_wave_new(int64_t nslots) {
     if (nslots < 0) nslots = 0;
     SnWave *w = (SnWave *)xmalloc(sizeof(SnWave));
     w->nslots = nslots;
-    w->slots = nslots > 0 ? (SnWaveSlot *)xmalloc(sizeof(SnWaveSlot) * (size_t)nslots) : NULL;
+    w->parallel = 0;
+    w->mu_inited = 0;
+    if (nslots <= SN_WAVE_INLINE_SLOTS) {
+        w->slots = w->inline_slots;
+        if (nslots > 0) memset(w->inline_slots, 0, sizeof(SnWaveSlot) * (size_t)nslots);
+    } else {
+        w->slots = (SnWaveSlot *)xmalloc(sizeof(SnWaveSlot) * (size_t)nslots);
+    }
     return w;
 }
 
-/* Register seam cell #i. The compiler calls this once per captured
-   cell at wave entry (sorted name order — the slot index is internal
-   bookkeeping; every lookup is by pointer identity, so indices carry
-   no semantic weight). A duplicate cell would fold the same seam
-   twice — idempotent by the laws, but it means the compiler's capture
-   set was malformed: fail fast (the E-LKIND backstop pattern). */
 void sn_wave_capture(void *wave, int64_t i, void *cell) {
     SnWave *w = (SnWave *)wave;
     if (!w || i < 0 || i >= w->nslots || !cell) {
@@ -3042,43 +3063,55 @@ void sn_wave_capture(void *wave, int64_t i, void *cell) {
             exit(1);
         }
     }
-    w->slots[i].cell = (SnLCell *)cell;
-    w->slots[i].n = 0;
-    w->slots[i].cap = 0;
-    w->slots[i].pa = NULL;
-    w->slots[i].pb = NULL;
+    SnLCell *c = (SnLCell *)cell;
+    SnWaveSlot *s = &w->slots[i];
+    s->cell = c;
+    s->carrier = c->carrier;
+    s->snap_val = sn_lcell_value(cell);
+    s->has_offer = 0;
+    s->acc_a = INT64_MIN;
+    s->acc_b = INT64_MIN;
+    s->offer = NULL;
 }
 
-static SnWaveSlot *wave_slot_of(SnWave *w, void *cell) {
-    for (int64_t i = 0; i < w->nslots; i++) {
-        if (w->slots[i].cell == cell) return &w->slots[i];
+static inline SnWaveSlot *wave_slot_of(SnWave *w, void *cell) {
+    int64_t n = w->nslots;
+    SnWaveSlot *slots = w->slots;
+    for (int64_t i = 0; i < n; i++) {
+        if (slots[i].cell == cell) return &slots[i];
     }
     return NULL;
 }
 
-/* read_W — the frozen capture's readout (W2B §3: the deterministic
-   wave read mode). The cell must be a captured seam of this wave:
-   the checker certifies the mode; this lookup is the runtime backstop
-   (a read of an uncaptured cell through the wave read mode is a
-   compiler bug or an analysis hole, never a silent fallback). */
 int64_t sn_wave_read_w(void *wave, void *cell) {
     SnWave *w = (SnWave *)wave;
-    if (!w || !wave_slot_of(w, cell)) {
+    SnWaveSlot *s = w ? wave_slot_of(w, cell) : NULL;
+    if (!s) {
         fprintf(stderr,
                 "runtime error: read_W on a cell not captured by this wave "
                 "(the frozen capture is defined only over the wave's seam "
                 "cells) [E-R1]\n");
         exit(1);
     }
-    return sn_lcell_value(cell);
+    return s->snap_val;
 }
 
-/* contrib — stage the payload pair (a,b) into the cell's buffer
-   𝒰_W(cell). STAGING ONLY: no merge happens here (the J1 exit-join
-   discipline — contrib→exit→J(W); the J0 immediate merge is not the
-   default and is checker-rejected in the body, E0812). Duplicate
-   payloads are legal and fold once (⊔-idempotence — the S5
-   at-least-once/retry dividend). */
+static inline void wave_slot_lock(SnWaveSlot *s) {
+#ifdef _WIN32
+    EnterCriticalSection(&s->mu);
+#else
+    pthread_mutex_lock(&s->mu);
+#endif
+}
+
+static inline void wave_slot_unlock(SnWaveSlot *s) {
+#ifdef _WIN32
+    LeaveCriticalSection(&s->mu);
+#else
+    pthread_mutex_unlock(&s->mu);
+#endif
+}
+
 void sn_wave_contrib(void *wave, void *cell, int64_t a, int64_t b) {
     SnWave *w = (SnWave *)wave;
     SnWaveSlot *s = w ? wave_slot_of(w, cell) : NULL;
@@ -3089,54 +3122,197 @@ void sn_wave_contrib(void *wave, void *cell, int64_t a, int64_t b) {
                 "[E-R1]\n");
         exit(1);
     }
-    if (s->n == s->cap) {
-        int64_t ncap = s->cap ? s->cap * 2 : 8;
-        int64_t *na = (int64_t *)realloc(s->pa, sizeof(int64_t) * (size_t)ncap);
-        int64_t *nb = (int64_t *)realloc(s->pb, sizeof(int64_t) * (size_t)ncap);
-        if (!na || !nb) {
-            fprintf(stderr, "out of memory\n");
-            exit(1);
+    if (!w->parallel) {
+        switch (s->carrier) {
+        case LCELL_MAX:
+            if (!s->has_offer || a > s->acc_a) {
+                s->acc_a = a;
+                s->has_offer = 1;
+            }
+            break;
+        case LCELL_LWW:
+            if (!s->has_offer || b > s->acc_b || (b == s->acc_b && a > s->acc_a)) {
+                s->acc_a = a;
+                s->acc_b = b;
+                s->has_offer = 1;
+            }
+            break;
+        case LCELL_GSET:
+            /* Frozen-κ idempotence fast path: s->cell is immutable during the
+               wave body, so an element already present in s->cell is a
+               union no-op (x ∈ κ₀ ⇒ κ₀ ∪ {x} = κ₀) with zero offer allocation. */
+            if (!sn_lattice_check_on() && s->cell->hcap > 0) {
+                uint64_t h = key_hash(0, a);
+                if (lcell_gset_find(s->cell, a, h, NULL) >= 0) return;
+            }
+            if (!s->offer) s->offer = (SnLCell *)sn_lcell_new(LCELL_GSET);
+            lcell_gset_insert(s->offer, a);
+            break;
+        default:
+            if (!s->offer) s->offer = (SnLCell *)sn_lcell_new(s->carrier);
+            sn_lcell_inflate(s->offer, a, b);
+            break;
         }
-        s->pa = na;
-        s->pb = nb;
-        s->cap = ncap;
+        return;
     }
-    s->pa[s->n] = a;
-    s->pb[s->n] = b;
-    s->n++;
+
+    /* Thread-safe parallel multi-tile path */
+    switch (s->carrier) {
+    case LCELL_MAX: {
+#ifdef _WIN32
+        wave_slot_lock(s);
+        if (!s->has_offer || a > s->acc_a) {
+            s->acc_a = a;
+            s->has_offer = 1;
+        }
+        wave_slot_unlock(s);
+#else
+        int64_t cur = __atomic_load_n(&s->acc_a, __ATOMIC_RELAXED);
+        while (a > cur) {
+            if (__atomic_compare_exchange_n(&s->acc_a, &cur, a, 1,
+                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+        }
+        if (!__atomic_load_n(&s->has_offer, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&s->has_offer, 1, __ATOMIC_RELEASE);
+        }
+#endif
+        break;
+    }
+    case LCELL_LWW:
+        wave_slot_lock(s);
+        if (!s->has_offer || b > s->acc_b || (b == s->acc_b && a > s->acc_a)) {
+            s->acc_a = a;
+            s->acc_b = b;
+            s->has_offer = 1;
+        }
+        wave_slot_unlock(s);
+        break;
+    case LCELL_GSET:
+        /* Read-only lock-free check on the immutable frozen seam cell */
+        if (!sn_lattice_check_on() && s->cell->hcap > 0) {
+            uint64_t h = key_hash(0, a);
+            if (lcell_gset_find(s->cell, a, h, NULL) >= 0) return;
+        }
+        wave_slot_lock(s);
+        if (!s->offer) s->offer = (SnLCell *)sn_lcell_new(LCELL_GSET);
+        lcell_gset_insert(s->offer, a);
+        wave_slot_unlock(s);
+        break;
+    default:
+        wave_slot_lock(s);
+        if (!s->offer) s->offer = (SnLCell *)sn_lcell_new(s->carrier);
+        sn_lcell_inflate(s->offer, a, b);
+        wave_slot_unlock(s);
+        break;
+    }
 }
 
-/* J(W) — the join (W2B §4.3's J2 batched canonical fold; the join
-   discipline W3). Per seam cell: the staged multiset folds into ONE
-   offer cell — the internal application order is the staging order
-   here, but the fold's RESULT is order-independent by the carrier's
-   checked laws (commutativity/associativity; Lemma 1 absorbs
-   duplicates) — and the offer joins the seam cell through ONE
-   sn_lcell_merge: a single atomic ⊔ event per cell per wave (NI(ii)),
-   running the SN_LATTICE_CHECK=1 law self-checks on exactly the
-   event the theorem quantifies over. The offer is a fresh ⊥ cell of
-   the same carrier; merging ⊥ is the identity, so read-only waves
-   (𝒰_W = ∅) are no-ops by construction. */
+/* Forward declarations for parallel multi-tile wave execution */
+void *sn_nursery_new(void);
+void sn_nursery_enter_task(void *nursery);
+void sn_nursery_leave_task(void *nursery);
+void sn_nursery_wait(void *nursery);
+void sn_go_spawn(void (*fn)(void *), void *arg);
+
+typedef struct WaveTileJob {
+    void *nursery;
+    void *wave;
+    void *ctx;
+    int64_t tile_id;
+    void (*tile_fn)(void *, void *, int64_t);
+} WaveTileJob;
+
+static void wave_tile_tramp(void *p) {
+    WaveTileJob *j = (WaveTileJob *)p;
+    j->tile_fn(j->wave, j->ctx, j->tile_id);
+    sn_nursery_leave_task(j->nursery);
+}
+
+/* Execute `ntiles` parallel wave tiles on the work-stealing pool behind a
+   structured nursery barrier. Enables thread-safe per-slot folding before
+   spawning and waits for all tiles to finish before returning, so the caller
+   can immediately invoke sn_wave_join(wave) with full happens-before. */
+void sn_wave_run_tiles(void *wave, int64_t ntiles,
+                       void (*tile_fn)(void *, void *, int64_t), void *ctx) {
+    SnWave *w = (SnWave *)wave;
+    if (!w || !tile_fn || ntiles <= 0) return;
+    if (ntiles == 1) {
+        tile_fn(wave, ctx, 0);
+        return;
+    }
+    if (!w->mu_inited) {
+        for (int64_t i = 0; i < w->nslots; i++) {
+#ifdef _WIN32
+            InitializeCriticalSection(&w->slots[i].mu);
+#else
+            pthread_mutex_init(&w->slots[i].mu, NULL);
+#endif
+        }
+        w->mu_inited = 1;
+    }
+    w->parallel = 1;
+
+    WaveTileJob inline_jobs[64];
+    WaveTileJob *jobs = (ntiles <= 64)
+        ? inline_jobs
+        : (WaveTileJob *)xmalloc(sizeof(WaveTileJob) * (size_t)ntiles);
+    void *nursery = sn_nursery_new();
+    for (int64_t t = 0; t < ntiles; t++) {
+        jobs[t].nursery = nursery;
+        jobs[t].wave = wave;
+        jobs[t].ctx = ctx;
+        jobs[t].tile_id = t;
+        jobs[t].tile_fn = tile_fn;
+        sn_nursery_enter_task(nursery);
+        sn_go_spawn(wave_tile_tramp, &jobs[t]);
+    }
+    sn_nursery_wait(nursery);
+    if (jobs != inline_jobs) free(jobs);
+}
+
 void sn_wave_join(void *wave) {
     SnWave *w = (SnWave *)wave;
     if (!w) return;
     for (int64_t i = 0; i < w->nslots; i++) {
         SnWaveSlot *s = &w->slots[i];
         if (!s->cell) continue;
-        SnLCell *offer = (SnLCell *)sn_lcell_new(s->cell->carrier);
-        for (int64_t j = 0; j < s->n; j++) {
-            sn_lcell_inflate(offer, s->pa[j], s->pb[j]);
+        if (s->carrier == LCELL_MAX) {
+            if (s->has_offer) {
+                SnLCell offer;
+                memset(&offer, 0, sizeof(offer));
+                offer.kind = KIND_LCELL;
+                offer.carrier = LCELL_MAX;
+                offer.hwm = s->acc_a;
+                sn_lcell_merge(s->cell, &offer);
+            }
+        } else if (s->carrier == LCELL_LWW) {
+            if (s->has_offer) {
+                SnLCell offer;
+                memset(&offer, 0, sizeof(offer));
+                offer.kind = KIND_LCELL;
+                offer.carrier = LCELL_LWW;
+                offer.hwm = INT64_MIN;
+                offer.lww_set = 1;
+                offer.lww_val = s->acc_a;
+                offer.lww_clock = s->acc_b;
+                sn_lcell_merge(s->cell, &offer);
+            }
+        } else if (s->offer) {
+            sn_lcell_merge(s->cell, s->offer);
+            sn_release(s->offer);
+            s->offer = NULL;
         }
-        sn_lcell_merge(s->cell, offer);
-        sn_release(offer);
-        free(s->pa);
-        free(s->pb);
-        s->pa = NULL;
-        s->pb = NULL;
-        s->n = 0;
-        s->cap = 0;
     }
-    free(w->slots);
+    if (w->mu_inited) {
+        for (int64_t i = 0; i < w->nslots; i++) {
+#ifdef _WIN32
+            DeleteCriticalSection(&w->slots[i].mu);
+#else
+            pthread_mutex_destroy(&w->slots[i].mu);
+#endif
+        }
+    }
+    if (w->slots != w->inline_slots) free(w->slots);
     free(w);
 }
 
@@ -6321,15 +6497,27 @@ typedef struct SnNursery {
 static void sn_nursery_loan_drain(SnNursery *n); /* lane section below */
 void sn_lane_loan_task_end(void);                /* lane section below */
 static struct SnLane *sn_lane_ensure(int64_t lane_id); /* lane section below */
+static int sn_go_try_run_one(void); /* cooperative work-stealing helper below */
+
+void *sn_spawn_env_alloc(int64_t n) {
+    if (n <= 0) return NULL;
+    void *p = malloc((size_t)n);
+    if (!p) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    return p;
+}
+
+void sn_spawn_env_free(void *p) {
+    if (p) free(p);
+}
 
 void *sn_nursery_new(void) {
     SnNursery *n = (SnNursery *)xmalloc(sizeof(SnNursery));
     n->active_tasks = 0;
-    n->env_head = NULL; /* DIFF-3: registry starts empty */
-    n->loan_head = NULL; /* D0 gap #5: ν registry starts empty */
-    /* D0 gap #5: the spawning thread's lane 0 is the ⊑ₗ anchor. Ensuring it
-       here (on the parent thread) materializes this thread's TLS lane and
-       pins the pointer the children's loans will point at. */
+    n->env_head = NULL;
+    n->loan_head = NULL;
     n->parent_lane = sn_lane_ensure(0);
 #ifdef _WIN32
     InitializeCriticalSection(&n->mu);
@@ -6345,36 +6533,36 @@ void sn_nursery_enter_task(void *nursery) {
     if (!nursery) return;
     SnNursery *n = (SnNursery *)nursery;
 #ifdef _WIN32
-    EnterCriticalSection(&n->mu);
-    n->active_tasks++;
-    LeaveCriticalSection(&n->mu);
+    InterlockedIncrement64(&n->active_tasks);
 #else
-    pthread_mutex_lock(&n->mu);
-    n->active_tasks++;
-    pthread_mutex_unlock(&n->mu);
+    __atomic_fetch_add(&n->active_tasks, 1, __ATOMIC_RELAXED);
 #endif
 }
 
 void sn_nursery_leave_task(void *nursery) {
-    /* D0 gap #5 (Impl-F): a nursery child ends with this call (the compiled
-       child emits it at task end). Its ν loan permission dies with the task —
-       a later task scheduled on this worker thread must not be able to
-       allocate on the still-loaned lane; the join owns it until the reset.
-       The loan itself stays registered until sn_nursery_wait drains it. */
     sn_lane_loan_task_end();
     if (!nursery) return;
     SnNursery *n = (SnNursery *)nursery;
 #ifdef _WIN32
     EnterCriticalSection(&n->mu);
-    n->active_tasks--;
-    if (n->active_tasks == 0) {
+    if (InterlockedDecrement64(&n->active_tasks) == 0) {
         WakeAllConditionVariable(&n->cv);
     }
     LeaveCriticalSection(&n->mu);
 #else
+    /* Lock-free fast path while active_tasks > 1; only the final task
+       decrements from 1 -> 0 while holding n->mu, so sn_nursery_wait's
+       lock+unlock barrier guarantees no worker still touches n->mu/n->cv
+       when they are destroyed and freed (TSan-clean). */
+    int64_t cur = __atomic_load_n(&n->active_tasks, __ATOMIC_RELAXED);
+    while (cur > 1) {
+        if (__atomic_compare_exchange_n(&n->active_tasks, &cur, cur - 1,
+                1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
     pthread_mutex_lock(&n->mu);
-    n->active_tasks--;
-    if (n->active_tasks == 0) {
+    if (__atomic_sub_fetch(&n->active_tasks, 1, __ATOMIC_ACQ_REL) == 0) {
         pthread_cond_broadcast(&n->cv);
     }
     pthread_mutex_unlock(&n->mu);
@@ -6618,36 +6806,54 @@ static void sn_env_drain_group(SnNursery *n) {
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+#define SN_CPU_PAUSE() __asm__ __volatile__("pause")
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define SN_CPU_PAUSE() __asm__ __volatile__("yield")
+#else
+#define SN_CPU_PAUSE() ((void)0)
+#endif
+
 void sn_nursery_wait(void *nursery) {
     if (!nursery) return;
     SnNursery *n = (SnNursery *)nursery;
 #ifdef _WIN32
-    EnterCriticalSection(&n->mu);
-    while (n->active_tasks > 0) {
-        SleepConditionVariableCS(&n->cv, &n->mu, INFINITE);
+    while (InterlockedCompareExchange64(&n->active_tasks, 0, 0) > 0) {
+        EnterCriticalSection(&n->mu);
+        if (InterlockedCompareExchange64(&n->active_tasks, 0, 0) > 0) {
+            SleepConditionVariableCS(&n->cv, &n->mu, 1);
+        }
+        LeaveCriticalSection(&n->mu);
     }
-    LeaveCriticalSection(&n->mu);
 #else
-    pthread_mutex_lock(&n->mu);
-    while (n->active_tasks > 0) {
-        pthread_cond_wait(&n->cv, &n->mu);
+    while (__atomic_load_n(&n->active_tasks, __ATOMIC_ACQUIRE) > 0) {
+        if (sn_go_try_run_one()) {
+            continue;
+        }
+        int ran = 0;
+        for (int spin = 0; spin < 64; spin++) {
+            if (__atomic_load_n(&n->active_tasks, __ATOMIC_ACQUIRE) == 0) break;
+            if (sn_go_try_run_one()) { ran = 1; break; }
+            SN_CPU_PAUSE();
+        }
+        if (ran) continue;
+        if (__atomic_load_n(&n->active_tasks, __ATOMIC_ACQUIRE) == 0) break;
+        pthread_mutex_lock(&n->mu);
+        if (__atomic_load_n(&n->active_tasks, __ATOMIC_ACQUIRE) > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 500000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&n->cv, &n->mu, &ts);
+        }
+        pthread_mutex_unlock(&n->mu);
     }
+    /* Synchronize with the last sn_nursery_leave_task's mutex unlock before
+       draining or destroying n->mu / n->cv (establishes happens-before). */
+    pthread_mutex_lock(&n->mu);
     pthread_mutex_unlock(&n->mu);
 #endif
-    /* DIFF-3 Rule 3b / W4A repair 4 (panic-safe join): before the group dies,
-       drain the registry — free every QUEUED (sent-but-unreceived) slab via
-       the CAS header under the queue lock. All of this group's tasks have
-       left above, so there are no concurrent registrants. */
     sn_env_drain_group(n);
-    /* SWARM RABBIT HOLE, D0 gap #5 (Impl-F, Wave 6) / W2A §1.1, §2.2 A.1
-       (C-JOIN, SR3): the join resets every ν lane this group's children
-       loaned — one store per lane (top = base), LIFO over the registry,
-       then each lane returns to its thread's free set. All of the group's
-       tasks have left above, so no child can still be allocating; the
-       child's ENTIRE lane allocation reclaims in O(1) (W2A Theorem 1(iii):
-       the single-store pop license). Panic-safe by the same argument as
-       the envelope drain: the walk runs on every path that reaches the
-       join, after the last leave_task. */
     sn_nursery_loan_drain(n);
 #ifdef _WIN32
     DeleteCriticalSection(&n->mu);
@@ -6667,13 +6873,6 @@ typedef struct SpawnJob {
 #ifdef _WIN32
 static unsigned __stdcall spawn_tramp(void *p) {
 #else
-/* Records the stack a to-be-created thread will get, so its frames count as
-   GC roots once it registers itself. */
-static pthread_attr_t *g_spawn_attr;
-static void sn_spawn_set_stack_attr(pthread_attr_t *attr) {
-    g_spawn_attr = attr;
-}
-
 static void *spawn_tramp(void *p) {
 #endif
     SpawnJob *j = (SpawnJob *)p;
@@ -6683,24 +6882,7 @@ static void *spawn_tramp(void *p) {
         if (gc_stack_bounds(&lo, &hi)) {
             sn_gc_register_thread(lo, hi);
         } else {
-#ifndef _WIN32
-            /* POSIX only: g_spawn_attr records the about-to-be-created thread's
-               stack so its frames count as GC roots. Windows threads created via
-               _beginthreadex fall back to the anchor window below. */
-            if (g_spawn_attr) {
-                void *addr = NULL;
-                size_t sz = 0;
-                if (pthread_attr_getstack(g_spawn_attr, &addr, &sz) == 0 && addr && sz) {
-                    lo = addr;
-                    hi = (char *)addr + sz;
-                }
-            }
-#endif
-            if (lo && hi) {
-                sn_gc_register_thread(lo, hi);
-            } else {
-                sn_gc_register_thread((char *)&anchor + (1 << 20), &anchor);
-            }
+            sn_gc_register_thread((char *)&anchor + (1 << 20), &anchor);
         }
     }
     sn_gc_enter();
@@ -6741,7 +6923,6 @@ void sn_spawn(void (*fn)(void *), void *arg) {
         pthread_attr_t attr;
         if (pthread_attr_init(&attr) == 0) {
             pthread_attr_setstacksize(&attr, 1024 * 1024);
-            sn_spawn_set_stack_attr(&attr);
             pthread_create(&t, &attr, spawn_tramp, j);
             pthread_attr_destroy(&attr);
         } else {
@@ -6812,7 +6993,7 @@ void sn_rt_shutdown(int64_t exit_code) {
     while (g_live_spawns > 0) pthread_cond_wait(&g_spawn_cv, &g_spawn_mu);
     pthread_mutex_unlock(&g_spawn_mu);
     pthread_mutex_lock(&g_go_mu);
-    while (g_go_pending > 0) pthread_cond_wait(&g_go_cv, &g_go_mu);
+    while (__atomic_load_n(&g_go_pending, __ATOMIC_ACQUIRE) > 0) pthread_cond_wait(&g_go_cv, &g_go_mu);
     pthread_mutex_unlock(&g_go_mu);
 #endif
     /* Let the reactor finish in-flight timers/sockets, then stop it. */
@@ -9885,7 +10066,8 @@ int64_t sn_future_await(void *p) {
 /*  Work-stealing goroutine scheduler (replaces fixed GO_POOL = 4 queue)   */
 /* --------------------------------------------------------------------- */
 #define GO_MAX_WORKERS 64
-#define GO_QUEUE 256
+#define GO_QUEUE 16384
+#define GO_QUEUE_MASK (GO_QUEUE - 1)
 
 static int sn_nproc(void) {
 #ifdef _WIN32
@@ -9893,37 +10075,45 @@ static int sn_nproc(void) {
     GetSystemInfo(&si);
     int n = (int)si.dwNumberOfProcessors;
     return n > 0 ? n : 1;
-#elif defined(__APPLE__)
-    int n = 1;
-    size_t len = sizeof(n);
-    if (sysctlbyname("hw.ncpu", &n, &len, NULL, 0) != 0 || n <= 0) n = 1;
-    return n;
 #else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
 #endif
 }
 
-#ifndef _WIN32 /* POSIX work-stealing pool; on Windows sn_go_spawn falls back to sn_spawn */
-typedef struct GoDeque {
-    void (*fn[GO_QUEUE])(void *);
-    void *arg[GO_QUEUE];
-    int head, tail, count;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-} GoDeque;
-#endif /* _WIN32: no work-stealing pool; sn_go_spawn falls back to sn_spawn */
+static SN_TLS int64_t g_tls_loan_lane = -1;
 
-#ifndef _WIN32
+#ifndef _WIN32 /* POSIX Chase-Lev lock-free work-stealing pool */
+typedef struct GoTask {
+    void (*fn)(void *);
+    void *arg;
+} GoTask;
+
+typedef struct GoDeque {
+    _Alignas(64) int64_t top;
+    _Alignas(64) int64_t bottom;
+    _Alignas(64) GoTask buf[GO_QUEUE];
+} GoDeque;
+
+typedef struct GoInjectQueue {
+    pthread_mutex_t mu;
+    GoTask *buf;
+    size_t cap;
+    size_t head;
+    size_t tail;
+    size_t count;
+} GoInjectQueue;
+
 static GoDeque g_deques[GO_MAX_WORKERS];
 static pthread_t g_go_workers[GO_MAX_WORKERS];
 static int g_go_nworkers = 0;
 static int g_go_started = 0;
-static int g_go_rr = 0;
+static int g_go_sleepers = 0;
+static int64_t g_inject_count = 0;
+static GoInjectQueue g_inject = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0, 0 };
+static SN_TLS int g_tls_worker_id = -1;
 #endif
 
-
-/* global wake line: go_spawn broadcasts so workers re-scan their deques */
 #ifdef _WIN32
 static CRITICAL_SECTION g_go_evt_mu;
 static CONDITION_VARIABLE g_go_evt_cv;
@@ -9932,88 +10122,217 @@ static pthread_mutex_t g_go_evt_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_go_evt_cv = PTHREAD_COND_INITIALIZER;
 #endif
 
-static void go_evt_wake(void) {
+static inline void go_evt_wake_one(void) {
 #ifdef _WIN32
     EnterCriticalSection(&g_go_evt_mu);
-    WakeAllConditionVariable(&g_go_evt_cv);
+    WakeConditionVariable(&g_go_evt_cv);
     LeaveCriticalSection(&g_go_evt_mu);
 #else
-    pthread_mutex_lock(&g_go_evt_mu);
-    pthread_cond_broadcast(&g_go_evt_cv);
-    pthread_mutex_unlock(&g_go_evt_mu);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_go_sleepers, __ATOMIC_RELAXED) > 0) {
+        pthread_mutex_lock(&g_go_evt_mu);
+        pthread_cond_signal(&g_go_evt_cv);
+        pthread_mutex_unlock(&g_go_evt_mu);
+    }
 #endif
 }
 
-#ifndef _WIN32 /* POSIX pool internals; Windows uses sn_spawn directly */
-static int deque_push(GoDeque *d, void (*fn)(void *), void *arg) {
-    pthread_mutex_lock(&d->mu);
-    if (d->count >= GO_QUEUE) { pthread_mutex_unlock(&d->mu); return 0; }
-    d->fn[d->tail] = fn;
-    d->arg[d->tail] = arg;
-    d->tail = (d->tail + 1) % GO_QUEUE;
-    d->count++;
-    pthread_cond_signal(&d->cv);
-    pthread_mutex_unlock(&d->mu);
+#ifndef _WIN32
+static inline int cl_push(GoDeque *d, void (*fn)(void *), void *arg) {
+    int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_RELAXED);
+    int64_t t = __atomic_load_n(&d->top, __ATOMIC_ACQUIRE);
+    if (b - t >= GO_QUEUE) return 0;
+    d->buf[b & GO_QUEUE_MASK].fn = fn;
+    d->buf[b & GO_QUEUE_MASK].arg = arg;
+    __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELEASE);
     return 1;
 }
 
-static int deque_pop(GoDeque *d, void (**pfn)(void *), void **parg) {
-    pthread_mutex_lock(&d->mu);
-    if (d->count == 0) { pthread_mutex_unlock(&d->mu); return 0; }
-    *pfn = d->fn[d->head];
-    *parg = d->arg[d->head];
-    d->head = (d->head + 1) % GO_QUEUE;
-    d->count--;
-    pthread_mutex_unlock(&d->mu);
+static inline int cl_pop(GoDeque *d, void (**pfn)(void *), void **parg) {
+    int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_RELAXED) - 1;
+    __atomic_store_n(&d->bottom, b, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int64_t t = __atomic_load_n(&d->top, __ATOMIC_RELAXED);
+    if (t <= b) {
+        GoTask task = d->buf[b & GO_QUEUE_MASK];
+        if (t == b) {
+            if (!__atomic_compare_exchange_n(&d->top, &t, t + 1, 0,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
+                return 0;
+            }
+            __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
+        }
+        *pfn = task.fn;
+        *parg = task.arg;
+        return 1;
+    } else {
+        __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+}
+
+static inline int cl_steal(GoDeque *d, void (**pfn)(void *), void **parg) {
+    int64_t t = __atomic_load_n(&d->top, __ATOMIC_ACQUIRE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_ACQUIRE);
+    if (t < b) {
+        GoTask task = d->buf[t & GO_QUEUE_MASK];
+        if (__atomic_compare_exchange_n(&d->top, &t, t + 1, 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            *pfn = task.fn;
+            *parg = task.arg;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void inject_push(void (*fn)(void *), void *arg) {
+    pthread_mutex_lock(&g_inject.mu);
+    if (g_inject.count == g_inject.cap) {
+        size_t ncap = g_inject.cap ? g_inject.cap * 2 : 1024;
+        GoTask *nbuf = (GoTask *)malloc(ncap * sizeof(GoTask));
+        if (!nbuf) { fprintf(stderr, "out of memory\n"); exit(1); }
+        for (size_t i = 0; i < g_inject.count; i++) {
+            nbuf[i] = g_inject.buf[(g_inject.head + i) & (g_inject.cap - 1)];
+        }
+        free(g_inject.buf);
+        g_inject.buf = nbuf;
+        g_inject.cap = ncap;
+        g_inject.head = 0;
+        g_inject.tail = g_inject.count;
+    }
+    g_inject.buf[g_inject.tail].fn = fn;
+    g_inject.buf[g_inject.tail].arg = arg;
+    g_inject.tail = (g_inject.tail + 1) & (g_inject.cap - 1);
+    g_inject.count++;
+    __atomic_store_n(&g_inject_count, (int64_t)g_inject.count, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_inject.mu);
+}
+
+static int inject_pop_batch(int worker_id, void (**pfn)(void *), void **parg) {
+    if (__atomic_load_n(&g_inject_count, __ATOMIC_ACQUIRE) == 0) return 0;
+    pthread_mutex_lock(&g_inject.mu);
+    if (g_inject.count == 0) {
+        pthread_mutex_unlock(&g_inject.mu);
+        return 0;
+    }
+    GoTask first = g_inject.buf[g_inject.head];
+    g_inject.head = (g_inject.head + 1) & (g_inject.cap - 1);
+    g_inject.count--;
+    if (worker_id >= 0 && g_inject.count > 0) {
+        GoDeque *d = &g_deques[worker_id];
+        size_t take = g_inject.count / 2;
+        if (take > 15) take = 15;
+        if (take == 0 && g_inject.count > 0) take = 1;
+        for (size_t k = 0; k < take; k++) {
+            GoTask extra = g_inject.buf[g_inject.head];
+            if (!cl_push(d, extra.fn, extra.arg)) break;
+            g_inject.head = (g_inject.head + 1) & (g_inject.cap - 1);
+            g_inject.count--;
+        }
+    }
+    __atomic_store_n(&g_inject_count, (int64_t)g_inject.count, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_inject.mu);
+    *pfn = first.fn;
+    *parg = first.arg;
+    return 1;
+}
+
+static inline void go_finish_pending(void) {
+    if (__atomic_sub_fetch(&g_go_pending, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_mutex_lock(&g_go_mu);
+        pthread_cond_broadcast(&g_go_cv);
+        pthread_mutex_unlock(&g_go_mu);
+    }
+}
+
+static int go_fetch_task(int wid, void (**pfn)(void *), void **parg) {
+    if (wid >= 0 && cl_pop(&g_deques[wid], pfn, parg)) return 1;
+    if (inject_pop_batch(wid, pfn, parg)) return 1;
+    int nw = __atomic_load_n(&g_go_nworkers, __ATOMIC_ACQUIRE);
+    int start = wid >= 0 ? wid : 0;
+    for (int k = 1; k <= nw; k++) {
+        int v = (start + k) % nw;
+        if (v == wid) continue;
+        if (cl_steal(&g_deques[v], pfn, parg)) return 1;
+    }
+    return 0;
+}
+
+static int sn_go_try_run_one(void) {
+    if (!__atomic_load_n(&g_go_started, __ATOMIC_ACQUIRE)) return 0;
+    void (*fn)(void *) = NULL;
+    void *arg = NULL;
+    if (!go_fetch_task(g_tls_worker_id, &fn, &arg)) return 0;
+    int64_t saved_loan = g_tls_loan_lane;
+    g_tls_loan_lane = -1;
+    fn(arg);
+    g_tls_loan_lane = saved_loan;
+    go_finish_pending();
     return 1;
 }
 
 static void *go_worker(void *p) {
     int i = (int)(intptr_t)p;
+    g_tls_worker_id = i;
     char anchor = 0;
     void *lo = NULL, *hi = NULL;
-    int has_bounds = gc_stack_bounds(&lo, &hi);
+    if (gc_stack_bounds(&lo, &hi)) {
+        sn_gc_register_thread(lo, hi);
+    } else {
+        sn_gc_register_thread((char *)&anchor + (1 << 20), &anchor);
+    }
 
     for (;;) {
         void (*fn)(void *) = NULL;
         void *arg = NULL;
-        int got = deque_pop(&g_deques[i], &fn, &arg);
-        if (!got) {
-            /* steal from the other workers' queues (oldest-first) */
-            for (int k = 1; k < g_go_nworkers; k++) {
-                int v = (i + k) % g_go_nworkers;
-                if (deque_pop(&g_deques[v], &fn, &arg)) { got = 1; break; }
-            }
-        }
-        if (got) {
-            if (has_bounds) {
-                sn_gc_register_thread(lo, hi);
-            } else {
-                sn_gc_register_thread((char *)&anchor + (1 << 20), &anchor);
-            }
+        if (go_fetch_task(i, &fn, &arg)) {
             sn_gc_enter();
             fn(arg);
             sn_gc_leave();
-            pthread_mutex_lock(&g_go_mu);
-            g_go_pending--;
-            if (g_go_pending == 0) pthread_cond_broadcast(&g_go_cv);
-            pthread_mutex_unlock(&g_go_mu);
+            go_finish_pending();
             continue;
         }
-        /* all deques empty: sleep briefly on the wake line, twice per slice */
+        int found = 0;
+        for (int spin = 0; spin < 64; spin++) {
+            if (go_fetch_task(i, &fn, &arg)) { found = 1; break; }
+            SN_CPU_PAUSE();
+        }
+        if (found) {
+            sn_gc_enter();
+            fn(arg);
+            sn_gc_leave();
+            go_finish_pending();
+            continue;
+        }
         pthread_mutex_lock(&g_go_evt_mu);
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 2000000; /* 2ms idle slice */
-        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        pthread_cond_timedwait(&g_go_evt_cv, &g_go_evt_mu, &ts);
+        __atomic_fetch_add(&g_go_sleepers, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_go_pending, __ATOMIC_ACQUIRE) == 0) {
+            pthread_cond_wait(&g_go_evt_cv, &g_go_evt_mu);
+        } else if (!go_fetch_task(i, &fn, &arg)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 500000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_go_evt_cv, &g_go_evt_mu, &ts);
+        }
+        __atomic_fetch_sub(&g_go_sleepers, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_go_evt_mu);
+        if (fn) {
+            sn_gc_enter();
+            fn(arg);
+            sn_gc_leave();
+            go_finish_pending();
+        }
     }
     return NULL;
 }
 
 static pthread_mutex_t g_go_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static void go_pool_init(void) {
+    if (__atomic_load_n(&g_go_started, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_go_init_mu);
     if (g_go_started) { pthread_mutex_unlock(&g_go_init_mu); return; }
     int n = sn_nproc();
@@ -10021,45 +10340,31 @@ static void go_pool_init(void) {
     if (n < 1) n = 1;
     g_go_nworkers = n;
     for (int i = 0; i < n; i++) {
-        pthread_mutex_init(&g_deques[i].mu, NULL);
-        pthread_cond_init(&g_deques[i].cv, NULL);
-        g_deques[i].head = g_deques[i].tail = g_deques[i].count = 0;
+        g_deques[i].top = 0;
+        g_deques[i].bottom = 0;
     }
+    __atomic_store_n(&g_go_started, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < n; i++) {
         pthread_create(&g_go_workers[i], NULL, go_worker, (void *)(intptr_t)i);
         pthread_detach(g_go_workers[i]);
     }
-    g_go_started = 1;
     pthread_mutex_unlock(&g_go_init_mu);
 }
+#else
+static int sn_go_try_run_one(void) { return 0; }
 #endif /* POSIX pool internals */
 
 void sn_go_spawn(void (*fn)(void *), void *arg) {
 #ifndef _WIN32
     go_pool_init();
-    /* track the task so shutdown can drain */
-    pthread_mutex_lock(&g_go_mu);
-    g_go_pending++;
-    pthread_mutex_unlock(&g_go_mu);
-    /* round-robin submit across worker queues */
-    unsigned int u = (unsigned int)__sync_fetch_and_add(&g_go_rr, 1);
-    int idx = (int)(u % (unsigned int)g_go_nworkers);
-    if (!deque_push(&g_deques[idx], fn, arg)) {
-        /* that deque is full; try every worker before giving up */
-        int done = 0;
-        for (int k = 0; k < g_go_nworkers; k++) {
-            if (deque_push(&g_deques[k], fn, arg)) { done = 1; break; }
-        }
-        if (!done) {
-            /* fall back to a thread-per-task so no work is lost */
-            pthread_mutex_lock(&g_go_mu);
-            g_go_pending--;
-            pthread_mutex_unlock(&g_go_mu);
-            sn_spawn(fn, arg);
-            return;
-        }
+    __atomic_fetch_add(&g_go_pending, 1, __ATOMIC_RELAXED);
+    int wid = g_tls_worker_id;
+    if (wid >= 0 && cl_push(&g_deques[wid], fn, arg)) {
+        go_evt_wake_one();
+        return;
     }
-    go_evt_wake();
+    inject_push(fn, arg);
+    go_evt_wake_one();
 #else
     sn_spawn(fn, arg);
 #endif
@@ -10141,7 +10446,6 @@ _Static_assert(SN_LANE_COUNT == SN_GROWN_LANES, "lane items registry size must m
    loaned from its nursery (-1 = none). sn_lane_alloc's loaned-lane backstop
    and sn_nursery_loan_lane both consult it; it lives here (not in the carve
    section) because sn_lane_alloc below needs it. */
-static SN_TLS int64_t g_tls_loan_lane = -1;
 
 static SnLane *sn_lane_ensure(int64_t lane_id) {
     if (lane_id < 0 || lane_id >= SN_LANE_COUNT) lane_id = 0;

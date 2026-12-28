@@ -1364,9 +1364,16 @@ impl Cx<'_> {
         for wm in regions.iter().rev() {
             self.line(&format!("call void @sn_lane_restore(i64 0, ptr {wm})"));
         }
+        let waves = self.wave_stack.clone();
+        for w in waves.iter().rev() {
+            self.line(&format!("call void @sn_wave_join(ptr {w})"));
+        }
         let nurseries = self.active_nurseries.clone();
         for n in nurseries.iter().rev() {
             self.line(&format!("call void @sn_nursery_wait(ptr {n})"));
+        }
+        if let Some(pn) = self.spawn_parent_nursery.clone() {
+            self.line(&format!("call void @sn_nursery_leave_task(ptr {pn})"));
         }
     }
 
@@ -1514,10 +1521,15 @@ impl Cx<'_> {
         let seq = self.next_child();
         let id = format!("{}_{}", self.sym_key, seq);
         let fname = format!("sn_spawn_{id}");
-        let env = self.t();
         let nursery_extra = if active_nursery.is_some() { 1 } else { 0 };
         let nbytes = ((caps.len() + nursery_extra) * 8) as i64;
-        self.line(&format!("{env} = call ptr @sn_alloc(i64 {nbytes})"));
+        let env = if nbytes > 0 {
+            let e = self.t();
+            self.line(&format!("{e} = call ptr @sn_spawn_env_alloc(i64 {nbytes})"));
+            e
+        } else {
+            "null".to_string()
+        };
         for (i, n) in caps.iter().enumerate() {
             let (an, t) = self.locals.get(n).cloned().unwrap();
             let v = self.t();
@@ -1575,6 +1587,7 @@ impl Cx<'_> {
                 current_fn_ret: Type::Void,
                 defer_mark: None,
                 current_nursery: None,
+                spawn_parent_nursery: None,
                 active_locks: Vec::new(),
                 active_nurseries: Vec::new(),
                 active_regions: Vec::new(),
@@ -1613,16 +1626,19 @@ impl Cx<'_> {
                 let cn = child.t();
                 child.line(&format!("{cn} = load ptr, ptr {slot}"));
                 child.current_nursery = Some(cn.clone());
+                child.spawn_parent_nursery = Some(cn.clone());
                 Some(cn)
             } else {
                 None
             };
+            if nbytes > 0 {
+                child.line("call void @sn_spawn_env_free(ptr %env)");
+            }
             child.setup_defer_mark(body);
             for s in body {
                 child.stmt(s);
             }
             child.unwind_defers(None);
-            child.release_active_locks();
             child.release_active_locks();
             if !child.terminated {
                 if let Some(ref cn) = child_nursery {

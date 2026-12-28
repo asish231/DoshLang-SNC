@@ -69,8 +69,14 @@ pub struct Witness {
     /// edge; 1 = the ge edge (Eq atoms only — the positional pairing
     /// of ruling S1).
     pub edge: u8,
-    /// Assumption indices, in path order.
+    /// Assumption indices, in path order (or a pure-assumption negative
+    /// cycle when `vacuous` is true, proving the site assumptions alone
+    /// are unsatisfiable — SF-3).
     pub path: Vec<usize>,
+    /// True iff `path` is a checkable negative cycle of admissible
+    /// assumption edges alone (no atom sentinels), proving vacuous
+    /// discharge (False => Atom). Never trusted without checking `path`.
+    pub vacuous: bool,
 }
 
 /// One refutation evidence entry, per operand (site) zone. The closed
@@ -419,16 +425,27 @@ pub fn render_store(records: &[CertRecord], verdict_count: u64) -> String {
             rec.witnesses
                 .iter()
                 .map(|w| {
-                    format!(
-                        "{{ zone = \"{}\", edge = {}, path = [{}] }}",
-                        escape(&w.zone),
-                        w.edge,
-                        w.path
-                            .iter()
-                            .map(|p| p.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                    let path_s = w
+                        .path
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if w.vacuous {
+                        format!(
+                            "{{ zone = \"{}\", edge = {}, path = [{}], vacuous = true }}",
+                            escape(&w.zone),
+                            w.edge,
+                            path_s
+                        )
+                    } else {
+                        format!(
+                            "{{ zone = \"{}\", edge = {}, path = [{}] }}",
+                            escape(&w.zone),
+                            w.edge,
+                            path_s
+                        )
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -741,11 +758,19 @@ fn parse_witnesses(line: &str) -> Result<Vec<Witness>, String> {
         }
         sc.eat("path = ", "witnesses")?;
         let path = sc.index_array("witnesses")?;
+        sc.ws();
+        let vacuous = if sc.s[sc.pos..].starts_with("vacuous = ") {
+            sc.eat("vacuous = ", "witnesses")?;
+            sc.boolean("witnesses")?
+        } else {
+            false
+        };
         sc.eat("}", "witnesses")?;
         out.push(Witness {
             zone,
             edge: edge as u8,
             path,
+            vacuous,
         });
     }
     sc.done("witnesses")?;
@@ -1038,7 +1063,7 @@ struct ReDerived {
 /// (`i < 0`, carrying the folded constant + op) or the primary
 /// le-direction edge. `None` = the shape degrades (no edge, no
 /// constant) — a record claiming otherwise dies here.
-fn reduce_atom(
+pub(crate) fn reduce_atom(
     sv: &SiteSolver,
     shape: &SiteAtom,
 ) -> Option<(Atom, Option<(usize, usize, i64)>)> {
@@ -1654,6 +1679,55 @@ fn check_witness_path(
     Ok(())
 }
 
+/// Verify a vacuous-discharge witness (SF-3): a non-empty closed cycle
+/// using ONLY admissible assumption edges of THIS operand zone (strictly
+/// `0..rd.assumptions.len()`, no atom sentinels) whose saturating sum is
+/// strictly negative (< 0). Proves the site assumptions are unsatisfiable,
+/// so every valuation vacuously satisfies the atom.
+fn check_vacuous_cycle(
+    rd: &ReDerived,
+    site: &ReSite,
+    path: &[usize],
+) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("an empty vacuous-discharge cycle".into());
+    }
+    let first = path[0];
+    if !admissible(rd, site, first) {
+        return Err(format!(
+            "vacuous cycle edge [{first}] is not an admissible assumption of this operand zone"
+        ));
+    }
+    let s0 = rd.assumptions[first].i;
+    let mut cur = s0;
+    let mut sum = 0i64;
+    for &idx in path {
+        if !admissible(rd, site, idx) {
+            return Err(format!(
+                "vacuous cycle edge [{idx}] is not an admissible assumption of this operand zone"
+            ));
+        }
+        let a = &rd.assumptions[idx];
+        if a.i != cur {
+            return Err(format!(
+                "vacuous cycle does not telescope: edge [{idx}] starts at {} but walk is at {cur}",
+                a.i
+            ));
+        }
+        cur = a.j;
+        sum = sum.saturating_add(a.c);
+    }
+    if cur != s0 {
+        return Err(format!(
+            "vacuous cycle does not close: ends at {cur}, started at {s0}"
+        ));
+    }
+    if sum >= 0 {
+        return Err(format!("vacuous cycle sum {sum} is not negative"));
+    }
+    Ok(())
+}
+
 /// Verify one refutation entry's cycle against the re-derived site:
 /// the walk closes, every edge is an admissible assumption or the atom
 /// edge (the sentinels), and the saturating sum < 0 (Σ<0 around a
@@ -1918,9 +1992,18 @@ fn check_record(
                 },
                 _ => unreachable!("the parser bounds edge to 0|1"),
             };
-            if let Err(detail) = check_witness_path(rd, site, &w.path, i, j, c) {
+            let check_res = if w.vacuous {
+                check_vacuous_cycle(rd, site, &w.path)
+            } else {
+                check_witness_path(rd, site, &w.path, i, j, c)
+            };
+            if let Err(detail) = check_res {
                 fail(
-                    "the witness path fails the membership/telescoping/sum check",
+                    if w.vacuous {
+                        "the vacuous-discharge cycle fails the membership/closure/sum check"
+                    } else {
+                        "the witness path fails the membership/telescoping/sum check"
+                    },
                     &format!("edge ({i},{j},{c}): {detail}"),
                 );
             } else {
@@ -2264,6 +2347,7 @@ mod tests {
                 zone: "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
                 edge: 0,
                 path: vec![0, 1],
+                vacuous: false,
             }],
             refutation: Vec::new(),
             missing_witness: false,

@@ -743,13 +743,11 @@ pub(super) fn wave_purity_scan_stmt(s: &Stmt, impure: &mut bool, edges: &mut Vec
                 }
             }
             ExprKind::Member { name, .. } => {
-                if wave_banned_method(name) || !args.is_empty() || true {
-                    // ANY method call is outside the wave-purity
-                    // fragment: the receiver's method set is untracked
-                    // through the call (receive/merge hide behind
-                    // innocent names on other receivers).
-                    *impure = true;
-                }
+                let _ = (name, args);
+                // ANY method call is outside the wave-purity fragment:
+                // the receiver's method set is untracked through the call
+                // (receive/merge hide behind innocent names on other receivers).
+                *impure = true;
             }
             _ => {}
         },
@@ -900,14 +898,11 @@ pub(super) fn wave_purity_fixpoint(db: &mut CheckDb, programs: &[Program]) {
             for callee in es {
                 let callee_pure = match pure.get(callee) {
                     Some(v) => *v,
-                    // A callee whose body the fixpoint never scanned
-                    // (a template instantiated later): conservative —
-                    // impure until its instance is scanned. Templates
-                    // are re-scanned at instantiation via check_fn's
-                    // walk of the instantiated body... the wave-body
-                    // gate re-checks the call site against the
-                    // instantiated body's own scan there.
-                    None => false,
+                    // If `callee` is an extern fn or generic template not yet
+                    // scanned, stay conservative (impure). Otherwise it is a
+                    // non-banned builtin (banned builtins were already caught
+                    // by `wave_banned_call` during direct scan), which is pure.
+                    None => !db.funcs.get(callee).map(|s| s.is_extern).unwrap_or(false) && !pure.contains_key(&format!("{callee}<T>")),
                 };
                 if !callee_pure {
                     pure.insert(k.clone(), false);
