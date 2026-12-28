@@ -37,11 +37,14 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Use => Ok(Item::Use(self.parse_use()?)),
             TokenKind::At => {
-                let (exp, sym) = self.parse_fn_attrs()?;
+                let (exp, sym, budget) = self.parse_fn_attrs()?;
                 let mut f = self.parse_fn()?;
                 f.export_name = exp.map(|s| if s.is_empty() { f.name.clone() } else { s });
                 if sym.is_some() {
                     f.symbol_name = sym;
+                }
+                if budget.is_some() {
+                    f.budget = budget;
                 }
                 Ok(Item::Fn(f))
             }
@@ -77,34 +80,91 @@ impl Parser {
         })
     }
 
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
+        let mut budget: Option<TollBudget> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
-            let arg = if self.eat_if(TokenKind::LParen) {
-                let t = match &self.peek().kind {
-                    TokenKind::String => {
-                        let tok = self.bump();
-                        tok.text.trim_matches('"').to_string()
-                    }
-                    _ => return Err(format!("@{attr}(...) expects a string literal")),
-                };
-                self.eat(TokenKind::RParen)?;
-                Some(t)
-            } else {
-                None
-            };
             match attr.as_str() {
-                "export" => export_name = Some(arg.unwrap_or_default()),
+                "export" => {
+                    let arg = if self.eat_if(TokenKind::LParen) {
+                        let t = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@export(...) expects a string literal".to_string()),
+                        };
+                        self.eat(TokenKind::RParen)?;
+                        Some(t)
+                    } else {
+                        None
+                    };
+                    export_name = Some(arg.unwrap_or_default());
+                }
                 "symbol" => {
+                    let arg = if self.eat_if(TokenKind::LParen) {
+                        let t = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@symbol(...) expects a string literal".to_string()),
+                        };
+                        self.eat(TokenKind::RParen)?;
+                        Some(t)
+                    } else {
+                        None
+                    };
                     let sym = arg.ok_or_else(|| "@symbol(\"name\") requires a symbol name".to_string())?;
                     symbol_name = Some(sym);
+                }
+                "noalloc" => {
+                    let b = budget.get_or_insert(TollBudget { max_ops: None, max_allocs: None });
+                    b.max_allocs = Some(0);
+                }
+                "budget" => {
+                    self.eat(TokenKind::LParen)?;
+                    let b = budget.get_or_insert(TollBudget { max_ops: None, max_allocs: None });
+                    let mut parsed_any = false;
+                    while !self.at(TokenKind::RParen) {
+                        parsed_any = true;
+                        if matches!(self.peek_kind(), TokenKind::Int) {
+                            let tok = self.bump();
+                            if tok.int < 0 {
+                                return Err("@budget(...) expects a non-negative integer".to_string());
+                            }
+                            b.max_ops = Some(tok.int as u64);
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            if !matches!(self.peek_kind(), TokenKind::Int) {
+                                return Err(format!("@budget({key} = ...) expects a non-negative integer"));
+                            }
+                            let tok = self.bump();
+                            if tok.int < 0 {
+                                return Err(format!("@budget({key} = ...) expects a non-negative integer"));
+                            }
+                            match key.as_str() {
+                                "ops" => b.max_ops = Some(tok.int as u64),
+                                "alloc" | "allocs" => b.max_allocs = Some(tok.int as u64),
+                                _ => return Err(format!("unknown @budget key '{key}'; expected 'ops' or 'alloc'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    if !parsed_any {
+                        return Err("@budget(...) requires at least one limit (e.g. ops = 100, alloc = 0)".to_string());
+                    }
                 }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name))
+        Ok((export_name, symbol_name, budget))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -147,6 +207,7 @@ impl Parser {
             body: Vec::new(),
             export_name: None,
             symbol_name: None,
+            budget: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -244,6 +305,7 @@ impl Parser {
             body,
             export_name: None,
             symbol_name: None,
+            budget: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -487,11 +549,14 @@ impl Parser {
                 });
                 continue;
             }
-            let (exp, sym) = self.parse_fn_attrs()?;
+            let (exp, sym, budget) = self.parse_fn_attrs()?;
             let mut f = self.parse_extern_fn()?;
             f.export_name = exp;
             if sym.is_some() {
                 f.symbol_name = sym;
+            }
+            if budget.is_some() {
+                f.budget = budget;
             }
             funcs.push(f);
         }

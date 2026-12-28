@@ -10,6 +10,7 @@ pub mod cert;
 // time only; the runtime sees just the degraded assertions).
 pub mod dbm;
 pub mod octagon;
+pub mod toll;
 pub mod diag;
 pub mod ecodes;
 pub mod lexer;

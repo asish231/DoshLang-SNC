@@ -79,7 +79,17 @@ pub struct FnItem {
     pub body: Vec<Stmt>,
     pub export_name: Option<String>,
     pub symbol_name: Option<String>,
+    /// TOLL static cost & allocation budget (`@budget(...)` / `@noalloc`).
+    pub budget: Option<TollBudget>,
     pub span: Span,
+}
+
+/// Static cost and allocation budget attached to a function via `@budget(...)`
+/// or `@noalloc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TollBudget {
+    pub max_ops: Option<u64>,
+    pub max_allocs: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

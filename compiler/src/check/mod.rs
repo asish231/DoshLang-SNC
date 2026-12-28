@@ -1179,6 +1179,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     // instances) has been checked, then evaluate the deferred Rule-1b
     // allocation-site checks (the E0802 wiring).
     scc_accum_fixpoint(&mut db, diag);
+    crate::toll::verify_programs(programs, &db, diag);
     // P2 (CERT-KERNEL, ARCH v3 ruling B2): the emitter's post-pass
     // sync point — every Discharged/Refuted verdict must have
     // produced exactly one certificate. This is the count

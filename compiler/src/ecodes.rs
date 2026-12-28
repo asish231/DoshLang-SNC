@@ -289,6 +289,27 @@ static REGISTRY: &[ECode] = &[
         "Key rejected at runtime by the SFC collection (type/range outside the declared layout).",
         "Fix the key to match the declared layout.",
     ),
+    emitted(
+        "E1001",
+        CodeKind::Error,
+        "E10xx — budgets & cost (TOLL)",
+        "TOLL closure-breaker inside a @budget/@noalloc function: unproven loop trip bound, heap allocation in a zero-alloc region, unpriced extern FFI call, banned blocking op, unpriced recursion, or unknown indirect dispatch.",
+        "Add a linear/octagon requires(...) bound for loop trips, remove heap allocations or blocking/FFI calls from @noalloc/@budget regions, or eliminate unbounded recursion.",
+    ),
+    emitted(
+        "E1002",
+        CodeKind::Error,
+        "E10xx — budgets & cost (TOLL)",
+        "TOLL static budget overdraft: worst-case static operation count or heap allocation count exceeds the declared @budget(ops = ..., alloc = ...) limit.",
+        "Optimize the function body, tighten loop-trip requires(...) bounds, or raise the declared @budget limit.",
+    ),
+    emitted(
+        "E1003",
+        CodeKind::Error,
+        "E10xx — budgets & cost (TOLL)",
+        "TOLL no-variant-fits: none of the candidate implementation variants satisfy the declared static op and allocation budget.",
+        "Add a lower-cost/zero-alloc variant or relax the @budget constraint at the dispatch site.",
+    ),
     // ---- allocated by the ruling, NOT emitted by this compiler ------------
     allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
     allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
@@ -297,9 +318,7 @@ static REGISTRY: &[ECode] = &[
     allocated("E0902", "E09xx — origins & security (WARRANT)", "Exfiltration (planned)."),
     allocated("E0903", "E09xx — origins & security (WARRANT)", "Grant violation (planned)."),
     allocated("E0904", "E09xx — origins & security (WARRANT)", "Implicit-flow advisory (planned; P2 also cites it for ungradeable queries)."),
-    allocated("E1001", "E10xx — budgets & cost (TOLL)", "Closure-breaker: unproven trips, heap alloc in 0-alloc region, unpriced FFI, banned blocking ops, unpriced recursion, unknown dispatch (planned)."),
-    allocated("E1002", "E10xx — budgets & cost (TOLL)", "Budget overdraft (planned)."),
-    allocated("E1003", "E10xx — budgets & cost (TOLL)", "No-variant-fits (planned)."),
+
     allocated("E1101", "E11xx — gates (FFI Belt)", "Ungated FFI call site (planned)."),
     allocated("E1102", "E11xx — gates (FFI Belt)", "Stale manifest entry (planned)."),
     allocated("E1103", "E11xx — gates (FFI Belt)", "Belt/ABI invalid — re-earn or re-mint (planned)."),
