@@ -142,6 +142,13 @@ static REGISTRY: &[ECode] = &[
         "The certificate does not match what the source actually entails — re-run the build (the store is regenerated per build); if it persists, the solver or the store was corrupted or hand-edited: trust the kernel, fix the toolchain or restore the source, never the certificate.",
     ),
     emitted(
+        "E0712",
+        CodeKind::Error,
+        "E07xx — verified fn + proof obligations",
+        "Proof obligation regressed or dropped under --ratchet (WARRANT): an obligation previously discharged in the baseline proof store (sn.proof.toml) is now missing, degraded, or refuted.",
+        "Restore the proof obligation or re-establish the baseline proof store after reviewing the contract change.",
+    ),
+    emitted(
         "E0801",
         CodeKind::Error,
         "E08xx — Strata memory/concurrency",
@@ -285,7 +292,6 @@ static REGISTRY: &[ECode] = &[
     // ---- allocated by the ruling, NOT emitted by this compiler ------------
     allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
     allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
-    allocated("E0712", "E07xx — verified fn + proof obligations", "Obligation broken (planned, WARRANT)."),
     allocated("E0750", "E07xx — verified fn + proof obligations", "Merge gate: green-tests-required (planned)."),
     allocated("E0901", "E09xx — origins & security (WARRANT)", "Origin flow violation (planned)."),
     allocated("E0902", "E09xx — origins & security (WARRANT)", "Exfiltration (planned)."),

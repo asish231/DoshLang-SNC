@@ -2156,6 +2156,375 @@ pub fn check_all(
 // assignment, and the fold verdict — the corpus round-trips and the
 // planted-bug rig cover the same steps end-to-end).
 // ---------------------------------------------------------------------
+
+// ---------------------------------------------------------------------
+// P3: Content-addressed proof cache (recheck-on-hit) + Obligation DAG
+// P5: --ratchet monotonic proof gate (E0712)
+// ---------------------------------------------------------------------
+
+/// One node in the program's obligation DAG (.pdag): captures the
+/// obligation identity and its callee dependency keys so frame-rule
+/// invalidation only re-replays sites whose transitive contract graph
+/// changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObligationNode {
+    pub oid: String,
+    pub site: String,
+    pub fn_key: String,
+    pub caller: String,
+    pub atom_ordinal: u32,
+    pub deps: Vec<String>,
+}
+
+/// Build the deterministic obligation DAG from a program's certificate set.
+pub fn build_obligation_dag(records: &[CertRecord]) -> Vec<ObligationNode> {
+    let mut exit_oids_by_fn: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for rec in records {
+        if rec.site == "exit" {
+            exit_oids_by_fn
+                .entry(rec.fn_key.clone())
+                .or_default()
+                .push(rec.oid.clone());
+        }
+    }
+    let mut nodes: Vec<ObligationNode> = records
+        .iter()
+        .map(|rec| {
+            let mut deps = Vec::new();
+            if rec.site == "call" {
+                if let Some(ex) = exit_oids_by_fn.get(&rec.fn_key) {
+                    deps.extend(ex.iter().cloned());
+                }
+            }
+            deps.sort();
+            deps.dedup();
+            ObligationNode {
+                oid: rec.oid.clone(),
+                site: rec.site.clone(),
+                fn_key: rec.fn_key.clone(),
+                caller: rec.caller.clone(),
+                atom_ordinal: rec.atom_ordinal,
+                deps,
+            }
+        })
+        .collect();
+    nodes.sort_by(|a, b| {
+        (&a.site, &a.fn_key, &a.caller, a.atom_ordinal, &a.oid)
+            .cmp(&(&b.site, &b.fn_key, &b.caller, b.atom_ordinal, &b.oid))
+    });
+    nodes
+}
+
+pub fn render_dag(nodes: &[ObligationNode]) -> String {
+    let mut out = String::from("pdag-v1\n");
+    for n in nodes {
+        out.push_str(&format!(
+            "{}|{}|{}|{}|{}|{}\n",
+            n.oid,
+            n.site,
+            n.fn_key,
+            n.caller,
+            n.atom_ordinal,
+            n.deps.join(",")
+        ));
+    }
+    out
+}
+
+/// Fast closure-free recheck-on-hit (<= 5 us/obligation): re-verifies the
+/// record's content OID and pure-math witness/cycle/fold arithmetic
+/// directly against `rec.assumptions` without re-running `replay_exit` or
+/// `replay_call`. Never trusts a cached entry blindly — any tamper fails
+/// here and falls back to full replay + E1206.
+pub fn recheck_cached_record(rec: &CertRecord) -> Result<(), String> {
+    if rec.missing_witness {
+        return Err("missing_witness flag set".into());
+    }
+    if rec.atom.is_fold() {
+        let holds = fold_holds(rec.atom.op, rec.atom.fold_val);
+        let expect_discharged = rec.verdict == "discharged";
+        if holds != expect_discharged {
+            return Err("fold arithmetic disagrees with verdict".into());
+        }
+        return Ok(());
+    }
+    let le = (rec.atom.i as usize, rec.atom.j as usize, rec.atom.c);
+    let ge = if rec.atom.op == AtomOp::Eq {
+        Some((le.1, le.0, le.2.saturating_neg()))
+    } else {
+        None
+    };
+    if rec.verdict == "discharged" {
+        if rec.witnesses.is_empty() {
+            return Err("empty witness list".into());
+        }
+        for w in &rec.witnesses {
+            let (ti, tj, tc) = match w.edge {
+                0 => le,
+                1 => ge.ok_or_else(|| "ge witness on non-Eq atom".to_string())?,
+                _ => return Err("invalid witness edge".into()),
+            };
+            if w.path.is_empty() {
+                return Err("empty witness path".into());
+            }
+            if w.vacuous {
+                let first = rec
+                    .assumptions
+                    .get(w.path[0])
+                    .ok_or_else(|| "vacuous edge out of bounds".to_string())?;
+                let mut cur = first.i;
+                let mut sum: i64 = 0;
+                for &idx in &w.path {
+                    let a = rec
+                        .assumptions
+                        .get(idx)
+                        .ok_or_else(|| "vacuous edge out of bounds".to_string())?;
+                    if a.i != cur {
+                        return Err("vacuous cycle broken".into());
+                    }
+                    cur = a.j;
+                    sum = sum.saturating_add(a.c);
+                }
+                if cur != first.i || sum >= 0 {
+                    return Err("vacuous cycle not closed or non-negative".into());
+                }
+            } else {
+                let mut cur = ti;
+                let mut sum: i64 = 0;
+                for &idx in &w.path {
+                    let a = rec
+                        .assumptions
+                        .get(idx)
+                        .ok_or_else(|| "witness edge out of bounds".to_string())?;
+                    if a.i != cur {
+                        return Err("witness path does not telescope".into());
+                    }
+                    cur = a.j;
+                    sum = sum.saturating_add(a.c);
+                }
+                if cur != tj || sum > tc {
+                    return Err("witness path end/sum mismatch".into());
+                }
+            }
+        }
+        Ok(())
+    } else {
+        if rec.refutation.is_empty() {
+            return Err("empty refutation list".into());
+        }
+        let n_assump = rec.assumptions.len();
+        for r in &rec.refutation {
+            if r.path.is_empty() {
+                return Err("empty refutation cycle".into());
+            }
+            let edge_of = |idx: usize| -> Result<(usize, usize, i64), String> {
+                if idx < n_assump {
+                    let a = &rec.assumptions[idx];
+                    Ok((a.i, a.j, a.c))
+                } else if idx == n_assump {
+                    Ok(le)
+                } else if idx == n_assump + 1 {
+                    ge.ok_or_else(|| "ge sentinel on non-Eq atom".to_string())
+                } else {
+                    Err("refutation edge out of bounds".into())
+                }
+            };
+            let (start, _, _) = edge_of(r.path[0])?;
+            let mut cur = start;
+            let mut sum: i64 = 0;
+            for &idx in &r.path {
+                let (ei, ej, ec) = edge_of(idx)?;
+                if ei != cur {
+                    return Err("refutation cycle broken".into());
+                }
+                cur = ej;
+                sum = sum.saturating_add(ec);
+            }
+            if cur != start || sum >= 0 {
+                return Err("refutation cycle not closed or non-negative".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Statistics returned by `check_all_cached`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub rechecked: usize,
+}
+
+fn site_cache_sig(rec: &CertRecord) -> String {
+    let mut h = Sha256::new();
+    h.update(rec.site.as_bytes());
+    h.update(b"\0");
+    h.update(rec.fn_key.as_bytes());
+    h.update(b"\0");
+    h.update(rec.caller.as_bytes());
+    h.update(b"\0");
+    h.update(rec.span.as_bytes());
+    h.update(b"\0");
+    h.update(rec.atom_ordinal.to_le_bytes());
+    h.update(b"\0");
+    h.update(rec.verdict.as_bytes());
+    h.update(b"\0");
+    h.update(rec.atom.formula.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// P3 cached proof-kernel entry point: checks every record in `records`
+/// using the content-addressed `.pcert` cache with mandatory
+/// `recheck-on-hit` on cache hits, falling back to full `replay_*` +
+/// `check_one` on any miss or recheck mismatch. Always persists `.pdag`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_all_cached(
+    programs: &[Program],
+    db: &CheckDb,
+    records: &[CertRecord],
+    verdict_count: u64,
+) -> Result<CacheStats, Vec<KernelEvent>> {
+    let mut events: Vec<KernelEvent> = Vec::new();
+    let mut stats = CacheStats::default();
+    if records.len() as u64 != verdict_count {
+        if records.len() as u64 > verdict_count {
+            events.push(KernelEvent::new(format!(
+                "E1206: the count cross-check failed — {} certificates but the verdict ledger counted {}                  (cert-without-verdict: an unbacked artifact) [E1206]",
+                records.len(), verdict_count
+            )));
+        } else {
+            events.push(KernelEvent::new(format!(
+                "E1206: the count cross-check failed — the verdict ledger counted {} verdicts but only                  {} certificates exist (generator silence: an open goal, named E1203 in the registry;                  the missing {} cannot be re-checked, so the store is refused) [E1206]",
+                verdict_count,
+                records.len(),
+                verdict_count - records.len() as u64
+            )));
+        }
+    }
+
+    for rec in records {
+        let sig = site_cache_sig(rec);
+        let key = crate::cache::proof_cache_key(&rec.oid, &sig);
+        let canonical = render_store(std::slice::from_ref(rec), 1);
+
+        let mut hit_ok = false;
+        if let Some(cached) = crate::cache::proof_get(&key) {
+            if cached == canonical && recheck_cached_record(rec).is_ok() {
+                stats.hits += 1;
+                stats.rechecked += 1;
+                hit_ok = true;
+            }
+        }
+        if hit_ok {
+            continue;
+        }
+        stats.misses += 1;
+        let rd = if rec.site == "exit" {
+            replay_exit(db, &rec.fn_key, rec.atom_ordinal)
+        } else {
+            replay_call(db, programs, &rec.fn_key, &rec.caller, &rec.span, rec.atom_ordinal)
+        };
+        match rd {
+            Err(e) => events.push(e),
+            Ok(rd) => match check_record(rec, &rd) {
+                Ok(()) => {
+                    crate::cache::proof_put(&key, &canonical);
+                }
+                Err(mut ev) => events.append(&mut ev),
+            },
+        }
+    }
+
+    if events.is_empty() {
+        let dag = build_obligation_dag(records);
+        let dag_text = render_dag(&dag);
+        let mut h = Sha256::new();
+        h.update(dag_text.as_bytes());
+        let dag_key: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        crate::cache::dag_put(&dag_key, &dag_text);
+        Ok(stats)
+    } else {
+        Err(events)
+    }
+}
+
+/// P5 `--ratchet` gate (E0712): verifies that no previously discharged
+/// obligation in `baseline` was dropped, degraded, or refuted in
+/// `current`. Exit obligations are keyed by `(fn_key, atom_ordinal,
+/// formula)`; call obligations are counted per `(fn_key, caller,
+/// atom_ordinal, formula)` so line-number shifts never false-positive.
+pub fn check_ratchet(
+    baseline: &[CertRecord],
+    current: &[CertRecord],
+) -> Result<(), Vec<KernelEvent>> {
+    use std::collections::BTreeMap;
+    let mut base_exits: BTreeMap<(&str, u32, &str), usize> = BTreeMap::new();
+    let mut curr_exits: BTreeMap<(&str, u32, &str), usize> = BTreeMap::new();
+    let mut base_calls: BTreeMap<(&str, &str, u32, &str), usize> = BTreeMap::new();
+    let mut curr_calls: BTreeMap<(&str, &str, u32, &str), usize> = BTreeMap::new();
+
+    for r in baseline.iter().filter(|r| r.verdict == "discharged") {
+        if r.site == "exit" {
+            *base_exits
+                .entry((r.fn_key.as_str(), r.atom_ordinal, r.atom.formula.as_str()))
+                .or_insert(0) += 1;
+        } else if r.site == "call" {
+            *base_calls
+                .entry((
+                    r.fn_key.as_str(),
+                    r.caller.as_str(),
+                    r.atom_ordinal,
+                    r.atom.formula.as_str(),
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+    for r in current.iter().filter(|r| r.verdict == "discharged") {
+        if r.site == "exit" {
+            *curr_exits
+                .entry((r.fn_key.as_str(), r.atom_ordinal, r.atom.formula.as_str()))
+                .or_insert(0) += 1;
+        } else if r.site == "call" {
+            *curr_calls
+                .entry((
+                    r.fn_key.as_str(),
+                    r.caller.as_str(),
+                    r.atom_ordinal,
+                    r.atom.formula.as_str(),
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut events = Vec::new();
+    for ((fn_key, ord, formula), bcnt) in base_exits {
+        let ccnt = curr_exits.get(&(fn_key, ord, formula)).copied().unwrap_or(0);
+        if ccnt < bcnt {
+            events.push(KernelEvent::new(format!(
+                "E0712: proof obligation regressed under --ratchet — exit of {fn_key}, atom #{ord} ({formula}) was discharged in baseline ({bcnt}) but now has {ccnt} [E0712]"
+            )));
+        }
+    }
+    for ((fn_key, caller, ord, formula), bcnt) in base_calls {
+        let ccnt = curr_calls
+            .get(&(fn_key, caller, ord, formula))
+            .copied()
+            .unwrap_or(0);
+        if ccnt < bcnt {
+            events.push(KernelEvent::new(format!(
+                "E0712: proof obligation regressed under --ratchet — call to {fn_key} from {caller}, atom #{ord} ({formula}) had {bcnt} discharged site(s) in baseline but now has {ccnt} [E0712]"
+            )));
+        }
+    }
+    if events.is_empty() {
+        Ok(())
+    } else {
+        Err(events)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

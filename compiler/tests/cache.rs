@@ -32,6 +32,7 @@ fn incremental_cache_reuses_identical_builds() {
         wasm_initial_memory: None,
         debug_info: false,
         certify: false,
+                ratchet: false,
     };
 
     let first = compile(&opts("a.bin")).expect("cold build");
@@ -79,6 +80,7 @@ fn deps_manifest_serves_warm_rebuilds_and_misses_on_edit() {
         wasm_initial_memory: None,
         debug_info: false,
         certify: false,
+                ratchet: false,
     };
     let deps_files = || -> Vec<std::path::PathBuf> {
         std::fs::read_dir(&cache_dir)
@@ -221,6 +223,7 @@ fn flag_toggles_invalidate_the_cache_key() {
         wasm_initial_memory: None,
         debug_info,
         certify: false,
+                ratchet: false,
     };
 
     // -O2 default: real build, IR carries no !dbg.
