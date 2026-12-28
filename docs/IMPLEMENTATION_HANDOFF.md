@@ -197,3 +197,27 @@ A future reviewer or orchestrator should only declare the **full Zeroth-Version 
 | **C Runtime & Compiler Stdlib (`Track 4`)** | `runtime.c` size + `.sn` compiler-writing primitives | `10,759L` `runtime.c`; no compound map keys, `@variadic`, or Linux `std.sys` | JSON/HTTP/sys cleanly in `.sn` over ~1–1.5K `sn_sys.c`; compiler stdlib complete |
 | **Self-Hosting (`Track 5`)** | Multi-stage compiler in `.sn` | Only 10-line `selfhost_lexer.sn` stub | `snc1 -> snc2 -> snc3` fixed-point build passes full regression + golden suite |
 | **Regression Suite** | `cargo test` + `examples/*.sn` sweep + `project/build.sh` | `289/289` Rust tests; `226/105` examples (`6` broken mains) | All existing + new Track 0/S0–S5/Track 2 tests green (`0` skipped/relaxed) |
+
+
+---
+
+## Completed Rabbit-Hole Upgrades (Worktree Integration Pass)
+
+All three rabbit-hole implementation tracks were built and verified in isolated git worktrees, merged into `main`, and verified with `cargo test` (0 warnings), `planted-m1` / `planted-m3` rigs, all 29 sections of `tests/systems/run_all.sh` (including ASan), and ThreadSanitizer (`test_nursery_carve.c`, `test_wave.c`):
+
+1. **Wave Slice-2 (`feat/wave-slice2`):**
+   - Parallel multi-tile syntax `wave (tid in lo..hi) { ... }` wired end-to-end through lexer (`..`), AST (`WaveTileRange`), parser, checker (immutable `tid`, `E0812` guard against mutating outer locals inside parallel tiles), and LLVM IR (outlined `@__sn_wave_tile_*` + `@sn_wave_run_tiles` + `@sn_wave_join`).
+   - Deterministic `(sender, seq)` k-way ordered stream merge (`sn_wave_stream_new`, `sn_wave_emit`, `sn_wave_stream_drain`, `sn_wave_stream_free`) and `sn_wave_tile_range`.
+   - Verified with `tests/concurrency/test_wave_parallel_tiles.sn` and `tests/systems/test_wave.c` (ASan + TSan 0 warnings).
+
+2. **SFC Slice-2 (`feat/sfc-slice2`):**
+   - Lawder–King $\Theta(k)$ iterative `BIGMIN` Hilbert box-query descent + galloping `lower_bound_from` replacing perimeter-scan box range and linear out-of-box skipping.
+   - Out-of-order Hilbert inserts + rebuild-epoch policy (`hilbert_insert_unordered`, `hilbert_rebuild`, `hilbert_is_dirty`, `hilbert_epoch`, auto-rebuild on read, latest-value deduplication on duplicate keys).
+   - Non-square / padded Morton reservations (`morton_new_padded`, `morton_from_lex_padded`, `morton_from_bytes_padded`, `morton_logical_len`).
+   - Verified with `tests/systems/test_sfc.c` (ASan + UBSan) and end-to-end SNlang execution.
+
+3. **Proof Kernel P3 + P5–P6 (`feat/cert-p3-p6`):**
+   - Content-addressed `.pcert` proof certificate cache with mandatory closure-free `recheck-on-hit` (`check_all_cached`, `recheck_cached_record`) + `.pdag` obligation DAG (`ObligationNode`, `build_obligation_dag`, `render_dag`) and bounded prune budgets in `cache.rs`.
+   - `--ratchet` CLI flag and `E0712` promoted from `Allocated` to `Emitted` (`check_ratchet` detects dropped/regressed discharged obligations against baseline `sn.proof.toml`).
+   - T2 `%` non-negative dividend sign axiom (`a >= 0 && m >= 1 => a % m >= 0`) and T3 constant `BinOp::Div` fold (`checked_div`) in `contracts.rs`.
+   - Verified with 11/11 `cert_kernel` tests, `planted-m1` (3/3), `planted-m3` (3/3), and `ecodes` registry tests (3/3).
