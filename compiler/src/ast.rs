@@ -95,7 +95,33 @@ pub struct FnItem {
     pub migration: Option<MigrationSpec>,
     /// Data Ledger v2 boundary fingerprint pins (`@schema_boundary(...)`, `E1615`).
     pub schema_boundaries: Vec<SchemaBoundarySpec>,
+    /// Chronicle / History & Purity discipline (`@pure`, `@unpure`, `@grade`, `@sealed`, `@ghost`, `@tick_*`, `@observe*`, `E1501-E1506`).
+    pub chronicle: Option<ChronicleSpec>,
     pub span: Span,
+}
+
+/// Chronicle & Purity lattice grade (Pure ⊑ DeltaG ⊑ DeltaL ⊑ Unpure ⊑ Opaque).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PurityGrade {
+    Pure = 0,
+    DeltaG = 1,
+    DeltaL = 2,
+    Unpure = 3,
+    Opaque = 4,
+}
+
+/// Chronicle / History & Purity discipline attached to a `fn` or `extern fn`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChronicleSpec {
+    pub grade: Option<PurityGrade>,
+    pub sealed: bool,
+    pub is_ghost_fn: bool,
+    pub ghost_params: Vec<String>,
+    pub tick_frozen: bool,
+    pub tick_advance: bool,
+    pub max_ticks: Option<u64>,
+    pub observe_cost: Option<u64>,
+    pub max_observe_cost: Option<u64>,
 }
 
 /// Proof gate specification attached to a function via `@proof_gate(...)`.

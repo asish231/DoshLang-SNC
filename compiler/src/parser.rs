@@ -77,6 +77,9 @@ impl Parser {
                 if !attrs.10.is_empty() {
                     f.schema_boundaries = attrs.10;
                 }
+                if attrs.11.is_some() {
+                    f.chronicle = attrs.11;
+                }
                 Ok(Item::Fn(f))
             }
             TokenKind::Async | TokenKind::Fn | TokenKind::Verified => Ok(Item::Fn(self.parse_fn()?)),
@@ -112,7 +115,7 @@ impl Parser {
     }
 
     #[allow(clippy::type_complexity)]
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
@@ -124,6 +127,7 @@ impl Parser {
         let mut epoch: Option<SchemaEpochSpec> = None;
         let mut migration: Option<MigrationSpec> = None;
         let mut schema_boundaries: Vec<SchemaBoundarySpec> = Vec::new();
+        let mut chronicle: Option<ChronicleSpec> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -547,10 +551,121 @@ impl Parser {
                         expected_fields,
                     });
                 }
+                "pure" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.grade = Some(PurityGrade::Pure);
+                }
+                "unpure" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.grade = Some(PurityGrade::Unpure);
+                }
+                "grade" => {
+                    self.eat(TokenKind::LParen)?;
+                    let tok = match &self.peek().kind {
+                        TokenKind::String => self.bump(),
+                        _ => return Err("@grade(...) expects a string literal ('pure', 'delta_g', 'delta_l', 'unpure', 'opaque')".to_string()),
+                    };
+                    let val = tok.text.trim_matches('"').to_ascii_lowercase();
+                    self.eat(TokenKind::RParen)?;
+                    let g = match val.as_str() {
+                        "pure" => PurityGrade::Pure,
+                        "delta_g" | "g" => PurityGrade::DeltaG,
+                        "delta_l" | "l" => PurityGrade::DeltaL,
+                        "unpure" => PurityGrade::Unpure,
+                        "opaque" => PurityGrade::Opaque,
+                        _ => return Err(format!("unknown @grade '{val}'; expected pure, delta_g, delta_l, unpure, or opaque")),
+                    };
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.grade = Some(g);
+                }
+                "sealed" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.sealed = true;
+                }
+                "ghost" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            let p = match &self.peek().kind {
+                                TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                _ => self.expect_ident()?,
+                            };
+                            ch.ghost_params.push(p);
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    } else {
+                        ch.is_ghost_fn = true;
+                    }
+                }
+                "tick_frozen" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.tick_frozen = true;
+                }
+                "tick_advance" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.tick_advance = true;
+                }
+                "tick_budget" => {
+                    self.eat(TokenKind::LParen)?;
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if matches!(self.peek_kind(), TokenKind::Int) {
+                        ch.max_ticks = Some(self.bump().int.max(0) as u64);
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "max_ticks" && key != "ticks" {
+                            return Err(format!("unknown @tick_budget key '{key}'; expected 'max_ticks'"));
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                            return Err("@tick_budget expects an integer".to_string());
+                        }
+                        ch.max_ticks = Some(self.bump().int.max(0) as u64);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "observe" => {
+                    self.eat(TokenKind::LParen)?;
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if matches!(self.peek_kind(), TokenKind::Int) {
+                        ch.observe_cost = Some(self.bump().int.max(0) as u64);
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "cost" {
+                            return Err(format!("unknown @observe key '{key}'; expected 'cost'"));
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                            return Err("@observe(cost = ...) expects an integer".to_string());
+                        }
+                        ch.observe_cost = Some(self.bump().int.max(0) as u64);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "observe_budget" => {
+                    self.eat(TokenKind::LParen)?;
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if matches!(self.peek_kind(), TokenKind::Int) {
+                        ch.max_observe_cost = Some(self.bump().int.max(0) as u64);
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "max_cost" && key != "cost" {
+                            return Err(format!("unknown @observe_budget key '{key}'; expected 'max_cost'"));
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                            return Err("@observe_budget expects an integer".to_string());
+                        }
+                        ch.max_observe_cost = Some(self.bump().int.max(0) as u64);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -601,6 +716,7 @@ impl Parser {
             assumes: Vec::new(),
             migration: None,
             schema_boundaries: Vec::new(),
+            chronicle: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -706,6 +822,7 @@ impl Parser {
             assumes: Vec::new(),
             migration: None,
             schema_boundaries: Vec::new(),
+            chronicle: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -966,6 +1083,9 @@ impl Parser {
             }
             if attrs.4.is_some() {
                 f.belt = attrs.4;
+            }
+            if attrs.11.is_some() {
+                f.chronicle = attrs.11;
             }
             if attrs.5.is_some() {
                 f.ffi_gates = attrs.5;
