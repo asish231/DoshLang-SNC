@@ -78,7 +78,7 @@ pub(crate) fn contract_atom_text(e: &Expr) -> String {
 /// including the comparison chains the parser already desugared into
 /// `and` trees). Each atom is classified and discharged/priced
 /// independently — the boundary rule's "priced per atom".
-pub(super) fn contract_split_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+pub(crate) fn contract_split_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     match &e.kind {
         ExprKind::Binary { op: BinOp::And, lhs, rhs } => {
             contract_split_conjuncts(lhs, out);

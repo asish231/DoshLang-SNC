@@ -87,7 +87,19 @@ pub struct FnItem {
     pub belt: Option<FfiBeltSpec>,
     /// Explicit FFI gate allowlist on caller functions (`@ffi_gate(...)`, `E1101`).
     pub ffi_gates: Option<Vec<String>>,
+    /// Proof ledger gate & counterexample policy (`@proof_gate(...)`, `E1202-E1205`).
+    pub proof_gate: Option<ProofGateSpec>,
+    /// Explicit `@assume("reason")` counted proof holes (`E1204`).
+    pub assumes: Vec<String>,
     pub span: Span,
+}
+
+/// Proof gate specification attached to a function via `@proof_gate(...)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProofGateSpec {
+    pub max_holes: Option<u32>,
+    pub fail_on_counterexample: bool,
+    pub pinned_backstops: Vec<String>,
 }
 
 /// FFI Belt specification attached to an `extern` function via `@belt(...)`.

@@ -55,6 +55,12 @@ impl Parser {
                 if attrs.5.is_some() {
                     f.ffi_gates = attrs.5;
                 }
+                if attrs.6.is_some() {
+                    f.proof_gate = attrs.6;
+                }
+                if !attrs.7.is_empty() {
+                    f.assumes = attrs.7;
+                }
                 Ok(Item::Fn(f))
             }
             TokenKind::Async | TokenKind::Fn | TokenKind::Verified => Ok(Item::Fn(self.parse_fn()?)),
@@ -89,13 +95,15 @@ impl Parser {
         })
     }
 
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
         let mut warrant: Option<WarrantSpec> = None;
         let mut belt: Option<FfiBeltSpec> = None;
         let mut ffi_gates: Option<Vec<String>> = None;
+        let mut proof_gate: Option<ProofGateSpec> = None;
+        let mut assumes: Vec<String> = Vec::new();
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -351,10 +359,68 @@ impl Parser {
                     }
                     self.eat(TokenKind::RParen)?;
                 }
+                "proof_gate" => {
+                    let pg = proof_gate.get_or_insert_with(ProofGateSpec::default);
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            let key = self.expect_ident()?;
+                            if key == "strict" && !self.at(TokenKind::Eq) {
+                                pg.max_holes = Some(0);
+                                pg.fail_on_counterexample = true;
+                            } else {
+                                self.eat(TokenKind::Eq)?;
+                                match key.as_str() {
+                                    "max_holes" | "holes" => {
+                                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                                            return Err("@proof_gate(max_holes = ...) expects an integer".to_string());
+                                        }
+                                        let tok = self.bump();
+                                        pg.max_holes = Some(tok.int.max(0) as u32);
+                                    }
+                                    "counterexample" | "ce" => {
+                                        match self.peek_kind() {
+                                            TokenKind::True => { self.bump(); pg.fail_on_counterexample = true; }
+                                            TokenKind::False => { self.bump(); pg.fail_on_counterexample = false; }
+                                            _ => return Err("@proof_gate(counterexample = ...) expects true or false".to_string()),
+                                        }
+                                    }
+                                    "pin" | "backstop" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@proof_gate(pin = ...) expects a string literal".to_string()),
+                                        };
+                                        pg.pinned_backstops.push(tok.text.trim_matches('"').to_string());
+                                    }
+                                    _ => return Err(format!("unknown @proof_gate key '{key}'; expected 'strict', 'max_holes', 'counterexample', or 'pin'")),
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                }
+                "assume" => {
+                    let reason = if self.eat_if(TokenKind::LParen) {
+                        let r = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@assume(...) expects a string literal reason".to_string()),
+                        };
+                        self.eat(TokenKind::RParen)?;
+                        r
+                    } else {
+                        "unverified assumption".to_string()
+                    };
+                    assumes.push(reason);
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -401,6 +467,8 @@ impl Parser {
             warrant: None,
             belt: None,
             ffi_gates: None,
+            proof_gate: None,
+            assumes: Vec::new(),
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -502,6 +570,8 @@ impl Parser {
             warrant: None,
             belt: None,
             ffi_gates: None,
+            proof_gate: None,
+            assumes: Vec::new(),
             span: start_span.merge(self.prev_span()),
         })
     }

@@ -468,7 +468,14 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // serve the .deps fast path around it (the --coverage precedent).
     let ffi_belt_manifest_active = std::env::var_os("SN_FFI_BELT_MANIFEST")
         .is_some_and(|v| !v.is_empty());
-    let pre = if opts.coverage || opts.certify || opts.ratchet || ffi_belt_manifest_active {
+    let proof_ledger_baseline_active = std::env::var_os("SN_PROOF_LEDGER_BASELINE")
+        .is_some_and(|v| !v.is_empty());
+    let pre = if opts.coverage
+        || opts.certify
+        || opts.ratchet
+        || ffi_belt_manifest_active
+        || proof_ledger_baseline_active
+    {
         None
     } else {
         Some(cache::pre_fingerprint(

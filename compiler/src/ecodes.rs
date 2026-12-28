@@ -359,6 +359,34 @@ static REGISTRY: &[ECode] = &[
         "FFI Belt/ABI invalid: non-C-ABI type on a belted extern declaration, malformed or mismatched @belt(\"sha256:...\") digest, invalid belt version, or missing manifest entry.",
         "Use C-ABI-safe primitive/ptr/struct types and re-earn or re-mint the @belt SHA-256 digest and manifest.",
     ),
+    emitted(
+        "E1202",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "Contract violation with captured concrete integer counterexample synthesized by the T1 Octagon domain and independently verified against all preconditions and the falsified obligation.",
+        "Fix the function body or strengthen the requires clause so the counterexample input satisfies the postcondition.",
+    ),
+    emitted(
+        "E1203",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "Proof invalidated (demotion): an obligation previously discharged in the baseline proof ledger (SN_PROOF_LEDGER_BASELINE) is now degraded, refuted, or missing, or the ledger file was tampered with.",
+        "Restore the discharged proof obligation or re-mint the baseline proof ledger after auditing the contract change.",
+    ),
+    emitted(
+        "E1204",
+        CodeKind::Warning,
+        "E12xx — proof ledger (WARRANT)",
+        "Unproven guard degraded to a counted proof hole (either a runtime-fallback contract obligation or an explicit @assume(...) escape).",
+        "Strengthen preconditions or add assertions so the static solver discharges the guard and eliminates the proof hole.",
+    ),
+    emitted(
+        "E1205",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "Proof-gate failure: counted proof holes exceed @proof_gate(max_holes = N) budget, or a pinned backstop check (@proof_gate(pin = \"...\")) was dropped.",
+        "Discharge the unproven guards to fit within the max_holes budget, or restore the dropped pinned backstop check.",
+    ),
     // ---- allocated by the ruling, NOT emitted by this compiler ------------
     allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
     allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
@@ -366,10 +394,6 @@ static REGISTRY: &[ECode] = &[
 
 
 
-    allocated("E1202", "E12xx — proof ledger (WARRANT)", "Contract violation with captured counterexample (planned)."),
-    allocated("E1203", "E12xx — proof ledger (WARRANT)", "Proof invalidated (demotion) (planned)."),
-    allocated("E1204", "E12xx — proof ledger (WARRANT)", "Unproven guard — degrades to a counted hole (planned)."),
-    allocated("E1205", "E12xx — proof ledger (WARRANT)", "Proof-gate failure: debt/hole budgets, including dropped pinned backstop checks (planned)."),
     allocated("E1301", "E13xx — attempt/patch (SN-RP)", "Patch-match failure, with did-you-mean payload (planned)."),
     allocated("E1302", "E13xx — attempt/patch (SN-RP)", "Overlay invalid (planned)."),
     allocated("E1303", "E13xx — attempt/patch (SN-RP)", "Fork rejected (kill-3 demotion) (planned)."),
