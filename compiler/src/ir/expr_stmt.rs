@@ -1268,7 +1268,7 @@ impl Cx<'_> {
             //        early returns in the body (the exit edge
             //        contrib→exit→J(W) is structural), so the join is
             //        reached on every path that leaves the block.
-            Stmt::Wave { body, span } => {
+            Stmt::Wave { tile, body, span } => {
                 let key = (span.file, span.start, span.end);
                 let captures = self
                     .db
@@ -1281,6 +1281,7 @@ impl Cx<'_> {
                     "{w} = call ptr @sn_wave_new(i64 {})",
                     captures.len()
                 ));
+                let mut seam_vals: Vec<(String, String)> = Vec::with_capacity(captures.len());
                 for (i, name) in captures.iter().enumerate() {
                     let (ca, _) = self.lvalue_addr(&Expr {
                         kind: ExprKind::Ident(name.clone()),
@@ -1291,14 +1292,182 @@ impl Cx<'_> {
                     self.line(&format!(
                         "call void @sn_wave_capture(ptr {w}, i64 {i}, ptr {cv})"
                     ));
+                    seam_vals.push((name.clone(), cv));
                 }
-                self.wave_stack.push(w.clone());
-                for s in body {
-                    self.stmt(s);
-                }
-                self.wave_stack.pop();
-                if !self.terminated {
+                if let Some(tr) = tile {
+                    // Wave Slice-2: parallel multi-tile lowering via sn_wave_run_tiles.
+                    let (lo_v, _) = self.expr(&tr.lo);
+                    let (hi_v, _) = self.expr(&tr.hi);
+                    let ntiles = self.t();
+                    self.line(&format!("{ntiles} = sub i64 {hi_v}, {lo_v}"));
+
+                    let mut caps: Vec<String> = Vec::new();
+                    collect_idents(body, &mut caps);
+                    caps.retain(|n| self.locals.contains_key(n) && n != &tr.var);
+                    caps.sort();
+                    caps.dedup();
+
+                    let seq = self.next_child();
+                    let fname = format!("__sn_wave_tile_{}_{}", self.sym_key, seq);
+                    // Pack: [caps (8B each), seam_vals (8B each), lo_v (8B)]
+                    let nslots = caps.len() + seam_vals.len() + 1;
+                    let nbytes = (nslots * 8) as i64;
+                    let ctx_ptr = self.t();
+                    self.emit_alloca(&format!("{ctx_ptr} = alloca [{nbytes} x i8], align 8"));
+
+                    for (i, n) in caps.iter().enumerate() {
+                        let (an, t) = self.locals.get(n).cloned().unwrap();
+                        let v = self.t();
+                        self.line(&format!("{v} = load {}, ptr {an}", llty(&t)));
+                        let slot = self.t();
+                        self.line(&format!(
+                            "{slot} = getelementptr i8, ptr {ctx_ptr}, i64 {}",
+                            i * 8
+                        ));
+                        if t.is_ptr() || matches!(t, Type::Optional(_)) {
+                            self.line(&format!("store ptr {v}, ptr {slot}"));
+                        } else {
+                            self.line(&format!("store {} {v}, ptr {slot}", llty(&t)));
+                        }
+                    }
+                    for (j, (_, cv)) in seam_vals.iter().enumerate() {
+                        let slot = self.t();
+                        self.line(&format!(
+                            "{slot} = getelementptr i8, ptr {ctx_ptr}, i64 {}",
+                            (caps.len() + j) * 8
+                        ));
+                        self.line(&format!("store ptr {cv}, ptr {slot}"));
+                    }
+                    let lo_slot = self.t();
+                    self.line(&format!(
+                        "{lo_slot} = getelementptr i8, ptr {ctx_ptr}, i64 {}",
+                        (caps.len() + seam_vals.len()) * 8
+                    ));
+                    self.line(&format!("store i64 {lo_v}, ptr {lo_slot}"));
+
+                    self.line(&format!(
+                        "call void @sn_wave_run_tiles(ptr {w}, i64 {ntiles}, ptr @{fname}, ptr {ctx_ptr})"
+                    ));
                     self.line(&format!("call void @sn_wave_join(ptr {w})"));
+
+                    let cap_tys: Vec<(String, Type)> = caps
+                        .iter()
+                        .map(|n| (n.clone(), self.locals.get(n).unwrap().1.clone()))
+                        .collect();
+                    let seam_names: Vec<String> = seam_vals.into_iter().map(|(n, _)| n).collect();
+                    let mut nested = Vec::new();
+                    let buf = {
+                        let (cf, cl, _) = self.cur_loc.unwrap_or((0, 1, 1));
+                        let (child_sub, dbg_att) = self.dbg.sub_gated("<wave_tile>", cf, cl, &fname);
+                        let mut child = Cx {
+                            db: self.db,
+                            buf: String::new(),
+                            allocas: Vec::new(),
+                            tmp: 0,
+                            lbl: 0,
+                            locals: HashMap::new(),
+                            concrete_types: HashMap::new(),
+                            loops: Vec::new(),
+                            loop_locals: std::collections::HashSet::new(),
+                            strings: self.strings,
+                            extra_fns: &mut nested,
+                            current_bp: self.current_bp.clone(),
+                            fn_key: String::new(),
+                            sym_key: self.sym_key.clone(),
+                            child_seq: self.child_seq.clone(),
+                            files: self.files,
+                            cur_loc: None,
+                            cur_sub: child_sub,
+                            dbg: self.dbg,
+                            terminated: false,
+                            cur_block: "entry".into(),
+                            current_fn_ret: Type::Void,
+                            defer_mark: None,
+                            current_nursery: None,
+                            spawn_parent_nursery: None,
+                            active_locks: Vec::new(),
+                            active_nurseries: Vec::new(),
+                            active_regions: Vec::new(),
+                            frozen_depth: 0,
+                            wave_stack: vec!["%wave".to_string()],
+                            contract_entry: Vec::new(),
+                            contract_exit: Vec::new(),
+                        };
+                        if dbg_info_on() {
+                            child.cur_loc = Some((cf, cl, 1));
+                        }
+                        for (i, (n, t)) in cap_tys.iter().enumerate() {
+                            let slot = child.t();
+                            child.line(&format!(
+                                "{slot} = getelementptr i8, ptr %ctx, i64 {}",
+                                i * 8
+                            ));
+                            let an = format!("%v_{n}");
+                            child.emit_alloca(&format!("{an} = alloca {}", llty(t)));
+                            let v = child.t();
+                            child.line(&format!("{v} = load {}, ptr {slot}", llty(t)));
+                            child.line(&format!("store {} {v}, ptr {an}", llty(t)));
+                            child.locals.insert(n.clone(), (an, t.clone()));
+                        }
+                        for (j, sname) in seam_names.iter().enumerate() {
+                            let slot = child.t();
+                            child.line(&format!(
+                                "{slot} = getelementptr i8, ptr %ctx, i64 {}",
+                                (cap_tys.len() + j) * 8
+                            ));
+                            let an = format!("%v_seam_{j}");
+                            child.emit_alloca(&format!("{an} = alloca ptr"));
+                            let v = child.t();
+                            child.line(&format!("{v} = load ptr, ptr {slot}"));
+                            child.line(&format!("store ptr {v}, ptr {an}"));
+                            child.locals.insert(sname.clone(), (an, Type::Ptr));
+                        }
+                        let lo_slot = child.t();
+                        child.line(&format!(
+                            "{lo_slot} = getelementptr i8, ptr %ctx, i64 {}",
+                            (cap_tys.len() + seam_names.len()) * 8
+                        ));
+                        let lo_ld = child.t();
+                        child.line(&format!("{lo_ld} = load i64, ptr {lo_slot}"));
+                        let tid_val = child.t();
+                        child.line(&format!("{tid_val} = add i64 {lo_ld}, %raw_tid"));
+                        let tid_an = format!("%v_{}", tr.var);
+                        child.emit_alloca(&format!("{tid_an} = alloca i64"));
+                        child.line(&format!("store i64 {tid_val}, ptr {tid_an}"));
+                        child.locals.insert(tr.var.clone(), (tid_an, Type::Int));
+
+                        for s in body {
+                            child.stmt(s);
+                        }
+                        if !child.terminated {
+                            child.line("ret void");
+                        }
+                        let mut out = format!(
+                            "define void @{fname}(ptr %wave, ptr %ctx, i64 %raw_tid){dbg_att} {{
+entry:
+"
+                        );
+                        for a in &child.allocas {
+                            out.push_str(&format!("  {a}
+"));
+                        }
+                        out.push_str(&child.buf);
+                        out.push_str("}
+
+");
+                        out
+                    };
+                    self.extra_fns.extend(nested);
+                    self.extra_fns.push(buf);
+                } else {
+                    self.wave_stack.push(w.clone());
+                    for s in body {
+                        self.stmt(s);
+                    }
+                    self.wave_stack.pop();
+                    if !self.terminated {
+                        self.line(&format!("call void @sn_wave_join(ptr {w})"));
+                    }
                 }
             }
             Stmt::Guard { cond, else_body, .. } => {

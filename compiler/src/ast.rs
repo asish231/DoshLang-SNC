@@ -299,6 +299,13 @@ pub enum TypeAst {
 }
 
 #[derive(Clone, Debug)]
+pub struct WaveTileRange {
+    pub var: String,
+    pub lo: Expr,
+    pub hi: Expr,
+}
+
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Expr(Expr),
     Decl {
@@ -438,6 +445,7 @@ pub enum Stmt {
        runs ONCE (single-tile), and the frozen κ is realized by the
        static discipline, not a runtime copy. */
     Wave {
+        tile: Option<WaveTileRange>,
         body: Vec<Stmt>,
         span: Span,
     },

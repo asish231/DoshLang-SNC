@@ -1496,7 +1496,17 @@ impl Checker<'_> {
             //       (ir.rs lowers the J2 batched fold).
             // C3/C4 (the fallback side) live at the merge sites (the
             // E-R1 merge rule in check_call) and the read modes.
-            Stmt::Wave { body, span } => {
+            Stmt::Wave { tile, body, span } => {
+                if let Some(tr) = tile {
+                    let lt = self.check_expr(&tr.lo);
+                    if lt != Type::Int {
+                        self.diag.error(tr.lo.span, "wave tile range start must be int");
+                    }
+                    let ht = self.check_expr(&tr.hi);
+                    if ht != Type::Int {
+                        self.diag.error(tr.hi.span, "wave tile range end must be int");
+                    }
+                }
                 // (0) Structural prohibitions. A wave inside a spawn
                 // family would fold J(W) into module-scope seam cells
                 // from a non-joining thread — concurrent with
@@ -1586,8 +1596,87 @@ impl Checker<'_> {
                 // (5) Check the body as an ordinary scope, with the
                 // wave depth open (read_W/contrib legal; the seam
                 // typing enforced at their check sites).
+                if let Some(tr) = tile {
+                    // Parallel multi-tile wave: outer locals are captured by value
+                    // into the read-only tile ctx struct, so mutating any outer
+                    // local inside the tile body is rejected with E0812.
+                    let outer_names: std::collections::HashSet<String> = self
+                        .scopes
+                        .iter()
+                        .flat_map(|sc| sc.keys().cloned())
+                        .collect();
+                    let mut tile_locals: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    tile_locals.insert(tr.var.clone());
+                    fn check_par_assigns(
+                        stmts: &[Stmt],
+                        outer: &std::collections::HashSet<String>,
+                        inner: &mut std::collections::HashSet<String>,
+                        tid_name: &str,
+                        diag: &mut crate::diag::Diagnostics,
+                    ) {
+                        for st in stmts {
+                            match st {
+                                Stmt::Decl { names, .. } => {
+                                    for nm in names {
+                                        inner.insert(nm.clone());
+                                    }
+                                }
+                                Stmt::Assign { target, span, .. } => {
+                                    if let ExprKind::Ident(name) = &target.kind {
+                                        if name == tid_name {
+                                            diag.error(
+                                                *span,
+                                                format!("E0812: cannot assign to wave tile index '{name}' [E0812]"),
+                                            );
+                                        } else if outer.contains(name) && !inner.contains(name) {
+                                            diag.error(
+                                                *span,
+                                                format!(
+                                                    "E0812: parallel wave tile cannot mutate outer local '{name}' —                                                      outer locals are captured read-only; fold results through a seam cell with contrib() [E0812]"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                Stmt::If { then_body, else_ifs, else_body, .. } => {
+                                    let mut t_in = inner.clone();
+                                    check_par_assigns(then_body, outer, &mut t_in, tid_name, diag);
+                                    for (_, eib) in else_ifs {
+                                        let mut ei_in = inner.clone();
+                                        check_par_assigns(eib, outer, &mut ei_in, tid_name, diag);
+                                    }
+                                    if let Some(eb) = else_body {
+                                        let mut e_in = inner.clone();
+                                        check_par_assigns(eb, outer, &mut e_in, tid_name, diag);
+                                    }
+                                }
+                                Stmt::While { body: wb, .. } => {
+                                    let mut w_in = inner.clone();
+                                    check_par_assigns(wb, outer, &mut w_in, tid_name, diag);
+                                }
+                                Stmt::ForCount { init, step, body: fb, .. } => {
+                                    let mut f_in = inner.clone();
+                                    check_par_assigns(std::slice::from_ref(init.as_ref()), outer, &mut f_in, tid_name, diag);
+                                    check_par_assigns(std::slice::from_ref(step.as_ref()), outer, &mut f_in, tid_name, diag);
+                                    check_par_assigns(fb, outer, &mut f_in, tid_name, diag);
+                                }
+                                Stmt::ForIn { name, body: fb, .. } => {
+                                    let mut f_in = inner.clone();
+                                    f_in.insert(name.clone());
+                                    check_par_assigns(fb, outer, &mut f_in, tid_name, diag);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    check_par_assigns(body, &outer_names, &mut tile_locals, &tr.var, self.diag);
+                }
                 self.wave_depth += 1;
                 self.push();
+                if let Some(tr) = tile {
+                    self.declare(&tr.var, Type::Int, true, *span);
+                }
                 for s in body {
                     self.check_stmt(s);
                 }

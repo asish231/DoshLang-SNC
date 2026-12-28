@@ -789,7 +789,7 @@ pub(super) fn wave_collect_claims_stmt(
     s: &Stmt,
     claims: &mut HashMap<String, Vec<(String, Span)>>,
 ) {
-    if let Stmt::Wave { body, span } = s {
+    if let Stmt::Wave { body, span, .. } = s {
         for c in wave_seam_cells_of(db, body) {
             claims.entry(c).or_default().push((key.to_string(), *span));
         }

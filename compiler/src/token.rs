@@ -16,6 +16,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Dot,
+    DotDot,
     Colon,
     Arrow,
     Plus,

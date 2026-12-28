@@ -81,6 +81,14 @@ void sn_wave_contrib(void *wave, void *cell, int64_t a, int64_t b);
 void sn_wave_join(void *wave);
 void sn_wave_run_tiles(void *wave, int64_t ntiles,
                        void (*tile_fn)(void *, void *, int64_t), void *ctx);
+void *sn_wave_stream_new(int64_t ntiles);
+void sn_wave_emit(void *stream, int64_t tid, int64_t seq, int64_t a, int64_t b);
+void sn_wave_stream_drain(void *stream,
+                          void (*on_rec)(int64_t, int64_t, int64_t, int64_t, void *),
+                          void *out);
+void sn_wave_stream_free(void *stream);
+void sn_wave_tile_range(int64_t tid, int64_t ntiles, int64_t total,
+                        int64_t *out_lo, int64_t *out_hi);
 
 /* LCELL_MAX / LCELL_GSET / LCELL_LWW — mirror of runtime.c's enum */
 enum { T_MAX = 0, T_GSET = 1, T_LWW = 2 };
@@ -401,6 +409,70 @@ static void parallel_tiles_round(void) {
     sn_release(r_max); sn_release(r_gset); sn_release(r_lww);
 }
 
+typedef struct StreamDrainAcc {
+    int64_t count;
+    int64_t prev_sender;
+    int64_t prev_seq;
+    int64_t out_of_order;
+    uint64_t hash;
+} StreamDrainAcc;
+
+static void stream_on_rec(int64_t sender, int64_t seq, int64_t a, int64_t b, void *out) {
+    StreamDrainAcc *acc = (StreamDrainAcc *)out;
+    if (acc->count > 0) {
+        if (sender < acc->prev_sender || (sender == acc->prev_sender && seq < acc->prev_seq)) {
+            acc->out_of_order++;
+        }
+    }
+    acc->prev_sender = sender;
+    acc->prev_seq = seq;
+    acc->count++;
+    acc->hash = acc->hash * 1315423911ULL ^ ((uint64_t)sender * 31ULL + (uint64_t)seq * 17ULL + (uint64_t)a + (uint64_t)b);
+}
+
+typedef struct StreamParCtx {
+    void *stream;
+    int64_t ntiles;
+    int64_t total;
+} StreamParCtx;
+
+static void stream_par_tile(void *wave, void *vctx, int64_t tid) {
+    (void)wave;
+    StreamParCtx *ctx = (StreamParCtx *)vctx;
+    int64_t lo = 0, hi = 0;
+    sn_wave_tile_range(tid, ctx->ntiles, ctx->total, &lo, &hi);
+    for (int64_t idx = lo; idx < hi; idx++) {
+        sn_wave_emit(ctx->stream, tid, idx - lo, idx * 3, idx ^ 0x55);
+    }
+}
+
+static void stream_kway_round(void) {
+    const int64_t NTILES = 8;
+    const int64_t TOTAL = 1003; /* non-divisible to test remainder partition */
+    void *st = sn_wave_stream_new(NTILES);
+    StreamParCtx ctx = { st, NTILES, TOTAL };
+    void *w = sn_wave_new(0);
+    sn_wave_run_tiles(w, NTILES, stream_par_tile, &ctx);
+    sn_wave_join(w);
+
+    StreamDrainAcc acc1 = { 0, -1, -1, 0, 1469598103934665603ULL };
+    sn_wave_stream_drain(st, stream_on_rec, &acc1);
+    sn_wave_stream_free(st);
+
+    /* Sequential reference */
+    StreamDrainAcc ref = { 0, -1, -1, 0, 1469598103934665603ULL };
+    for (int64_t t = 0; t < NTILES; t++) {
+        int64_t lo = 0, hi = 0;
+        sn_wave_tile_range(t, NTILES, TOTAL, &lo, &hi);
+        for (int64_t idx = lo; idx < hi; idx++) {
+            stream_on_rec(t, idx - lo, idx * 3, idx ^ 0x55, &ref);
+        }
+    }
+    ck(acc1.count, TOTAL, "stream k-way: total emitted records == TOTAL");
+    ck(acc1.out_of_order, 0, "stream k-way: strictly ordered by (sender, seq)");
+    ck((int64_t)acc1.hash, (int64_t)ref.hash, "stream k-way: bit-identical hash vs sequential");
+}
+
 int main(void) {
     sn_rt_init(0, NULL);
 
@@ -430,6 +502,7 @@ int main(void) {
        "backstop: an out-of-range slot dies [E-R1]");
 
     parallel_tiles_round();
+    stream_kway_round();
 
     if (g_fail == 0) {
         printf("PASS: test_wave (capture/staging/join round trip, staging "

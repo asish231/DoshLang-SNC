@@ -778,6 +778,11 @@ declare void @sn_wave_capture(ptr, i64, ptr)
 declare i64 @sn_wave_read_w(ptr, ptr)
 declare void @sn_wave_contrib(ptr, ptr, i64, i64)
 declare void @sn_wave_join(ptr)
+declare void @sn_wave_run_tiles(ptr, i64, ptr, ptr)
+declare ptr @sn_wave_stream_new(i64)
+declare void @sn_wave_emit(ptr, i64, i64, i64, i64)
+declare void @sn_wave_stream_drain(ptr, ptr, ptr)
+declare void @sn_wave_stream_free(ptr)
 ; SWARM RABBIT HOLE — Wave 14 (Impl-S, Cohort Delta): the SFC
 ; layouts — A2's space-filling-geometry decision table executable
 ; (morton list = tensor iteration; hilbert map = range queries).

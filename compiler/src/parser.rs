@@ -991,8 +991,20 @@ impl Parser {
             // analysis shape).
             TokenKind::Wave => {
                 let span = self.bump().span;
+                let tile = if self.eat_if(TokenKind::LParen) {
+                    let var = self.expect_ident()?;
+                    self.eat(TokenKind::In)?;
+                    let lo = self.parse_expr()?;
+                    self.eat(TokenKind::DotDot)?;
+                    let hi = self.parse_expr()?;
+                    self.eat(TokenKind::RParen)?;
+                    Some(WaveTileRange { var, lo, hi })
+                } else {
+                    None
+                };
                 let body = self.parse_block()?;
                 Ok(Stmt::Wave {
+                    tile,
                     span: span.merge(self.prev_span()),
                     body,
                 })

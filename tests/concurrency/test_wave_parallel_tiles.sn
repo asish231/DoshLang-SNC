@@ -1,0 +1,68 @@
+// Wave Slice-2 regression test: parallel multi-tile `wave (tid in lo..hi) { ... }`
+// verifies:
+//   1. `wave (tid in 0..16)` executes across worker threads and folds MAX, GSET, LWW identically
+//   2. outer local variables (`per_tile`, `offset`) are captured read-only into tile ctx
+//   3. frozen-kappa `read_W` observes pre-wave state inside every parallel tile
+//   4. non-zero `lo..hi` range (`wave (tid in 10..18)`) computes exact `tid = lo + raw_tid`
+
+ptr wmax = lcell_new(0)
+ptr wgset = lcell_new(1)
+ptr wlww = lcell_new(2)
+
+fn main() -> int {
+    lcell_inflate(wmax, 50, 0)
+    lcell_inflate(wgset, 7, 0)
+    lcell_inflate(wlww, 50, 0)
+
+    int per_tile = 100
+    int offset = 1000
+
+    wave (tid in 0..16) {
+        int snap = read_W(wmax)
+        int base = tid * per_tile
+        int i = 0
+        while (i < per_tile) {
+            int v = base + i
+            contrib(wmax, snap + v, 0)
+            contrib(wgset, offset + v, 0)
+            contrib(wlww, 200 + v, v % 17)
+            i = i + 1
+        }
+    }
+
+    int got_max = read_J(wmax)
+    int got_gset_len = lcell_len(wgset)
+    int got_lww = read_J(wlww)
+
+    // Non-zero lower bound range `10..18` (8 tiles: tid = 10..17)
+    wave (tid in 10..18) {
+        contrib(wmax, tid * 1000, 0)
+        contrib(wgset, 90000 + tid, 0)
+    }
+
+    int got_max2 = read_J(wmax)
+    int got_gset_len2 = lcell_len(wgset)
+
+    if (got_max != 1649) {
+        print("FAIL max1=" + cast(got_max, str))
+        return 1
+    }
+    if (got_gset_len != 1601) {
+        print("FAIL gset1=" + cast(got_gset_len, str))
+        return 1
+    }
+    if (got_lww != 1797) {
+        print("FAIL lww=" + cast(got_lww, str))
+        return 1
+    }
+    if (got_max2 != 17000) {
+        print("FAIL max2=" + cast(got_max2, str))
+        return 1
+    }
+    if (got_gset_len2 != 1609) {
+        print("FAIL gset2=" + cast(got_gset_len2, str))
+        return 1
+    }
+    print("PASS: wave (tid in lo..hi) parallel multi-tile fold deterministic")
+    return 0
+}

@@ -3317,6 +3317,173 @@ void sn_wave_join(void *wave) {
 }
 
 /* --------------------------------------------------------------------- */
+/*  Wave Slice-2: (sender, seq) Deterministic K-Way Ordered Stream Merge */
+/*  + DBM Range-Partition Helper                                         */
+/* --------------------------------------------------------------------- */
+typedef struct SnWaveRecord {
+    int64_t sender;
+    int64_t seq;
+    int64_t a;
+    int64_t b;
+} SnWaveRecord;
+
+typedef struct SnWaveTileStream {
+    SnWaveRecord *buf;
+    int64_t len;
+    int64_t cap;
+} SnWaveTileStream;
+
+#define SN_WAVE_STREAM_INLINE_TILES 16
+
+typedef struct SnWaveStream {
+    int64_t ntiles;
+    SnWaveTileStream *tiles;
+    SnWaveTileStream inline_tiles[SN_WAVE_STREAM_INLINE_TILES];
+} SnWaveStream;
+
+void *sn_wave_stream_new(int64_t ntiles) {
+    if (ntiles < 0) ntiles = 0;
+    SnWaveStream *st = (SnWaveStream *)xmalloc(sizeof(SnWaveStream));
+    st->ntiles = ntiles;
+    if (ntiles <= SN_WAVE_STREAM_INLINE_TILES) {
+        st->tiles = st->inline_tiles;
+        if (ntiles > 0) memset(st->inline_tiles, 0, sizeof(SnWaveTileStream) * (size_t)ntiles);
+    } else {
+        st->tiles = (SnWaveTileStream *)calloc((size_t)ntiles, sizeof(SnWaveTileStream));
+        if (!st->tiles) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    return st;
+}
+
+void sn_wave_emit(void *stream, int64_t tid, int64_t seq, int64_t a, int64_t b) {
+    SnWaveStream *st = (SnWaveStream *)stream;
+    if (!st || tid < 0 || tid >= st->ntiles) {
+        fprintf(stderr, "runtime error: sn_wave_emit invalid tile %lld [E-R1]\n", (long long)tid);
+        exit(1);
+    }
+    SnWaveTileStream *ts = &st->tiles[tid];
+    if (ts->len == ts->cap) {
+        int64_t ncap = ts->cap == 0 ? 64 : ts->cap * 2;
+        SnWaveRecord *nb = (SnWaveRecord *)realloc(ts->buf, sizeof(SnWaveRecord) * (size_t)ncap);
+        if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+        ts->buf = nb;
+        ts->cap = ncap;
+    }
+    SnWaveRecord *r = &ts->buf[ts->len++];
+    r->sender = tid;
+    r->seq = seq;
+    r->a = a;
+    r->b = b;
+}
+
+static int wave_rec_lt(const SnWaveRecord *x, const SnWaveRecord *y) {
+    if (x->sender != y->sender) return x->sender < y->sender;
+    return x->seq < y->seq;
+}
+
+static int wave_rec_cmp_qsort(const void *pa, const void *pb) {
+    const SnWaveRecord *x = (const SnWaveRecord *)pa;
+    const SnWaveRecord *y = (const SnWaveRecord *)pb;
+    if (x->sender != y->sender) return x->sender < y->sender ? -1 : 1;
+    if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
+    return 0;
+}
+
+typedef struct WaveHeapNode {
+    int64_t tile;
+    int64_t cursor;
+} WaveHeapNode;
+
+static void wave_heap_sift_down(WaveHeapNode *h, int64_t n, int64_t i, SnWaveStream *st) {
+    for (;;) {
+        int64_t l = 2 * i + 1, r = 2 * i + 2, best = i;
+        if (l < n && wave_rec_lt(&st->tiles[h[l].tile].buf[h[l].cursor],
+                                 &st->tiles[h[best].tile].buf[h[best].cursor])) {
+            best = l;
+        }
+        if (r < n && wave_rec_lt(&st->tiles[h[r].tile].buf[h[r].cursor],
+                                 &st->tiles[h[best].tile].buf[h[best].cursor])) {
+            best = r;
+        }
+        if (best == i) break;
+        WaveHeapNode tmp = h[i]; h[i] = h[best]; h[best] = tmp;
+        i = best;
+    }
+}
+
+void sn_wave_stream_drain(void *stream,
+                          void (*on_rec)(int64_t, int64_t, int64_t, int64_t, void *),
+                          void *out) {
+    SnWaveStream *st = (SnWaveStream *)stream;
+    if (!st || !on_rec || st->ntiles <= 0) return;
+
+    WaveHeapNode inline_heap[SN_WAVE_STREAM_INLINE_TILES];
+    WaveHeapNode *heap = (st->ntiles <= SN_WAVE_STREAM_INLINE_TILES)
+        ? inline_heap
+        : (WaveHeapNode *)xmalloc(sizeof(WaveHeapNode) * (size_t)st->ntiles);
+    int64_t hlen = 0;
+
+    for (int64_t t = 0; t < st->ntiles; t++) {
+        SnWaveTileStream *ts = &st->tiles[t];
+        if (ts->len <= 0) continue;
+        /* Verify per-tile monotonic seq; sort only if out-of-order */
+        int sorted = 1;
+        for (int64_t i = 1; i < ts->len; i++) {
+            if (wave_rec_lt(&ts->buf[i], &ts->buf[i - 1])) { sorted = 0; break; }
+        }
+        if (!sorted) qsort(ts->buf, (size_t)ts->len, sizeof(SnWaveRecord), wave_rec_cmp_qsort);
+        heap[hlen].tile = t;
+        heap[hlen].cursor = 0;
+        hlen++;
+    }
+    for (int64_t i = hlen / 2 - 1; i >= 0; i--) {
+        wave_heap_sift_down(heap, hlen, i, st);
+    }
+    while (hlen > 0) {
+        WaveHeapNode top = heap[0];
+        SnWaveRecord *rec = &st->tiles[top.tile].buf[top.cursor];
+        on_rec(rec->sender, rec->seq, rec->a, rec->b, out);
+        top.cursor++;
+        if (top.cursor < st->tiles[top.tile].len) {
+            heap[0] = top;
+            wave_heap_sift_down(heap, hlen, 0, st);
+        } else {
+            hlen--;
+            if (hlen > 0) {
+                heap[0] = heap[hlen];
+                wave_heap_sift_down(heap, hlen, 0, st);
+            }
+        }
+    }
+    if (heap != inline_heap) free(heap);
+}
+
+void sn_wave_stream_free(void *stream) {
+    SnWaveStream *st = (SnWaveStream *)stream;
+    if (!st) return;
+    for (int64_t t = 0; t < st->ntiles; t++) {
+        free(st->tiles[t].buf);
+    }
+    if (st->tiles != st->inline_tiles) free(st->tiles);
+    free(st);
+}
+
+void sn_wave_tile_range(int64_t tid, int64_t ntiles, int64_t total,
+                        int64_t *out_lo, int64_t *out_hi) {
+    if (ntiles <= 0 || total <= 0 || tid < 0 || tid >= ntiles) {
+        if (out_lo) *out_lo = 0;
+        if (out_hi) *out_hi = 0;
+        return;
+    }
+    int64_t base = total / ntiles;
+    int64_t rem = total % ntiles;
+    int64_t lo = tid * base + (tid < rem ? tid : rem);
+    int64_t hi = lo + base + (tid < rem ? 1 : 0);
+    if (out_lo) *out_lo = lo;
+    if (out_hi) *out_hi = hi;
+}
+
+/* --------------------------------------------------------------------- */
 /*  SnMorton / SnHilbert — the SFC layouts (SWARM RABBIT HOLE, Wave 14,    */
 /*  Impl-S, Cohort Delta; A2 §2.4's space-filling-geometry decision       */
 /*  table, made executable).                                             */

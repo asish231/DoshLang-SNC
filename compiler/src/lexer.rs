@@ -83,7 +83,12 @@ impl<'a> Lexer<'a> {
             }
             b'.' => {
                 self.pos += 1;
-                Ok(self.mk(TokenKind::Dot, start, self.pos, "."))
+                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+                    self.pos += 1;
+                    Ok(self.mk(TokenKind::DotDot, start, self.pos, ".."))
+                } else {
+                    Ok(self.mk(TokenKind::Dot, start, self.pos, "."))
+                }
             }
             b':' => {
                 self.pos += 1;
