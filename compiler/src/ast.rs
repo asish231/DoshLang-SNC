@@ -81,6 +81,8 @@ pub struct FnItem {
     pub symbol_name: Option<String>,
     /// TOLL static cost & allocation budget (`@budget(...)` / `@noalloc`).
     pub budget: Option<TollBudget>,
+    /// WARRANT static origin, taint, secrecy, sink & grant policy (`E0901-E0904`).
+    pub warrant: Option<WarrantSpec>,
     pub span: Span,
 }
 
@@ -90,6 +92,18 @@ pub struct FnItem {
 pub struct TollBudget {
     pub max_ops: Option<u64>,
     pub max_allocs: Option<u64>,
+}
+
+/// WARRANT security annotations attached to a function (`@origin`, `@taint`,
+/// `@secret`, `@sink`, `@sanitize`, `@declassify`, `@grant`, `@sandbox`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WarrantSpec {
+    pub return_origin: Option<String>,
+    pub param_origins: std::collections::BTreeMap<String, String>,
+    pub sink_kind: Option<String>,
+    pub is_sanitize: bool,
+    pub is_declassify: bool,
+    pub grants: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]

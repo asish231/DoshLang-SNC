@@ -310,14 +310,39 @@ static REGISTRY: &[ECode] = &[
         "TOLL no-variant-fits: none of the candidate implementation variants satisfy the declared static op and allocation budget.",
         "Add a lower-cost/zero-alloc variant or relax the @budget constraint at the dispatch site.",
     ),
+    emitted(
+        "E0901",
+        CodeKind::Error,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT origin flow violation: untrusted/tainted data (user, net, file, env) reaches an integrity sink (exec or @sink) without passing through a @sanitize/@endorse boundary.",
+        "Validate and pass the untrusted value through a @sanitize function before sending it to the sink.",
+    ),
+    emitted(
+        "E0902",
+        CodeKind::Error,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT exfiltration violation: a secret/confidential value flows to an external sink (print, http_*, tcp_write, file_write, exec, or @sink) without passing through @declassify.",
+        "Redact, hash, or explicitly pass the value through a @declassify function before outputting or transmitting it.",
+    ),
+    emitted(
+        "E0903",
+        CodeKind::Error,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT grant violation: a function (directly or transitively through callees) invokes a privileged capability (net, fs, exec, env, ffi) not permitted by its @grant(...) or @sandbox policy.",
+        "Remove the privileged call or add the required capability to the function's @grant(...) annotation.",
+    ),
+    emitted(
+        "E0904",
+        CodeKind::Warning,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT implicit-flow advisory: control flow conditioned on a secret value influences a public variable assignment or external sink.",
+        "Use constant-time/secret-preserving selection or explicitly @declassify the branch predicate.",
+    ),
     // ---- allocated by the ruling, NOT emitted by this compiler ------------
     allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
     allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
     allocated("E0750", "E07xx — verified fn + proof obligations", "Merge gate: green-tests-required (planned)."),
-    allocated("E0901", "E09xx — origins & security (WARRANT)", "Origin flow violation (planned)."),
-    allocated("E0902", "E09xx — origins & security (WARRANT)", "Exfiltration (planned)."),
-    allocated("E0903", "E09xx — origins & security (WARRANT)", "Grant violation (planned)."),
-    allocated("E0904", "E09xx — origins & security (WARRANT)", "Implicit-flow advisory (planned; P2 also cites it for ungradeable queries)."),
+
 
     allocated("E1101", "E11xx — gates (FFI Belt)", "Ungated FFI call site (planned)."),
     allocated("E1102", "E11xx — gates (FFI Belt)", "Stale manifest entry (planned)."),

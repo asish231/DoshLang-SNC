@@ -11,6 +11,7 @@ pub mod cert;
 pub mod dbm;
 pub mod octagon;
 pub mod toll;
+pub mod warrant;
 pub mod diag;
 pub mod ecodes;
 pub mod lexer;

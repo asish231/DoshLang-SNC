@@ -37,7 +37,7 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Use => Ok(Item::Use(self.parse_use()?)),
             TokenKind::At => {
-                let (exp, sym, budget) = self.parse_fn_attrs()?;
+                let (exp, sym, budget, warrant) = self.parse_fn_attrs()?;
                 let mut f = self.parse_fn()?;
                 f.export_name = exp.map(|s| if s.is_empty() { f.name.clone() } else { s });
                 if sym.is_some() {
@@ -45,6 +45,9 @@ impl Parser {
                 }
                 if budget.is_some() {
                     f.budget = budget;
+                }
+                if warrant.is_some() {
+                    f.warrant = warrant;
                 }
                 Ok(Item::Fn(f))
             }
@@ -80,10 +83,11 @@ impl Parser {
         })
     }
 
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
+        let mut warrant: Option<WarrantSpec> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -161,10 +165,125 @@ impl Parser {
                         return Err("@budget(...) requires at least one limit (e.g. ops = 100, alloc = 0)".to_string());
                     }
                 }
+                "origin" => {
+                    self.eat(TokenKind::LParen)?;
+                    let first = match &self.peek().kind {
+                        TokenKind::String => {
+                            let tok = self.bump();
+                            tok.text.trim_matches('"').to_string()
+                        }
+                        _ => return Err("@origin(...) expects a string literal".to_string()),
+                    };
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    if self.eat_if(TokenKind::Comma) {
+                        let tag = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@origin(\"param\", \"tag\") expects a string tag".to_string()),
+                        };
+                        w.param_origins.insert(first, tag);
+                    } else {
+                        w.return_origin = Some(first);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "taint" => {
+                    self.eat(TokenKind::LParen)?;
+                    let param = match &self.peek().kind {
+                        TokenKind::String => {
+                            let tok = self.bump();
+                            tok.text.trim_matches('"').to_string()
+                        }
+                        _ => self.expect_ident()?,
+                    };
+                    let tag = if self.eat_if(TokenKind::Comma) {
+                        match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@taint(param, \"origin\") expects a string origin tag".to_string()),
+                        }
+                    } else {
+                        "user".to_string()
+                    };
+                    self.eat(TokenKind::RParen)?;
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.param_origins.insert(param, tag);
+                }
+                "secret" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            let pname = match &self.peek().kind {
+                                TokenKind::String => {
+                                    let tok = self.bump();
+                                    tok.text.trim_matches('"').to_string()
+                                }
+                                _ => self.expect_ident()?,
+                            };
+                            w.param_origins.insert(pname, "secret".to_string());
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    } else {
+                        w.return_origin = Some("secret".to_string());
+                    }
+                }
+                "sink" => {
+                    self.eat(TokenKind::LParen)?;
+                    let kind = match &self.peek().kind {
+                        TokenKind::String => {
+                            let tok = self.bump();
+                            tok.text.trim_matches('"').to_string()
+                        }
+                        _ => return Err("@sink(\"kind\") expects a string literal".to_string()),
+                    };
+                    self.eat(TokenKind::RParen)?;
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.sink_kind = Some(kind);
+                }
+                "sanitize" | "endorse" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.is_sanitize = true;
+                }
+                "declassify" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.is_declassify = true;
+                }
+                "sandbox" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.grants = Some(Vec::new());
+                }
+                "grant" => {
+                    self.eat(TokenKind::LParen)?;
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    let list = w.grants.get_or_insert_with(Vec::new);
+                    while !self.at(TokenKind::RParen) {
+                        let cap = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@grant(...) expects string capability names".to_string()),
+                        };
+                        if cap != "none" {
+                            list.push(cap);
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget))
+        Ok((export_name, symbol_name, budget, warrant))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -208,6 +327,7 @@ impl Parser {
             export_name: None,
             symbol_name: None,
             budget: None,
+            warrant: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -306,6 +426,7 @@ impl Parser {
             export_name: None,
             symbol_name: None,
             budget: None,
+            warrant: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -549,7 +670,7 @@ impl Parser {
                 });
                 continue;
             }
-            let (exp, sym, budget) = self.parse_fn_attrs()?;
+            let (exp, sym, budget, warrant) = self.parse_fn_attrs()?;
             let mut f = self.parse_extern_fn()?;
             f.export_name = exp;
             if sym.is_some() {
@@ -557,6 +678,9 @@ impl Parser {
             }
             if budget.is_some() {
                 f.budget = budget;
+            }
+            if warrant.is_some() {
+                f.warrant = warrant;
             }
             funcs.push(f);
         }
