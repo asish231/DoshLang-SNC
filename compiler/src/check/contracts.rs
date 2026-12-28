@@ -866,7 +866,7 @@ impl SiteSolver {
     /// degrades unless the dividend's non-negativity is itself a
     /// fact, which the DBM cannot combine here — the octagon/QF-PA
     /// rungs).
-    pub(crate) fn axiom_mod_edges(&mut self, mod_name: &str, modulus_form: &NormForm) -> bool {
+    pub(crate) fn axiom_mod_edges(&mut self, mod_name: &str, dividend_form: &NormForm, modulus_form: &NormForm) -> bool {
         let r = self.vert(mod_name);
         if modulus_form.opaque {
             return false;
@@ -884,6 +884,15 @@ impl SiteSolver {
                         self.seed_ub(r, hi - 1, EdgeKind::Axiom);
                         self.seed_lb(r, 1 - hi, EdgeKind::Axiom);
                     }
+                    // T2: non-negative dividend sign axiom: a >= 0 && m >= 1 => a % m >= 0
+                    let div_nonneg = !dividend_form.opaque && (
+                        (dividend_form.terms.is_empty() && dividend_form.konst >= 0) ||
+                        (dividend_form.terms.len() == 1 && dividend_form.terms[0].1 == 1 && dividend_form.konst >= 0
+                            && self.ctx_lb(&dividend_form.terms[0].0).map(|l| l >= 0).unwrap_or(false))
+                    );
+                    if div_nonneg {
+                        self.seed_lb(r, 0, EdgeKind::Axiom);
+                    }
                     true
                 } else {
                     false
@@ -896,6 +905,15 @@ impl SiteSolver {
                 if k >= 1 {
                     self.seed_ub(r, k - 1, EdgeKind::Axiom);
                     self.seed_lb(r, 1 - k, EdgeKind::Axiom);
+                    // T2: non-negative dividend sign axiom: a >= 0 && k >= 1 => a % k >= 0
+                    let div_nonneg = !dividend_form.opaque && (
+                        (dividend_form.terms.is_empty() && dividend_form.konst >= 0) ||
+                        (dividend_form.terms.len() == 1 && dividend_form.terms[0].1 == 1 && dividend_form.konst >= 0
+                            && self.ctx_lb(&dividend_form.terms[0].0).map(|l| l >= 0).unwrap_or(false))
+                    );
+                    if div_nonneg {
+                        self.seed_lb(r, 0, EdgeKind::Axiom);
+                    }
                     true
                 } else {
                     false
@@ -1017,7 +1035,7 @@ impl SiteSolver {
                     // the mod vertex: keyed by the term's canonical
                     // text (stable across the atoms of one site)
                     let name = format!("mod:{}", contract_atom_text(e));
-                    let applied = self.axiom_mod_edges(&name, &m);
+                    let applied = self.axiom_mod_edges(&name, &l, &m);
                     if applied {
                         NormForm::vert(&name, 1)
                     } else {
@@ -1029,10 +1047,14 @@ impl SiteSolver {
                     }
                 }
                 BinOp::Div => {
-                    // div-by-literal is Tier L (Presburger) but the
-                    // slice-1 engine derives no facts for a quotient
-                    // term — degrade (the QF-PA solver rung is later)
-                    let _ = (lhs, rhs);
+                    // T3: constant integer division fold (checked_div avoids i64::MIN / -1 overflow)
+                    let l = self.resolve(lhs);
+                    let r = self.resolve(rhs);
+                    if !l.opaque && l.terms.is_empty() && !r.opaque && r.terms.is_empty() && r.konst != 0 {
+                        if let Some(q) = l.konst.checked_div(r.konst) {
+                            return NormForm::konst(q);
+                        }
+                    }
                     NormForm::opaque()
                 }
                 _ => NormForm::opaque(),

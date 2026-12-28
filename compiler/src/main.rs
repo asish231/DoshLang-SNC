@@ -62,6 +62,9 @@ struct Cli {
     /// fast path (the kernel rides the check pass).
     #[arg(long)]
     certify: bool,
+    /// P5: fail with E0712 if any previously discharged obligation in sn.proof.toml regresses
+    #[arg(long)]
+    ratchet: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -339,6 +342,7 @@ fn main() -> ExitCode {
                 wasm_initial_memory: cli.initial_memory,
                 debug_info: cli.debug_info,
                 certify: cli.certify,
+            ratchet: cli.ratchet,
             })
         }
     }
@@ -523,6 +527,7 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
                 wasm_initial_memory: None,
                 debug_info: false,
                 certify: false,
+                ratchet: false,
             };
             match compile(&opts) {
                 Ok(res) => {

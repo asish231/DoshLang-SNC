@@ -512,3 +512,118 @@ fn rig_m1_gross_lie_is_caught_at_least_three_times() {
         );
     }
 }
+
+
+#[cfg(not(any(feature = "planted-m1", feature = "planted-m3")))]
+fn p3p6_tmp_dir(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("sn_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[cfg(not(any(feature = "planted-m1", feature = "planted-m3")))]
+#[test]
+fn p3_cached_cert_hit_and_recheck() {
+    let dir = p3p6_tmp_dir("p3_cache");
+    let src = dir.join("p3.sn");
+    std::fs::write(
+        &src,
+        "fn clamp_pos(int x) -> int
+    requires(x >= 0)
+    ensures(result >= 0) {
+    return x
+}
+fn main() -> int {
+    return clamp_pos(5)
+}
+",
+    )
+    .unwrap();
+    let (rc1, _, err1) = run_snc(&[src.to_str().unwrap(), "--certify", "-o", "p3_1.bin"], &dir);
+    assert_eq!(rc1, 0, "first --certify failed: {err1}");
+    let (rc2, _, err2) = run_snc(&[src.to_str().unwrap(), "--certify", "-o", "p3_2.bin"], &dir);
+    assert_eq!(rc2, 0, "second (cached) --certify failed: {err2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(any(feature = "planted-m1", feature = "planted-m3")))]
+#[test]
+fn p5_ratchet_fires_e0712_on_regression() {
+    let dir = p3p6_tmp_dir("p5_ratchet");
+    let src = dir.join("ratchet.sn");
+    // Baseline: discharged ensures(result >= 0)
+    std::fs::write(
+        &src,
+        "fn keep_pos(int x) -> int
+    requires(x >= 0)
+    ensures(result >= 0) {
+    return x
+}
+fn main() -> int {
+    return keep_pos(7)
+}
+",
+    )
+    .unwrap();
+    let (rc1, _, err1) = run_snc(&[src.to_str().unwrap(), "--certify", "--ratchet", "-o", "r1.bin"], &dir);
+    assert_eq!(rc1, 0, "baseline --ratchet failed: {err1}");
+
+    // Same source: ratchet stays green
+    let (rc2, _, err2) = run_snc(&[src.to_str().unwrap(), "--certify", "--ratchet", "-o", "r2.bin"], &dir);
+    assert_eq!(rc2, 0, "unchanged --ratchet failed: {err2}");
+
+    // Drop the ensures obligation -> E0712!
+    std::fs::write(
+        &src,
+        "fn keep_pos(int x) -> int
+    requires(x >= 0) {
+    return x
+}
+fn main() -> int {
+    return keep_pos(7)
+}
+",
+    )
+    .unwrap();
+    let (rc3, _, err3) = run_snc(&[src.to_str().unwrap(), "--certify", "--ratchet", "-o", "r3.bin"], &dir);
+    assert_ne!(rc3, 0, "dropping a discharged obligation must fail under --ratchet");
+    assert!(
+        err3.contains("E0712"),
+        "expected E0712 on dropped obligation, got: {err3}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(any(feature = "planted-m1", feature = "planted-m3")))]
+#[test]
+fn p6_t2_mod_nonneg_and_t3_div_fold_certify() {
+    let dir = p3p6_tmp_dir("p6_t2_t3");
+    let src = dir.join("t2t3.sn");
+    std::fs::write(
+        &src,
+        "fn mod_nonneg(int x) -> int
+    requires(x >= 0)
+    ensures(result >= 0)
+    ensures(result < 7) {
+    return x % 7
+}
+fn div_const() -> int
+    ensures(result == 25) {
+    return 100 / 4
+}
+fn main() -> int {
+    return mod_nonneg(10) + div_const()
+}
+",
+    )
+    .unwrap();
+    let (rc, _, err) = run_snc(&[src.to_str().unwrap(), "--certify", "-o", "t2t3.bin"], &dir);
+    assert_eq!(rc, 0, "T2 mod nonneg + T3 div fold must certify: {err}");
+    let store = std::fs::read_to_string(dir.join("sn.proof.toml")).unwrap();
+    assert!(
+        store.contains("result >= 0") && store.contains("result == 25"),
+        "expected both T2 mod_nonneg and T3 div_const obligations discharged in sn.proof.toml:\n{store}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

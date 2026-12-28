@@ -546,6 +546,8 @@ fn prune(dir: &Path) {
         ("deps", KEEP_DEPS, Vec::new()),
         ("probe", KEEP_PROBE, Vec::new()),
         ("mo", KEEP_MO, Vec::new()),
+        ("pcert", 512, Vec::new()),
+        ("pdag", 128, Vec::new()),
     ];
     for e in entries.flatten() {
         let p = e.path();
@@ -605,6 +607,64 @@ fn prune(dir: &Path) {
             let _ = std::fs::remove_file(&p);
         }
     }
+}
+
+
+// ---------------------------------------------------------------------
+// P3: Content-addressed proof certificate (.pcert) & obligation DAG (.pdag)
+// ---------------------------------------------------------------------
+
+pub const PROOF_CACHE_SCHEMA: &str = "pcert-v1";
+
+pub fn proof_cache_key(oid: &str, site_sig: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(PROOF_CACHE_SCHEMA.as_bytes());
+    h.update(b"\0");
+    h.update(oid.as_bytes());
+    h.update(b"\0");
+    h.update(site_sig.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+}
+
+pub fn proof_get(key: &str) -> Option<String> {
+    if !cache_enabled() {
+        return None;
+    }
+    let dir = cache_dir();
+    let p = dir.join(format!("{key}.pcert"));
+    std::fs::read_to_string(p).ok()
+}
+
+pub fn proof_put(key: &str, payload: &str) {
+    if !cache_enabled() {
+        return;
+    }
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join(format!("{key}.pcert"));
+    write_atomic(&p, payload.as_bytes());
+    prune(&dir);
+}
+
+pub fn dag_get(program_key: &str) -> Option<String> {
+    if !cache_enabled() {
+        return None;
+    }
+    let dir = cache_dir();
+    let p = dir.join(format!("{program_key}.pdag"));
+    std::fs::read_to_string(p).ok()
+}
+
+pub fn dag_put(program_key: &str, payload: &str) {
+    if !cache_enabled() {
+        return;
+    }
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join(format!("{program_key}.pdag"));
+    write_atomic(&p, payload.as_bytes());
+    prune(&dir);
 }
 
 #[cfg(test)]

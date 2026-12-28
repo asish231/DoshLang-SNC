@@ -49,6 +49,8 @@ pub struct CompileOptions {
     /// The proof store always writes (default builds too — a rendered
     /// artifact, not a gate); `--certify` only controls refusal.
     pub certify: bool,
+    /// P5: monotonic proof ratchet — fail with E0712 if any previously discharged obligation in sn.proof.toml regresses.
+    pub ratchet: bool,
 }
 
 pub struct CompileResult {
@@ -464,7 +466,7 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // from a real lower). P2 (CERT-KERNEL, ruling B7): --certify skips it
     // too — the kernel rides the check pass, so a warm build must never
     // serve the .deps fast path around it (the --coverage precedent).
-    let pre = if opts.coverage || opts.certify {
+    let pre = if opts.coverage || opts.certify || opts.ratchet {
         None
     } else {
         Some(cache::pre_fingerprint(
@@ -543,6 +545,30 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // diag error path → the build exits FAILURE(1). Warm .deps builds
     // skip check → the store is not regenerated (stale-by-design,
     // same-source-identical); --certify never takes that path.
+    // P5 (--ratchet): snapshot any existing baseline proof store BEFORE overwriting it.
+    let ratchet_baseline = if opts.ratchet {
+        let sp = crate::proof_corpus::store_path(&opts.input);
+        if sp.is_file() {
+            match std::fs::read_to_string(&sp).and_then(|txt| {
+                crate::cert::parse_store(&txt)
+                    .map(|(_, recs)| recs)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }) {
+                Ok(recs) => Some(recs),
+                Err(e) => {
+                    diag.error(
+                        crate::span::Span::dummy(),
+                        format!("E0712: could not read baseline proof store {}: {e} [E0712]", sp.display()),
+                    );
+                    return Err(diag.render(&files));
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Err(e) = crate::proof_corpus::write_store(
         &opts.input,
         &db.certificates,
@@ -555,8 +581,16 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     }
     if opts.certify {
         if let Err(events) =
-            crate::cert::check_all(&programs, &db, &db.certificates, db.verdict_count)
+            crate::cert::check_all_cached(&programs, &db, &db.certificates, db.verdict_count)
         {
+            for ev in &events {
+                diag.error(crate::span::Span::dummy(), ev.message.clone());
+            }
+            return Err(diag.render(&files));
+        }
+    }
+    if let Some(baseline) = ratchet_baseline {
+        if let Err(events) = crate::cert::check_ratchet(&baseline, &db.certificates) {
             for ev in &events {
                 diag.error(crate::span::Span::dummy(), ev.message.clone());
             }
