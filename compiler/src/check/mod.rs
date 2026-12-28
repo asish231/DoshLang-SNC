@@ -1183,6 +1183,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     crate::warrant::verify_programs(programs, diag);
     crate::ffi_belt::verify_programs_default(programs, diag);
     crate::proof_ledger::verify_programs_default(programs, &db, diag);
+    crate::data_ledger::verify_programs_default(programs, diag);
     // P2 (CERT-KERNEL, ARCH v3 ruling B2): the emitter's post-pass
     // sync point — every Discharged/Refuted verdict must have
     // produced exactly one certificate. This is the count

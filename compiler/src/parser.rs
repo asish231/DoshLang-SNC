@@ -38,6 +38,16 @@ impl Parser {
             TokenKind::Use => Ok(Item::Use(self.parse_use()?)),
             TokenKind::At => {
                 let attrs = self.parse_fn_attrs()?;
+                if self.at(TokenKind::Record) {
+                    let mut r = self.parse_record()?;
+                    r.epoch = attrs.8;
+                    return Ok(Item::Record(r));
+                }
+                if self.at(TokenKind::PackedKw) && !matches!(self.peek_n(1), TokenKind::EnumKw) {
+                    let mut r = self.parse_packed_record()?;
+                    r.epoch = attrs.8;
+                    return Ok(Item::Record(r));
+                }
                 let mut f = self.parse_fn()?;
                 f.export_name = attrs.0.map(|s| if s.is_empty() { f.name.clone() } else { s });
                 if attrs.1.is_some() {
@@ -60,6 +70,12 @@ impl Parser {
                 }
                 if !attrs.7.is_empty() {
                     f.assumes = attrs.7;
+                }
+                if attrs.9.is_some() {
+                    f.migration = attrs.9;
+                }
+                if !attrs.10.is_empty() {
+                    f.schema_boundaries = attrs.10;
                 }
                 Ok(Item::Fn(f))
             }
@@ -95,7 +111,8 @@ impl Parser {
         })
     }
 
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>), String> {
+    #[allow(clippy::type_complexity)]
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
@@ -104,6 +121,9 @@ impl Parser {
         let mut ffi_gates: Option<Vec<String>> = None;
         let mut proof_gate: Option<ProofGateSpec> = None;
         let mut assumes: Vec<String> = Vec::new();
+        let mut epoch: Option<SchemaEpochSpec> = None;
+        let mut migration: Option<MigrationSpec> = None;
+        let mut schema_boundaries: Vec<SchemaBoundarySpec> = Vec::new();
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -417,10 +437,120 @@ impl Parser {
                     };
                     assumes.push(reason);
                 }
+                "epoch" => {
+                    let ep = epoch.get_or_insert(SchemaEpochSpec {
+                        family: None,
+                        version: 1,
+                        pin: None,
+                    });
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            if matches!(self.peek_kind(), TokenKind::Int) {
+                                let tok = self.bump();
+                                ep.version = tok.int.max(0) as u32;
+                            } else {
+                                let key = self.expect_ident()?;
+                                self.eat(TokenKind::Eq)?;
+                                match key.as_str() {
+                                    "family" | "name" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@epoch(family = ...) expects a string literal".to_string()),
+                                        };
+                                        ep.family = Some(tok.text.trim_matches('"').to_string());
+                                    }
+                                    "version" | "v" | "epoch" => {
+                                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                                            return Err("@epoch(version = ...) expects an integer".to_string());
+                                        }
+                                        let tok = self.bump();
+                                        ep.version = tok.int.max(0) as u32;
+                                    }
+                                    "pin" | "sha256" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@epoch(pin = ...) expects a string literal".to_string()),
+                                        };
+                                        ep.pin = Some(tok.text.trim_matches('"').to_string());
+                                    }
+                                    _ => return Err(format!("unknown @epoch key '{key}'; expected 'family', 'version', or 'pin'")),
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                }
+                "migrate" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut from_rec: Option<String> = None;
+                    let mut to_rec: Option<String> = None;
+                    while !self.at(TokenKind::RParen) {
+                        let key = match self.peek_kind() {
+                            TokenKind::Ident | TokenKind::From | TokenKind::Record => self.bump().text,
+                            _ => self.expect_ident()?,
+                        };
+                        self.eat(TokenKind::Eq)?;
+                        let val = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => self.expect_ident()?,
+                        };
+                        match key.as_str() {
+                            "from" => from_rec = Some(val),
+                            "to" => to_rec = Some(val),
+                            _ => return Err(format!("unknown @migrate key '{key}'; expected 'from' or 'to'")),
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    let from_record = from_rec.ok_or_else(|| "@migrate requires 'from = ...'".to_string())?;
+                    let to_record = to_rec.ok_or_else(|| "@migrate requires 'to = ...'".to_string())?;
+                    migration = Some(MigrationSpec { from_record, to_record });
+                }
+                "schema_boundary" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut rec_name: Option<String> = None;
+                    let mut expected: Option<String> = None;
+                    let mut expected_fields: Option<String> = None;
+                    while !self.at(TokenKind::RParen) {
+                        let key = match self.peek_kind() {
+                            TokenKind::Ident | TokenKind::Record | TokenKind::From => self.bump().text,
+                            _ => self.expect_ident()?,
+                        };
+                        self.eat(TokenKind::Eq)?;
+                        let tok = match &self.peek().kind {
+                            TokenKind::String => self.bump(),
+                            _ => return Err("@schema_boundary values must be string literals".to_string()),
+                        };
+                        let val = tok.text.trim_matches('"').to_string();
+                        match key.as_str() {
+                            "record" | "schema" => rec_name = Some(val),
+                            "expected" | "sha256" | "pin" => expected = Some(val),
+                            "expected_fields" | "fields" => expected_fields = Some(val),
+                            _ => return Err(format!("unknown @schema_boundary key '{key}'")),
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    schema_boundaries.push(SchemaBoundarySpec {
+                        record_name: rec_name.ok_or_else(|| "@schema_boundary requires 'record = ...'".to_string())?,
+                        expected_sha256: expected.ok_or_else(|| "@schema_boundary requires 'expected = ...'".to_string())?,
+                        expected_fields,
+                    });
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -469,6 +599,8 @@ impl Parser {
             ffi_gates: None,
             proof_gate: None,
             assumes: Vec::new(),
+            migration: None,
+            schema_boundaries: Vec::new(),
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -572,6 +704,8 @@ impl Parser {
             ffi_gates: None,
             proof_gate: None,
             assumes: Vec::new(),
+            migration: None,
+            schema_boundaries: Vec::new(),
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -687,6 +821,7 @@ impl Parser {
             name,
             fields,
             packed: false,
+            epoch: None,
             span: start.merge(self.prev_span()),
         })
     }
@@ -705,6 +840,7 @@ impl Parser {
             name,
             fields,
             packed: true,
+            epoch: None,
             span: start.merge(self.prev_span()),
         })
     }
@@ -792,6 +928,7 @@ impl Parser {
                     name,
                     fields,
                     packed: true,
+                    epoch: None,
                     span: s_start.merge(self.prev_span()),
                 });
                 continue;

@@ -91,6 +91,10 @@ pub struct FnItem {
     pub proof_gate: Option<ProofGateSpec>,
     /// Explicit `@assume("reason")` counted proof holes (`E1204`).
     pub assumes: Vec<String>,
+    /// Data Ledger v2 migration specification (`@migrate(from = ..., to = ...)`, `E1602`/`E1613`).
+    pub migration: Option<MigrationSpec>,
+    /// Data Ledger v2 boundary fingerprint pins (`@schema_boundary(...)`, `E1615`).
+    pub schema_boundaries: Vec<SchemaBoundarySpec>,
     pub span: Span,
 }
 
@@ -142,7 +146,32 @@ pub struct RecordItem {
     pub name: String,
     pub fields: Vec<Field>,
     pub packed: bool,
+    /// Data Ledger v2 schema epoch specification (`@epoch(...)`, `E1601`/`E1613`).
+    pub epoch: Option<SchemaEpochSpec>,
     pub span: Span,
+}
+
+/// Schema epoch specification attached to a `record` via `@epoch(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaEpochSpec {
+    pub family: Option<String>,
+    pub version: u32,
+    pub pin: Option<String>,
+}
+
+/// Total migration specification attached to a `fn` via `@migrate(from = ..., to = ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationSpec {
+    pub from_record: String,
+    pub to_record: String,
+}
+
+/// Schema boundary pin attached to a `fn` via `@schema_boundary(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaBoundarySpec {
+    pub record_name: String,
+    pub expected_sha256: String,
+    pub expected_fields: Option<String>,
 }
 
 #[derive(Clone, Debug)]

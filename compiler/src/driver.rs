@@ -470,11 +470,14 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         .is_some_and(|v| !v.is_empty());
     let proof_ledger_baseline_active = std::env::var_os("SN_PROOF_LEDGER_BASELINE")
         .is_some_and(|v| !v.is_empty());
+    let data_ledger_baseline_active = std::env::var_os("SN_DATA_LEDGER_BASELINE")
+        .is_some_and(|v| !v.is_empty());
     let pre = if opts.coverage
         || opts.certify
         || opts.ratchet
         || ffi_belt_manifest_active
         || proof_ledger_baseline_active
+        || data_ledger_baseline_active
     {
         None
     } else {
