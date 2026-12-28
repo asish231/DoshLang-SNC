@@ -414,6 +414,7 @@ void sn_rt_init(int argc, char **argv) {
 }
 
 void sn_panic(void *msg);
+void sn_well_trap(void *well_id, void *reason);
 /* Wave 15 (Impl-T): Salt ε's degraded contract assertion. */
 void sn_contract_assert(int64_t ok, const char *msg);
 void *sn_error_new(void *msg);
@@ -7433,6 +7434,13 @@ void *sn_error_msg(void *p) {
 void sn_panic(void *msg) {
     fprintf(stderr, "panic: %s\n", sn_str_cstr(msg));
     exit(1);
+}
+
+void sn_well_trap(void *well_id, void *reason) {
+    fprintf(stderr, "runtime error: well trap '%s': %s [E9001]\n",
+            sn_str_cstr(well_id), sn_str_cstr(reason));
+    fflush(stderr);
+    exit(73);
 }
 
 /* SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt ε — the

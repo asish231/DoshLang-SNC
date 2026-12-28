@@ -528,6 +528,7 @@ declare i64 @sn_list_contains_str(ptr, ptr)
 declare ptr @sn_error_new(ptr)
 declare ptr @sn_error_msg(ptr)
 declare void @sn_panic(ptr)
+declare void @sn_well_trap(ptr, ptr)
 ; SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt ε — the
 ; numeric contract layer's degraded runtime assertion (the boundary
 ; rule's fail-fast; the compile-time DBM engine never reaches the

@@ -463,6 +463,10 @@ impl Cx<'_> {
                 self.line(&format!("call void @sn_panic(ptr {})", vs[0].0));
                 ("0".into(), Type::Void)
             }
+            "well_trap" => {
+                self.line(&format!("call void @sn_well_trap(ptr {}, ptr {})", vs[0].0, vs[1].0));
+                ("0".into(), Type::Void)
+            }
             "error" => {
                 let r = self.t();
                 self.line(&format!("{r} = call ptr @sn_error_new(ptr {})", vs[0].0));

@@ -16,6 +16,7 @@ pub mod ffi_belt;
 pub mod proof_ledger;
 pub mod data_ledger;
 pub mod chronicle;
+pub mod wells_overlays;
 pub mod diag;
 pub mod ecodes;
 pub mod lexer;

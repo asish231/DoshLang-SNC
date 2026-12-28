@@ -879,6 +879,7 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "print" | "printn" => Some((1, usize::MAX)),
         "free" => Some((1, 1)),
         "panic" => Some((1, 1)),
+        "well_trap" => Some((2, 2)),
         "set" => Some((2, 2)),
         "input" => Some((0, 1)),
         "file_read" | "file_read_ex" | "file_exists" | "file_list" => Some((1, 1)),
@@ -1185,6 +1186,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     crate::proof_ledger::verify_programs_default(programs, &db, diag);
     crate::data_ledger::verify_programs_default(programs, diag);
     crate::chronicle::verify_programs_default(programs, diag);
+    crate::wells_overlays::verify_programs_default(programs, diag);
     // P2 (CERT-KERNEL, ARCH v3 ruling B2): the emitter's post-pass
     // sync point — every Discharged/Refuted verdict must have
     // produced exactly one certificate. This is the count
@@ -1867,7 +1869,7 @@ impl Checker<'_> {
             Stmt::Expr(e) => {
                 if let ExprKind::Call { callee, .. } = &e.kind {
                     if let ExprKind::Ident(f) = &callee.kind {
-                        return f == "panic" || f == "os_exit";
+                        return f == "panic" || f == "os_exit" || f == "well_trap";
                     }
                 }
                 false

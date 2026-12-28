@@ -94,6 +94,7 @@ impl Checker<'_> {
                     || n == "os_exec"
                     || n == "os_system"
                     || n == "panic"
+                    || n == "well_trap"
                     || n == "alloc"
                     || n == "free"
                     || n == "address"
@@ -1483,7 +1484,7 @@ impl Checker<'_> {
             }
         }
         match n {
-            "print" | "printn" | "free" | "panic" => Type::Void,
+            "print" | "printn" | "free" | "panic" | "well_trap" => Type::Void,
             "set" => {
                 if args.len() != 2 {
                     self.diag.error(span, "set expects 2 args: set(ptr, value)");

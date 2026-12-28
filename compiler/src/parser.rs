@@ -80,6 +80,18 @@ impl Parser {
                 if attrs.11.is_some() {
                     f.chronicle = attrs.11;
                 }
+                if attrs.12.is_some() {
+                    f.well = attrs.12;
+                }
+                if attrs.13.is_some() {
+                    f.patch = attrs.13;
+                }
+                if attrs.14.is_some() {
+                    f.overlay = attrs.14;
+                }
+                if attrs.15.is_some() {
+                    f.attempt = attrs.15;
+                }
                 Ok(Item::Fn(f))
             }
             TokenKind::Async | TokenKind::Fn | TokenKind::Verified => Ok(Item::Fn(self.parse_fn()?)),
@@ -115,7 +127,7 @@ impl Parser {
     }
 
     #[allow(clippy::type_complexity)]
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
@@ -128,6 +140,10 @@ impl Parser {
         let mut migration: Option<MigrationSpec> = None;
         let mut schema_boundaries: Vec<SchemaBoundarySpec> = Vec::new();
         let mut chronicle: Option<ChronicleSpec> = None;
+        let mut well: Option<WellSpec> = None;
+        let mut patch: Option<PatchSpec> = None;
+        let mut overlay: Option<OverlaySpec> = None;
+        let mut attempt: Option<AttemptSpec> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -662,10 +678,134 @@ impl Parser {
                     }
                     self.eat(TokenKind::RParen)?;
                 }
+                "well" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut id: Option<String> = None;
+                    let mut pin: Option<String> = None;
+                    while !self.at(TokenKind::RParen) {
+                        if matches!(self.peek_kind(), TokenKind::String) {
+                            id = Some(self.bump().text.trim_matches('"').to_string());
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            let val = match &self.peek().kind {
+                                TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                _ => return Err("@well(...) values must be string literals".to_string()),
+                            };
+                            match key.as_str() {
+                                "id" | "name" => id = Some(val),
+                                "pin" | "sha256" => pin = Some(val),
+                                _ => return Err(format!("unknown @well key '{key}'; expected 'id' or 'pin'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    well = Some(WellSpec {
+                        id: id.ok_or_else(|| "@well(...) requires an id".to_string())?,
+                        pin,
+                    });
+                }
+                "patch" => {
+                    self.eat(TokenKind::LParen)?;
+                    let target = if matches!(self.peek_kind(), TokenKind::String) {
+                        self.bump().text.trim_matches('"').to_string()
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "target" && key != "fn" {
+                            return Err(format!("unknown @patch key '{key}'; expected 'target'"));
+                        }
+                        match &self.peek().kind {
+                            TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                            _ => self.expect_ident()?,
+                        }
+                    };
+                    self.eat(TokenKind::RParen)?;
+                    patch = Some(PatchSpec { target });
+                }
+                "overlay" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut name: Option<String> = None;
+                    let mut base: Option<String> = None;
+                    let mut priority: i64 = 0;
+                    while !self.at(TokenKind::RParen) {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        match key.as_str() {
+                            "name" | "id" => {
+                                name = Some(match &self.peek().kind {
+                                    TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                    _ => self.expect_ident()?,
+                                });
+                            }
+                            "base" | "target" => {
+                                base = Some(match &self.peek().kind {
+                                    TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                    _ => self.expect_ident()?,
+                                });
+                            }
+                            "priority" | "prio" => {
+                                if !matches!(self.peek_kind(), TokenKind::Int) {
+                                    return Err("@overlay(priority = ...) expects an integer".to_string());
+                                }
+                                priority = self.bump().int;
+                            }
+                            _ => return Err(format!("unknown @overlay key '{key}'; expected 'name', 'base', or 'priority'")),
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    overlay = Some(OverlaySpec {
+                        name: name.ok_or_else(|| "@overlay requires 'name = ...'".to_string())?,
+                        base: base.ok_or_else(|| "@overlay requires 'base = ...'".to_string())?,
+                        priority,
+                    });
+                }
+                "attempt" | "fork" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut fork_id: Option<String> = None;
+                    let mut failures: u32 = 0;
+                    while !self.at(TokenKind::RParen) {
+                        if matches!(self.peek_kind(), TokenKind::String) {
+                            fork_id = Some(self.bump().text.trim_matches('"').to_string());
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            match key.as_str() {
+                                "fork" | "id" => {
+                                    fork_id = Some(match &self.peek().kind {
+                                        TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                        _ => self.expect_ident()?,
+                                    });
+                                }
+                                "failures" | "retries" | "kills" => {
+                                    if !matches!(self.peek_kind(), TokenKind::Int) {
+                                        return Err("@attempt(failures = ...) expects an integer".to_string());
+                                    }
+                                    failures = self.bump().int.max(0) as u32;
+                                }
+                                _ => return Err(format!("unknown @attempt key '{key}'; expected 'fork' or 'failures'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    attempt = Some(AttemptSpec {
+                        fork_id: fork_id.ok_or_else(|| "@attempt requires 'fork = ...'".to_string())?,
+                        failures,
+                    });
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -717,6 +857,10 @@ impl Parser {
             migration: None,
             schema_boundaries: Vec::new(),
             chronicle: None,
+            well: None,
+            patch: None,
+            overlay: None,
+            attempt: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -823,6 +967,10 @@ impl Parser {
             migration: None,
             schema_boundaries: Vec::new(),
             chronicle: None,
+            well: None,
+            patch: None,
+            overlay: None,
+            attempt: None,
             span: start_span.merge(self.prev_span()),
         })
     }

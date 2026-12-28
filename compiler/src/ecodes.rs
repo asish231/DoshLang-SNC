@@ -457,6 +457,41 @@ static REGISTRY: &[ECode] = &[
         "Grade downgrade: a function declared at purity/replayability grade G transitively invoked a callee of strictly weaker grade G' > G in Pure ⊑ DeltaG ⊑ DeltaL ⊑ Unpure ⊑ Opaque.",
         "Remove the weaker-grade call or weaken the caller's @grade(...) annotation explicitly.",
     ),
+    emitted(
+        "E1301",
+        CodeKind::Error,
+        "E13xx — attempt/patch (SN-RP)",
+        "Patch-match failure: @patch(target = \"...\") references a missing target function (with exact Levenshtein did-you-mean suggestion) or has a parameter arity mismatch.",
+        "Fix the @patch target name (using the suggested candidate) and match the target function's parameter arity.",
+    ),
+    emitted(
+        "E1302",
+        CodeKind::Error,
+        "E13xx — attempt/patch (SN-RP)",
+        "Overlay invalid: @overlay declaration has a missing base, self-overlay, duplicate name, same-base priority conflict, or circular overlay dependency.",
+        "Resolve the duplicate name, assign distinct priorities on the same base, and break any circular overlay chain.",
+    ),
+    emitted(
+        "E1303",
+        CodeKind::Error,
+        "E13xx — attempt/patch (SN-RP)",
+        "Fork rejected (kill-3 demotion): speculative @attempt/@fork reached >= 3 failures or >= 3 cumulative attempts on the same fork ID.",
+        "Demote or abandon the failing fork and synthesize a fresh repair strategy under a new fork ID.",
+    ),
+    emitted(
+        "E9001",
+        CodeKind::Runtime,
+        "E90xx — wells & traps",
+        "Well trap fired at runtime via well_trap(well_id, reason): prints diagnostic to stderr and terminates immediately with exit code 73.",
+        "Inspect the well_id and trap reason; restore the violated isolation invariant before re-running.",
+    ),
+    emitted(
+        "E9002",
+        CodeKind::Error,
+        "E90xx — wells & traps",
+        "Stale or tampered wells.lock: a @well(...) boundary drifted from SN_WELLS_LOCK, was added/removed without re-minting, or had a tampered digest.",
+        "Audit the well boundary change and re-mint wells.lock.",
+    ),
     // ---- allocated by the ruling, NOT emitted by this compiler ------------
     allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
     allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
@@ -464,11 +499,6 @@ static REGISTRY: &[ECode] = &[
 
 
 
-    allocated("E1301", "E13xx — attempt/patch (SN-RP)", "Patch-match failure, with did-you-mean payload (planned)."),
-    allocated("E1302", "E13xx — attempt/patch (SN-RP)", "Overlay invalid (planned)."),
-    allocated("E1303", "E13xx — attempt/patch (SN-RP)", "Fork rejected (kill-3 demotion) (planned)."),
-    allocated("E9001", "E90xx — wells & traps", "Well trap (runtime exit 73) (planned)."),
-    allocated("E9002", "E90xx — wells & traps", "Stale wells.lock (planned)."),
 ];
 
 /// Look up the registry entry for a diagnostic message.

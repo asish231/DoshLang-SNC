@@ -97,6 +97,14 @@ pub struct FnItem {
     pub schema_boundaries: Vec<SchemaBoundarySpec>,
     /// Chronicle / History & Purity discipline (`@pure`, `@unpure`, `@grade`, `@sealed`, `@ghost`, `@tick_*`, `@observe*`, `E1501-E1506`).
     pub chronicle: Option<ChronicleSpec>,
+    /// Wells & Traps lock boundary (`@well(...)`, `E9001-E9002`).
+    pub well: Option<WellSpec>,
+    /// Attempt / Patch target (`@patch(...)`, `E1301`).
+    pub patch: Option<PatchSpec>,
+    /// Named overlay layer (`@overlay(...)`, `E1302`).
+    pub overlay: Option<OverlaySpec>,
+    /// Speculative fork attempt with kill-3 demotion (`@attempt(...)` / `@fork(...)`, `E1303`).
+    pub attempt: Option<AttemptSpec>,
     pub span: Span,
 }
 
@@ -122,6 +130,34 @@ pub struct ChronicleSpec {
     pub max_ticks: Option<u64>,
     pub observe_cost: Option<u64>,
     pub max_observe_cost: Option<u64>,
+}
+
+/// Well boundary specification attached to a `fn` via `@well(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WellSpec {
+    pub id: String,
+    pub pin: Option<String>,
+}
+
+/// Patch specification attached to a `fn` via `@patch(target = "...")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchSpec {
+    pub target: String,
+}
+
+/// Overlay specification attached to a `fn` via `@overlay(name = "...", base = "...", priority = P)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlaySpec {
+    pub name: String,
+    pub base: String,
+    pub priority: i64,
+}
+
+/// Speculative fork attempt attached to a `fn` via `@attempt(fork = "...", failures = K)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptSpec {
+    pub fork_id: String,
+    pub failures: u32,
 }
 
 /// Proof gate specification attached to a function via `@proof_gate(...)`.
