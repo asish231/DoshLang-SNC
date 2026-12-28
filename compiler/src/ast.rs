@@ -83,7 +83,18 @@ pub struct FnItem {
     pub budget: Option<TollBudget>,
     /// WARRANT static origin, taint, secrecy, sink & grant policy (`E0901-E0904`).
     pub warrant: Option<WarrantSpec>,
+    /// FFI Belt ABI pin on `extern` declarations (`@belt(...)`, `E1102-E1103`).
+    pub belt: Option<FfiBeltSpec>,
+    /// Explicit FFI gate allowlist on caller functions (`@ffi_gate(...)`, `E1101`).
+    pub ffi_gates: Option<Vec<String>>,
     pub span: Span,
+}
+
+/// FFI Belt specification attached to an `extern` function via `@belt(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfiBeltSpec {
+    pub version: u32,
+    pub abi_pin: Option<String>,
 }
 
 /// Static cost and allocation budget attached to a function via `@budget(...)`

@@ -466,7 +466,9 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // from a real lower). P2 (CERT-KERNEL, ruling B7): --certify skips it
     // too — the kernel rides the check pass, so a warm build must never
     // serve the .deps fast path around it (the --coverage precedent).
-    let pre = if opts.coverage || opts.certify || opts.ratchet {
+    let ffi_belt_manifest_active = std::env::var_os("SN_FFI_BELT_MANIFEST")
+        .is_some_and(|v| !v.is_empty());
+    let pre = if opts.coverage || opts.certify || opts.ratchet || ffi_belt_manifest_active {
         None
     } else {
         Some(cache::pre_fingerprint(

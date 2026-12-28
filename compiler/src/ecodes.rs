@@ -338,15 +338,34 @@ static REGISTRY: &[ECode] = &[
         "WARRANT implicit-flow advisory: control flow conditioned on a secret value influences a public variable assignment or external sink.",
         "Use constant-time/secret-preserving selection or explicitly @declassify the branch predicate.",
     ),
+    emitted(
+        "E1101",
+        CodeKind::Error,
+        "E11xx — gates (FFI Belt)",
+        "FFI Belt ungated call site: calling a @belt-protected extern function without declaring @ffi_gate(\"symbol\") on the caller.",
+        "Add @ffi_gate(\"<symbol>\") to the calling function or route the call through a dedicated gated FFI wrapper.",
+    ),
+    emitted(
+        "E1102",
+        CodeKind::Error,
+        "E11xx — gates (FFI Belt)",
+        "FFI Belt stale manifest entry: an entry in the FFI belt manifest no longer exists or its pinned SHA-256 C-ABI digest drifted from the live extern declaration.",
+        "Re-mint the FFI belt manifest after auditing the ABI change.",
+    ),
+    emitted(
+        "E1103",
+        CodeKind::Error,
+        "E11xx — gates (FFI Belt)",
+        "FFI Belt/ABI invalid: non-C-ABI type on a belted extern declaration, malformed or mismatched @belt(\"sha256:...\") digest, invalid belt version, or missing manifest entry.",
+        "Use C-ABI-safe primitive/ptr/struct types and re-earn or re-mint the @belt SHA-256 digest and manifest.",
+    ),
     // ---- allocated by the ruling, NOT emitted by this compiler ------------
     allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
     allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
     allocated("E0750", "E07xx — verified fn + proof obligations", "Merge gate: green-tests-required (planned)."),
 
 
-    allocated("E1101", "E11xx — gates (FFI Belt)", "Ungated FFI call site (planned)."),
-    allocated("E1102", "E11xx — gates (FFI Belt)", "Stale manifest entry (planned)."),
-    allocated("E1103", "E11xx — gates (FFI Belt)", "Belt/ABI invalid — re-earn or re-mint (planned)."),
+
     allocated("E1202", "E12xx — proof ledger (WARRANT)", "Contract violation with captured counterexample (planned)."),
     allocated("E1203", "E12xx — proof ledger (WARRANT)", "Proof invalidated (demotion) (planned)."),
     allocated("E1204", "E12xx — proof ledger (WARRANT)", "Unproven guard — degrades to a counted hole (planned)."),

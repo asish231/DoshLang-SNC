@@ -37,17 +37,23 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Use => Ok(Item::Use(self.parse_use()?)),
             TokenKind::At => {
-                let (exp, sym, budget, warrant) = self.parse_fn_attrs()?;
+                let attrs = self.parse_fn_attrs()?;
                 let mut f = self.parse_fn()?;
-                f.export_name = exp.map(|s| if s.is_empty() { f.name.clone() } else { s });
-                if sym.is_some() {
-                    f.symbol_name = sym;
+                f.export_name = attrs.0.map(|s| if s.is_empty() { f.name.clone() } else { s });
+                if attrs.1.is_some() {
+                    f.symbol_name = attrs.1;
                 }
-                if budget.is_some() {
-                    f.budget = budget;
+                if attrs.2.is_some() {
+                    f.budget = attrs.2;
                 }
-                if warrant.is_some() {
-                    f.warrant = warrant;
+                if attrs.3.is_some() {
+                    f.warrant = attrs.3;
+                }
+                if attrs.4.is_some() {
+                    f.belt = attrs.4;
+                }
+                if attrs.5.is_some() {
+                    f.ffi_gates = attrs.5;
                 }
                 Ok(Item::Fn(f))
             }
@@ -83,11 +89,13 @@ impl Parser {
         })
     }
 
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
         let mut warrant: Option<WarrantSpec> = None;
+        let mut belt: Option<FfiBeltSpec> = None;
+        let mut ffi_gates: Option<Vec<String>> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -280,10 +288,73 @@ impl Parser {
                     }
                     self.eat(TokenKind::RParen)?;
                 }
+                "belt" => {
+                    let b = belt.get_or_insert(FfiBeltSpec { version: 1, abi_pin: None });
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            if matches!(self.peek_kind(), TokenKind::String) {
+                                let tok = self.bump();
+                                let v = tok.text.trim_matches('"').to_string();
+                                if v != "auto" {
+                                    b.abi_pin = Some(v);
+                                }
+                            } else {
+                                let key = self.expect_ident()?;
+                                if key == "auto" && !self.at(TokenKind::Eq) {
+                                    // `@belt(auto)` — enforce C-ABI safety & @ffi_gate without an inline hash pin.
+                                    if !self.eat_if(TokenKind::Comma) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                self.eat(TokenKind::Eq)?;
+                                match key.as_str() {
+                                    "abi" | "sha256" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@belt(abi = ...) expects a string literal".to_string()),
+                                        };
+                                        b.abi_pin = Some(tok.text.trim_matches('"').to_string());
+                                    }
+                                    "version" | "v" => {
+                                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                                            return Err("@belt(version = ...) expects an integer".to_string());
+                                        }
+                                        let tok = self.bump();
+                                        b.version = tok.int.max(0) as u32;
+                                    }
+                                    _ => return Err(format!("unknown @belt key '{key}'; expected 'abi' or 'version'")),
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                }
+                "ffi_gate" | "gate" => {
+                    self.eat(TokenKind::LParen)?;
+                    let list = ffi_gates.get_or_insert_with(Vec::new);
+                    while !self.at(TokenKind::RParen) {
+                        let sym = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => self.expect_ident()?,
+                        };
+                        list.push(sym);
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -328,6 +399,8 @@ impl Parser {
             symbol_name: None,
             budget: None,
             warrant: None,
+            belt: None,
+            ffi_gates: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -427,6 +500,8 @@ impl Parser {
             symbol_name: None,
             budget: None,
             warrant: None,
+            belt: None,
+            ffi_gates: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -670,17 +745,23 @@ impl Parser {
                 });
                 continue;
             }
-            let (exp, sym, budget, warrant) = self.parse_fn_attrs()?;
+            let attrs = self.parse_fn_attrs()?;
             let mut f = self.parse_extern_fn()?;
-            f.export_name = exp;
-            if sym.is_some() {
-                f.symbol_name = sym;
+            f.export_name = attrs.0;
+            if attrs.1.is_some() {
+                f.symbol_name = attrs.1;
             }
-            if budget.is_some() {
-                f.budget = budget;
+            if attrs.2.is_some() {
+                f.budget = attrs.2;
             }
-            if warrant.is_some() {
-                f.warrant = warrant;
+            if attrs.3.is_some() {
+                f.warrant = attrs.3;
+            }
+            if attrs.4.is_some() {
+                f.belt = attrs.4;
+            }
+            if attrs.5.is_some() {
+                f.ffi_gates = attrs.5;
             }
             funcs.push(f);
         }
