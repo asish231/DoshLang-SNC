@@ -407,6 +407,132 @@ pub(crate) fn contract_collect_fn(f: &FnItem, file: u32, db: &mut CheckDb, diag:
 /// The per-fn context build: the local-facts pre-walk, the return set,
 /// the fall-through flag, and (for contracted fns) the entry zone —
 /// the caller-side fast path every call site inside the fn reads.
+
+/// Parse a linear octagonal term into `(var_a, sign_a, opt_var_b, sign_b, konst)`:
+/// handles `x`, `-x`, `x + y`, `x - y`, `x + c`, `x - c`, `c + x`, etc.
+fn parse_oct_linear(
+    e: &Expr,
+    int_params: &HashSet<String>,
+) -> Option<(Vec<(String, i64)>, i64)> {
+    match &e.kind {
+        ExprKind::Int(v) => Some((Vec::new(), *v)),
+        ExprKind::Ident(n) if int_params.contains(n) => Some((vec![(n.clone(), 1)], 0)),
+        ExprKind::Unary { op: crate::ast::UnOp::Neg, expr: inner } => {
+            let (mut terms, k) = parse_oct_linear(inner, int_params)?;
+            for (_, s) in &mut terms {
+                *s = s.checked_neg()?;
+            }
+            Some((terms, k.checked_neg()?))
+        }
+        ExprKind::Binary { op: BinOp::Add, lhs, rhs } => {
+            let (mut lt, lk) = parse_oct_linear(lhs, int_params)?;
+            let (rt, rk) = parse_oct_linear(rhs, int_params)?;
+            for (n, s) in rt {
+                if let Some(ex) = lt.iter_mut().find(|(en, _)| en == &n) {
+                    ex.1 = ex.1.checked_add(s)?;
+                } else {
+                    lt.push((n, s));
+                }
+            }
+            lt.retain(|(_, s)| *s != 0);
+            Some((lt, lk.checked_add(rk)?))
+        }
+        ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
+            let (mut lt, lk) = parse_oct_linear(lhs, int_params)?;
+            let (rt, rk) = parse_oct_linear(rhs, int_params)?;
+            for (n, s) in rt {
+                let ns = s.checked_neg()?;
+                if let Some(ex) = lt.iter_mut().find(|(en, _)| en == &n) {
+                    ex.1 = ex.1.checked_add(ns)?;
+                } else {
+                    lt.push((n, ns));
+                }
+            }
+            lt.retain(|(_, s)| *s != 0);
+            Some((lt, lk.checked_sub(rk)?))
+        }
+        _ => None,
+    }
+}
+
+/// Seed a single octagonal comparison `lhs op rhs` into `oct` if it has
+/// octagonal shape (±x ± y <= c, ±x <= c, etc.).
+fn seed_oct_atom(
+    oct: &mut crate::octagon::Octagon,
+    oct_vars: &HashMap<String, usize>,
+    int_params: &HashSet<String>,
+    expr: &Expr,
+) {
+    let ExprKind::Binary { op, lhs, rhs } = &expr.kind else { return };
+    if matches!(op, BinOp::And) {
+        seed_oct_atom(oct, oct_vars, int_params, lhs);
+        seed_oct_atom(oct, oct_vars, int_params, rhs);
+        return;
+    }
+    let Some((lt, lk)) = parse_oct_linear(lhs, int_params) else { return };
+    let Some((rt, rk)) = parse_oct_linear(rhs, int_params) else { return };
+    // Compute diff = lhs - rhs: terms + konst
+    let mut terms = lt;
+    for (n, s) in rt {
+        let Some(ns) = s.checked_neg() else { return };
+        if let Some(ex) = terms.iter_mut().find(|(en, _)| en == &n) {
+            let Some(sum) = ex.1.checked_add(ns) else { return };
+            ex.1 = sum;
+        } else {
+            terms.push((n, ns));
+        }
+    }
+    terms.retain(|(_, s)| *s != 0);
+    let Some(konst) = lk.checked_sub(rk) else { return };
+
+    // Helper: seed `sum(terms) <= bound`
+    let seed_le = |oct: &mut crate::octagon::Octagon, ts: &[(String, i64)], bound: i64| {
+        match ts {
+            [(a, 1)] => {
+                if let Some(&i) = oct_vars.get(a) { oct.seed_ub(i, bound); }
+            }
+            [(a, -1)] => {
+                if let Some(&i) = oct_vars.get(a) { oct.seed_lb(i, bound.saturating_neg()); }
+            }
+            [(a, 1), (b, -1)] => {
+                if let (Some(&i), Some(&j)) = (oct_vars.get(a), oct_vars.get(b)) {
+                    oct.seed_diff(i, j, bound);
+                }
+            }
+            [(a, -1), (b, 1)] => {
+                if let (Some(&i), Some(&j)) = (oct_vars.get(a), oct_vars.get(b)) {
+                    oct.seed_diff(j, i, bound);
+                }
+            }
+            [(a, 1), (b, 1)] => {
+                if let (Some(&i), Some(&j)) = (oct_vars.get(a), oct_vars.get(b)) {
+                    oct.seed_sum_ub(i, j, bound);
+                }
+            }
+            [(a, -1), (b, -1)] => {
+                if let (Some(&i), Some(&j)) = (oct_vars.get(a), oct_vars.get(b)) {
+                    oct.seed_sum_lb(i, j, bound.saturating_neg());
+                }
+            }
+            _ => {}
+        }
+    };
+
+    let neg_terms: Vec<(String, i64)> = terms.iter().map(|(n, s)| (n.clone(), -*s)).collect();
+    // terms + konst <= 0  <=>  terms <= -konst
+    match op {
+        BinOp::Le => seed_le(oct, &terms, konst.saturating_neg()),
+        BinOp::Lt => seed_le(oct, &terms, konst.saturating_neg().saturating_sub(1)),
+        BinOp::Ge => seed_le(oct, &neg_terms, konst),
+        BinOp::Gt => seed_le(oct, &neg_terms, konst.saturating_sub(1)),
+        BinOp::Eq => {
+            seed_le(oct, &terms, konst.saturating_neg());
+            seed_le(oct, &neg_terms, konst);
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn contract_build_ctx(f: &FnItem, file: u32, db: &mut CheckDb) {
     let ckey = contract_key(file, None, &f.name);
     let mut int_params = HashSet::new();
@@ -450,6 +576,56 @@ pub(crate) fn contract_build_ctx(f: &FnItem, file: u32, db: &mut CheckDb) {
             entry_zone = Some(zone);
         }
     }
+    // T1 Octagon entry zone + proof-guided safe divisor set (DBM ∪ Octagon)
+    let mut oct_vars: HashMap<String, usize> = HashMap::new();
+    let mut sorted_params: Vec<String> = int_params.iter().cloned().collect();
+    sorted_params.sort();
+    for (idx, p) in sorted_params.iter().enumerate() {
+        oct_vars.insert(p.clone(), idx);
+    }
+    let mut entry_octagon: Option<crate::octagon::Octagon> = None;
+    if !sorted_params.is_empty() {
+        if let Some(contract) = db.fn_contracts.get(&ckey).cloned() {
+            if !contract.requires.is_empty() {
+                let mut oct = crate::octagon::Octagon::top(sorted_params.len());
+                for atom in &contract.requires {
+                    seed_oct_atom(&mut oct, &oct_vars, &int_params, &atom.expr);
+                }
+                if oct.tight_close() {
+                    entry_octagon = Some(oct);
+                }
+            }
+        }
+    }
+    let mut proven_safe_divisors: HashSet<String> = HashSet::new();
+    for p in &int_params {
+        if assigned.contains(p) {
+            continue;
+        }
+        let mut safe = false;
+        if let (Some(zone), Some(&vi)) = (&entry_zone, vertices.get(&format!("p:{p}"))) {
+            let lb_neg = zone.d[zone.idx(0, vi)];
+            if lb_neg < INF && lb_neg.saturating_neg() >= 1 {
+                safe = true;
+            }
+            let ub = zone.d[zone.idx(vi, 0)];
+            if ub < INF && ub <= -2 {
+                safe = true;
+            }
+        }
+        if !safe {
+            if let (Some(oct), Some(&vi)) = (&entry_octagon, oct_vars.get(p)) {
+                if oct.lb(vi).map(|l| l >= 1).unwrap_or(false)
+                    || oct.ub(vi).map(|u| u <= -2).unwrap_or(false)
+                {
+                    safe = true;
+                }
+            }
+        }
+        if safe {
+            proven_safe_divisors.insert(p.clone());
+        }
+    }
     db.fn_contract_ctx.insert(
         ckey,
         FnContractCtx {
@@ -460,6 +636,9 @@ pub(crate) fn contract_build_ctx(f: &FnItem, file: u32, db: &mut CheckDb) {
             facts,
             returns,
             has_fallthrough,
+            entry_octagon,
+            oct_vars,
+            proven_safe_divisors,
         },
     );
 }

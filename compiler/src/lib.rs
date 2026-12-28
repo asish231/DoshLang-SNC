@@ -9,6 +9,7 @@ pub mod cert;
 // zone layer — the contract engine's arithmetic backbone (compile
 // time only; the runtime sees just the degraded assertions).
 pub mod dbm;
+pub mod octagon;
 pub mod diag;
 pub mod ecodes;
 pub mod lexer;

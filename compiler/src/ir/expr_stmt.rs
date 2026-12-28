@@ -1373,6 +1373,7 @@ impl Cx<'_> {
                             extra_fns: &mut nested,
                             current_bp: self.current_bp.clone(),
                             fn_key: String::new(),
+            contract_key: String::new(),
                             sym_key: self.sym_key.clone(),
                             child_seq: self.child_seq.clone(),
                             files: self.files,
@@ -1745,6 +1746,7 @@ entry:
                 extra_fns: &mut nested,
                 current_bp: self.current_bp.clone(),
                 fn_key: String::new(),
+            contract_key: String::new(),
                 sym_key: self.sym_key.clone(),
                 child_seq: self.child_seq.clone(),
                 files: self.files,
@@ -2468,12 +2470,52 @@ entry:
                 };
                 let (l, _) = if t == Type::Float { self.coerce(l, &lt, &t) } else { (l, lt) };
                 let (r, _) = if t == Type::Float { self.coerce(r, &rt, &t) } else { (r, rt) };
-                (self.arith_op(arith, l, r, &t), t)
+                let safe_div = matches!(arith, BinOp::Div | BinOp::Mod) && self.proven_safe_divisor(rhs);
+                let mod_neg1 = matches!(arith, BinOp::Mod) && self.is_const_neg_one(rhs);
+                if mod_neg1 && t != Type::Float && !matches!(t, Type::Dec(_)) {
+                    ("0".to_string(), t)
+                } else {
+                    (self.arith_op_ex(arith, l, r, &t, safe_div), t)
+                }
             }
         }
     }
 
+    fn is_const_neg_one(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(-1) => true,
+            ExprKind::Unary { op: crate::ast::UnOp::Neg, expr: inner } => matches!(inner.kind, ExprKind::Int(1)),
+            _ => false,
+        }
+    }
+
+    /// Proof-guided divisor safety check: returns true iff `rhs` is
+    /// mathematically guaranteed != 0 and != -1 (either a compile-time
+    /// non-zero, non--1 literal or an immutable int parameter proven
+    /// >= 1 or <= -2 by the function's DBM or T1 Octagon entry zone).
+    fn proven_safe_divisor(&self, rhs: &Expr) -> bool {
+        match &rhs.kind {
+            ExprKind::Int(k) => *k != 0 && *k != -1,
+            ExprKind::Unary { op: crate::ast::UnOp::Neg, expr: inner } => {
+                matches!(inner.kind, ExprKind::Int(k) if k != 0 && k != 1)
+            }
+            ExprKind::Ident(name) => {
+                if !self.contract_key.is_empty() {
+                    if let Some(ctx) = self.db.fn_contract_ctx.get(&self.contract_key) {
+                        return ctx.proven_safe_divisors.contains(name);
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn arith_op(&mut self, op: BinOp, l: String, r: String, t: &Type) -> String {
+        self.arith_op_ex(op, l, r, t, false)
+    }
+
+    pub(super) fn arith_op_ex(&mut self, op: BinOp, l: String, r: String, t: &Type, safe_div: bool) -> String {
         if *t == Type::Float {
             let d = self.t();
             match op {
@@ -2517,8 +2559,20 @@ entry:
             BinOp::Add => self.line(&format!("{d} = add i64 {l}, {r}")),
             BinOp::Sub => self.line(&format!("{d} = sub i64 {l}, {r}")),
             BinOp::Mul => self.line(&format!("{d} = mul i64 {l}, {r}")),
-            BinOp::Div => self.line(&format!("{d} = call i64 @sn_div_i64(i64 {l}, i64 {r})")),
-            BinOp::Mod => self.line(&format!("{d} = call i64 @sn_mod_i64(i64 {l}, i64 {r})")),
+            BinOp::Div => {
+                if safe_div {
+                    self.line(&format!("{d} = sdiv i64 {l}, {r}"));
+                } else {
+                    self.line(&format!("{d} = call i64 @sn_div_i64(i64 {l}, i64 {r})"));
+                }
+            }
+            BinOp::Mod => {
+                if safe_div {
+                    self.line(&format!("{d} = srem i64 {l}, {r}"));
+                } else {
+                    self.line(&format!("{d} = call i64 @sn_mod_i64(i64 {l}, i64 {r})"));
+                }
+            }
             BinOp::Pow => self.line(&format!("{d} = call i64 @sn_pow_i64(i64 {l}, i64 {r})")),
             BinOp::BitAnd => self.line(&format!("{d} = and i64 {l}, {r}")),
             BinOp::BitOr => self.line(&format!("{d} = or i64 {l}, {r}")),

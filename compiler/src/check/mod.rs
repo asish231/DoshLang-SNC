@@ -315,6 +315,15 @@ pub struct FnContractCtx {
     /// Every return expression in the fn (the ensures pass's
     /// per-return-site result bindings); empty for void fns.
     pub returns: Vec<Expr>,
+    /// T1 Octagon entry zone over the fn's int params (handles ±x ± y <= c
+    /// constraints beyond DBM differences).
+    pub entry_octagon: Option<crate::octagon::Octagon>,
+    /// Param name -> octagon variable index (0..n_vars).
+    pub oct_vars: HashMap<String, usize>,
+    /// Immutable int params proven != 0 and != -1 (lb >= 1 or ub <= -2)
+    /// by either DBM or T1 Octagon entry zone — used for proof-guided
+    /// LLVM IR divide/mod check elision.
+    pub proven_safe_divisors: HashSet<String>,
     /// True when control can fall off the end (no return on some
     /// path) — the IR's default exit (result := 0 for non-void fns).
     pub has_fallthrough: bool,

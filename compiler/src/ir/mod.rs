@@ -349,6 +349,7 @@ struct Cx<'a> {
     /// contexts (closures, spawn bodies, extension shims): they host no
     /// pre-colored declarations.
     fn_key: String,
+    contract_key: String,
     /// S4 (ARCH v4 §6): the OWNING top-level function's post-rename llvm
     /// symbol. Child-fn names (lambda/spawn/owndrop) derive from it, so
     /// two modules each defining `foo` can never collide and mono
