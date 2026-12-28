@@ -3668,12 +3668,14 @@ static void sn_morton_deinterleave(uint64_t m, uint64_t *x, uint64_t *y) {
 /* --- SnMorton: one contiguous reservation, header + curve-order data --- */
 
 typedef struct SnMorton {
-    int64_t rc;    /* unused on the lane (no ARC — see sn_release's no-op) */
-    int64_t kind;  /* KIND_MORTON */
-    int64_t d1;    /* dim 1 (a power of two) */
-    int64_t d2;    /* dim 2 (a power of two) */
-    int64_t len;   /* d1·d2 == the code space size (exact — no padding) */
-    int64_t data[]; /* the values in curve order: data[interleave(i, j)] */
+    int64_t rc;          /* unused on the lane (no ARC — see sn_release's no-op) */
+    int64_t kind;        /* KIND_MORTON */
+    int64_t d1;          /* logical dim 1 */
+    int64_t d2;          /* logical dim 2 */
+    int64_t len;         /* code space size (pad_side * pad_side) */
+    int64_t pad_side;    /* power-of-two padded side (>= max(d1, d2)) */
+    int64_t logical_len; /* d1 * d2 (exact logical cell count) */
+    int64_t data[];      /* the values in curve order: data[interleave(i, j)] */
 } SnMorton;
 
 static void sn_morton_die_dims(int64_t d1, int64_t d2) {
@@ -3718,6 +3720,8 @@ static void *sn_morton_build(int64_t d1, int64_t d2) {
     m->d1 = d1;
     m->d2 = d2;
     m->len = len;
+    m->pad_side = d1;
+    m->logical_len = len;
     /* determinism: fresh lane bytes are stale after any rewind, and a
        read of an unwritten cell must not leak them (the zero fill is
        part of the layout's one-time price — priced in the from_lex
@@ -3910,6 +3914,124 @@ void *sn_morton_from_bytes(void *bytes, int64_t d1, int64_t d2) {
     return m;
 }
 
+/* --- SFC Slice 2: non-square / padded Morton reservations --------------- */
+
+static int64_t sn_sfc_next_pow2(int64_t v) {
+    if (v <= 1) return 1;
+    uint64_t u = (uint64_t)(v - 1);
+    u |= u >> 1;
+    u |= u >> 2;
+    u |= u >> 4;
+    u |= u >> 8;
+    u |= u >> 16;
+    u |= u >> 32;
+    return (int64_t)(u + 1);
+}
+
+static void *sn_morton_build_padded(int64_t d1, int64_t d2) {
+    if (d1 <= 0 || d2 <= 0 || d1 > (1ll << 30) || d2 > (1ll << 30)) {
+        fprintf(stderr,
+                "runtime error: morton_new_padded dims must be positive and <= 2^30, "
+                "got dims=[%lld, %lld] [E-SFC]\n",
+                (long long)d1, (long long)d2);
+        exit(1);
+    }
+    int64_t maxd = d1 > d2 ? d1 : d2;
+    int64_t pad = sn_sfc_next_pow2(maxd);
+    int64_t len = pad * pad;
+    if (len > (256ll * 1024 * 1024 - 64) / 8) {
+        fprintf(stderr,
+                "runtime error: morton_new_padded dims [%lld, %lld] (padded %lldx%lld) "
+                "exceed the 256 MB Elastic Lane reservation [E-SFC]\n",
+                (long long)d1, (long long)d2, (long long)pad, (long long)pad);
+        exit(1);
+    }
+    int64_t bytes = (int64_t)sizeof(SnMorton) + len * (int64_t)sizeof(int64_t);
+    SnMorton *m = (SnMorton *)sn_lane_alloc_fwd(0, bytes);
+    m->rc = 1;
+    m->kind = KIND_MORTON;
+    m->d1 = d1;
+    m->d2 = d2;
+    m->len = len;
+    m->pad_side = pad;
+    m->logical_len = d1 * d2;
+    memset(m->data, 0, (size_t)len * sizeof(int64_t));
+    return m;
+}
+
+void *sn_morton_new_padded(int64_t d1, int64_t d2) {
+    return sn_morton_build_padded(d1, d2);
+}
+
+void *sn_morton_from_lex_padded(void *src, int64_t d1, int64_t d2) {
+    if (d1 <= 0 || d2 <= 0) {
+        sn_morton_build_padded(d1, d2);
+    }
+    int64_t n = sn_list_len(src);
+    int64_t logical = d1 * d2;
+    if (n != logical) {
+        fprintf(stderr,
+                "runtime error: morton_from_lex_padded source holds %lld values, "
+                "dims [%lld, %lld] need %lld [E-SFC]\n",
+                (long long)n, (long long)d1, (long long)d2, (long long)logical);
+        exit(1);
+    }
+    SnMorton *m = (SnMorton *)sn_morton_build_padded(d1, d2);
+    const int64_t T = 8;
+    for (int64_t ti = 0; ti < d1; ti += T) {
+        for (int64_t tj = 0; tj < d2; tj += T) {
+            int64_t ie = ti + T < d1 ? ti + T : d1;
+            int64_t je = tj + T < d2 ? tj + T : d2;
+            for (int64_t i = ti; i < ie; i++) {
+                for (int64_t j = tj; j < je; j++) {
+                    m->data[sn_morton_interleave((uint64_t)i, (uint64_t)j)]
+                        = sn_list_get_i64(src, i * d2 + j);
+                }
+            }
+        }
+    }
+    return m;
+}
+
+void *sn_morton_from_bytes_padded(void *bytes, int64_t d1, int64_t d2) {
+    ByteArray *b = (ByteArray *)bytes;
+    if (!b || b->kind != KIND_BYTEARRAY) {
+        fprintf(stderr,
+                "runtime error: morton_from_bytes_padded expects a to_bytes blob "
+                "(a bytearray) [E-SFC]\n");
+        exit(1);
+    }
+    SnMorton *m = (SnMorton *)sn_morton_build_padded(d1, d2);
+    if (b->len < 24) {
+        fprintf(stderr,
+                "runtime error: morton_from_bytes_padded blob holds %lld bytes — "
+                "too short for the dims header [E-SFC]\n",
+                (long long)b->len);
+        exit(1);
+    }
+    int64_t hdr[3];
+    memcpy(hdr, b->data, sizeof hdr);
+    if (hdr[0] != d1 || hdr[1] != d2 || hdr[2] != m->len) {
+        fprintf(stderr,
+                "runtime error: morton_from_bytes_padded dims [%lld, %lld] (code len %lld) "
+                "do not match blob [%lld, %lld] (code len %lld) [E-SFC]\n",
+                (long long)d1, (long long)d2, (long long)m->len,
+                (long long)hdr[0], (long long)hdr[1], (long long)hdr[2]);
+        exit(1);
+    }
+    if (b->len != 24 + m->len * (int64_t)sizeof(int64_t)) {
+        fprintf(stderr,
+                "runtime error: morton_from_bytes_padded blob truncated [E-SFC]\n");
+        exit(1);
+    }
+    memcpy(m->data, b->data + 24, (size_t)m->len * sizeof(int64_t));
+    return m;
+}
+
+int64_t sn_morton_logical_len(void *p) {
+    return sn_morton_of(p, "morton_logical_len")->logical_len;
+}
+
 /* --- SnHilbert: the sorted-key lane (the order IS the index) ------------ */
 
 typedef struct SnHilbert {
@@ -3931,6 +4053,8 @@ typedef struct SnHilbert {
     int64_t cx0, cy0, cx1, cy1; /* the cached box (raw, unclipped) */
     int64_t ckmin, ckmax;       /* the cached range */
     int64_t ccached;            /* 1 once a range is cached */
+    int64_t dirty;              /* 1 when unordered inserts await rebuild */
+    int64_t epoch;              /* monotonically incremented on each rebuild */
 } SnHilbert;
 
 /* The Butz 1971 / Skilling 2004 loop (Θ(k), no direct LUT — A2 §2.2).
@@ -4005,6 +4129,8 @@ void *sn_hilbert_new(int64_t k) {
     h->ys = NULL;
     h->vals = NULL;
     h->ccached = 0;
+    h->dirty = 0;
+    h->epoch = 0;
     return h;
 }
 
@@ -4079,6 +4205,130 @@ void sn_hilbert_insert(void *p, int64_t x, int64_t y, int64_t v) {
     h->ccached = 0;
 }
 
+/* --- SFC Slice 2: out-of-order Hilbert inserts + rebuild-epoch ---------- */
+
+static void sn_hilbert_sift_down(int64_t *idx, const int64_t *keys,
+                                 int64_t start, int64_t end) {
+    int64_t root = start;
+    while (root * 2 + 1 < end) {
+        int64_t child = root * 2 + 1;
+        int64_t sw = root;
+        if (keys[idx[sw]] < keys[idx[child]] ||
+            (keys[idx[sw]] == keys[idx[child]] && idx[sw] < idx[child])) {
+            sw = child;
+        }
+        if (child + 1 < end &&
+            (keys[idx[sw]] < keys[idx[child + 1]] ||
+             (keys[idx[sw]] == keys[idx[child + 1]] && idx[sw] < idx[child + 1]))) {
+            sw = child + 1;
+        }
+        if (sw == root) return;
+        int64_t tmp = idx[root];
+        idx[root] = idx[sw];
+        idx[sw] = tmp;
+        root = sw;
+    }
+}
+
+/* Rebuild a dirty Hilbert lane in O(n log n): sorts by (key, insertion_order)
+   and deduplicates keeping the latest value per key (retraction/update
+   semantics). Increments h->epoch on every rebuild. */
+int64_t sn_hilbert_rebuild(void *p) {
+    SnHilbert *h = sn_hilbert_of(p, "hilbert_rebuild");
+    if (!h->dirty) return h->epoch;
+    int64_t n = h->len;
+    if (n > 1) {
+        int64_t *order = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        int64_t *nk = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        int64_t *nx = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        int64_t *ny = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        int64_t *nv = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        if (!order || !nk || !nx || !ny || !nv) {
+            fprintf(stderr, "runtime error: out of memory in hilbert_rebuild [E-SFC]\n");
+            exit(1);
+        }
+        for (int64_t i = 0; i < n; i++) order[i] = i;
+        /* Heapsort by (key, original_index) — deterministic O(n log n), O(1) stack. */
+        for (int64_t start = n / 2 - 1; start >= 0; start--) {
+            sn_hilbert_sift_down(order, h->keys, start, n);
+        }
+        for (int64_t end = n - 1; end > 0; end--) {
+            int64_t tmp = order[0];
+            order[0] = order[end];
+            order[end] = tmp;
+            sn_hilbert_sift_down(order, h->keys, 0, end);
+        }
+        /* Compact and deduplicate, keeping the latest insertion for equal keys. */
+        int64_t w = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t src = order[i];
+            int64_t k = h->keys[src];
+            if (w > 0 && nk[w - 1] == k) {
+                nx[w - 1] = h->xs[src];
+                ny[w - 1] = h->ys[src];
+                nv[w - 1] = h->vals[src];
+            } else {
+                nk[w] = k;
+                nx[w] = h->xs[src];
+                ny[w] = h->ys[src];
+                nv[w] = h->vals[src];
+                w++;
+            }
+        }
+        memcpy(h->keys, nk, (size_t)w * sizeof(int64_t));
+        memcpy(h->xs, nx, (size_t)w * sizeof(int64_t));
+        memcpy(h->ys, ny, (size_t)w * sizeof(int64_t));
+        memcpy(h->vals, nv, (size_t)w * sizeof(int64_t));
+        h->len = w;
+        free(order);
+        free(nk);
+        free(nx);
+        free(ny);
+        free(nv);
+    }
+    h->dirty = 0;
+    h->epoch++;
+    h->ccached = 0;
+    return h->epoch;
+}
+
+void sn_hilbert_insert_unordered(void *p, int64_t x, int64_t y, int64_t v) {
+    SnHilbert *h = sn_hilbert_of(p, "hilbert_insert_unordered");
+    int64_t side = 1ll << h->k;
+    if (x < 0 || x >= side || y < 0 || y >= side) {
+        fprintf(stderr,
+                "runtime error: hilbert point (%lld, %lld) out of the 2^%lld "
+                "grid — the d=2 key space is bounds-checked [E-SFC]\n",
+                (long long)x, (long long)y, (long long)h->k);
+        exit(1);
+    }
+    int64_t key = sn_hilbert_encode(x, y, side);
+    if (h->len > 0 && key <= h->keys[h->len - 1]) {
+        h->dirty = 1;
+    }
+    sn_hilbert_grow(h);
+    h->keys[h->len] = key;
+    h->xs[h->len] = x;
+    h->ys[h->len] = y;
+    h->vals[h->len] = v;
+    h->len++;
+    h->ccached = 0;
+}
+
+int64_t sn_hilbert_is_dirty(void *p) {
+    return sn_hilbert_of(p, "hilbert_is_dirty")->dirty ? 1 : 0;
+}
+
+int64_t sn_hilbert_epoch(void *p) {
+    return sn_hilbert_of(p, "hilbert_epoch")->epoch;
+}
+
+static inline void sn_hilbert_ensure_sorted(SnHilbert *h) {
+    if (__builtin_expect(h->dirty != 0, 0)) {
+        sn_hilbert_rebuild(h);
+    }
+}
+
 /* The binary search over the sorted lane (the order IS the index —
    no auxiliary hash; A2 §3). */
 static int64_t sn_hilbert_lower_bound(SnHilbert *h, int64_t key) {
@@ -4092,6 +4342,7 @@ static int64_t sn_hilbert_lower_bound(SnHilbert *h, int64_t key) {
 }
 
 static int64_t sn_hilbert_find(SnHilbert *h, int64_t key) {
+    sn_hilbert_ensure_sorted(h);
     int64_t i = sn_hilbert_lower_bound(h, key);
     if (i < h->len && h->keys[i] == key) return i;
     return -1;
@@ -4188,6 +4439,7 @@ int64_t sn_hilbert_dy(int64_t c, int64_t k) {
 
 static int64_t sn_hilbert_entry_col(SnHilbert *h, int64_t idx, int64_t *col,
                                     const char *op) {
+    sn_hilbert_ensure_sorted(h);
     if (idx < 0 || idx >= h->len) {
         fprintf(stderr,
                 "runtime error: hilbert entry index %lld out of range [0, "
@@ -4224,6 +4476,123 @@ int64_t sn_hilbert_entry_val(void *p, int64_t idx) {
    Tropf–Herzog range. Θ(perimeter·k); the Lawder–King Θ(k) hix
    descent is the documented slice-2 refinement. Returns 0 when the
    clipped box is empty. */
+/* --- SFC Slice 2: Lawder-King Theta(k) BIGMIN Hilbert box descent -------
+   Matches sn_hilbert_encode's exact 4-state orientation automaton:
+     state 0: standard  (rx, ry) -> q = (3*rx)^ry
+     state 1: swap(x,y)
+     state 2: flip & swap
+     state 3: flip both                                                     */
+static const uint8_t SN_HILB_QX[4][4]   = {{0,0,1,1},{0,1,1,0},{1,0,0,1},{1,1,0,0}};
+static const uint8_t SN_HILB_QY[4][4]   = {{0,1,1,0},{0,0,1,1},{1,1,0,0},{1,0,0,1}};
+static const uint8_t SN_HILB_NEXT[4][4] = {{1,0,0,2},{0,1,1,3},{3,2,2,0},{2,3,3,1}};
+
+static inline int sn_hilb_rect_hits(int64_t sx, int64_t sy, int64_t half,
+                                    int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    return (sx + half - 1 >= x0) && (sx <= x1) &&
+           (sy + half - 1 >= y0) && (sy <= y1);
+}
+
+/* Greedy Theta(k) descent for the minimum Hilbert code inside an
+   intersecting sub-square (ox, oy) of side 2^(bit+1). */
+static int64_t sn_hilb_min_in_sub(int bit, int64_t ox, int64_t oy, int st,
+                                  int64_t prefix,
+                                  int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    for (; bit >= 0; bit--) {
+        int64_t half = 1ll << bit;
+        for (int q = 0; q < 4; q++) {
+            int64_t sx = ox + (int64_t)SN_HILB_QX[st][q] * half;
+            int64_t sy = oy + (int64_t)SN_HILB_QY[st][q] * half;
+            if (sn_hilb_rect_hits(sx, sy, half, x0, y0, x1, y1)) {
+                prefix |= ((int64_t)q << (2 * bit));
+                ox = sx;
+                oy = sy;
+                st = SN_HILB_NEXT[st][q];
+                break;
+            }
+        }
+    }
+    return prefix;
+}
+
+/* Greedy Theta(k) descent for the maximum Hilbert code inside an
+   intersecting box [x0, x1] x [y0, y1]. */
+static int64_t sn_hilb_max_in_box(int64_t k,
+                                  int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    int64_t ox = 0, oy = 0, code = 0;
+    int st = 0;
+    for (int bit = (int)k - 1; bit >= 0; bit--) {
+        int64_t half = 1ll << bit;
+        for (int q = 3; q >= 0; q--) {
+            int64_t sx = ox + (int64_t)SN_HILB_QX[st][q] * half;
+            int64_t sy = oy + (int64_t)SN_HILB_QY[st][q] * half;
+            if (sn_hilb_rect_hits(sx, sy, half, x0, y0, x1, y1)) {
+                code |= ((int64_t)q << (2 * bit));
+                ox = sx;
+                oy = sy;
+                st = SN_HILB_NEXT[st][q];
+                break;
+            }
+        }
+    }
+    return code;
+}
+
+/* Lawder-King BIGMIN: smallest Hilbert code >= target whose (x, y) lies
+   inside [x0, x1] x [y0, y1], or -1 if none exists. Strictly O(k):
+   follows target's branch once (depth <= k) and remembers the deepest
+   fallback quadrant q > tq that intersects the box, then runs a single
+   greedy descent from that fallback. Zero recursion! */
+static int64_t sn_hilbert_bigmin(int64_t k,
+                                 int64_t x0, int64_t y0, int64_t x1, int64_t y1,
+                                 int64_t target) {
+    int64_t max_code = (1ll << (2 * k)) - 1;
+    if (target < 0) target = 0;
+    if (target > max_code) return -1;
+
+    int64_t ox = 0, oy = 0, prefix = 0;
+    int st = 0;
+
+    int has_fb = 0;
+    int fb_bit = 0, fb_st = 0;
+    int64_t fb_ox = 0, fb_oy = 0, fb_prefix = 0;
+
+    for (int bit = (int)k - 1; bit >= 0; bit--) {
+        int64_t half = 1ll << bit;
+        int tq = (int)((target >> (2 * bit)) & 3ll);
+
+        /* Record the first quadrant q > tq that intersects the box as
+           the deepest fallback if target's branch has no valid point. */
+        for (int q = tq + 1; q < 4; q++) {
+            int64_t sx = ox + (int64_t)SN_HILB_QX[st][q] * half;
+            int64_t sy = oy + (int64_t)SN_HILB_QY[st][q] * half;
+            if (sn_hilb_rect_hits(sx, sy, half, x0, y0, x1, y1)) {
+                has_fb = 1;
+                fb_bit = bit - 1;
+                fb_ox = sx;
+                fb_oy = sy;
+                fb_st = SN_HILB_NEXT[st][q];
+                fb_prefix = prefix | ((int64_t)q << (2 * bit));
+                break;
+            }
+        }
+
+        /* Follow target's own quadrant if it intersects the box. */
+        int64_t sx = ox + (int64_t)SN_HILB_QX[st][tq] * half;
+        int64_t sy = oy + (int64_t)SN_HILB_QY[st][tq] * half;
+        if (!sn_hilb_rect_hits(sx, sy, half, x0, y0, x1, y1)) {
+            if (!has_fb) return -1;
+            return sn_hilb_min_in_sub(fb_bit, fb_ox, fb_oy, fb_st, fb_prefix,
+                                      x0, y0, x1, y1);
+        }
+        prefix |= ((int64_t)tq << (2 * bit));
+        ox = sx;
+        oy = sy;
+        st = SN_HILB_NEXT[st][tq];
+    }
+    /* target itself lies inside the box. */
+    return prefix;
+}
+
 static int sn_hilbert_box_range(SnHilbert *h, int64_t x0, int64_t y0,
                                 int64_t x1, int64_t y1,
                                 int64_t *kmin, int64_t *kmax) {
@@ -4233,42 +4602,55 @@ static int sn_hilbert_box_range(SnHilbert *h, int64_t x0, int64_t y0,
     if (x1 > side - 1) x1 = side - 1;
     if (y1 > side - 1) y1 = side - 1;
     if (x0 > x1 || y0 > y1) return 0;
-    int64_t lo = INT64_MAX, hi = INT64_MIN;
-    for (int64_t x = x0; x <= x1; x++) {
-        int64_t a = sn_hilbert_encode(x, y0, side);
-        int64_t b = sn_hilbert_encode(x, y1, side);
-        if (a < lo) lo = a;
-        if (a > hi) hi = a;
-        if (b < lo) lo = b;
-        if (b > hi) hi = b;
-    }
-    for (int64_t y = y0; y <= y1; y++) {
-        int64_t a = sn_hilbert_encode(x0, y, side);
-        int64_t b = sn_hilbert_encode(x1, y, side);
-        if (a < lo) lo = a;
-        if (a > hi) hi = a;
-        if (b < lo) lo = b;
-        if (b > hi) hi = b;
-    }
-    *kmin = lo;
-    *kmax = hi;
+    *kmin = sn_hilb_min_in_sub((int)h->k - 1, 0, 0, 0, 0, x0, y0, x1, y1);
+    *kmax = sn_hilb_max_in_box(h->k, x0, y0, x1, y1);
     return 1;
 }
 
-/* The segment advance: from `idx` (INCLUSIVE), skip entries whose key
-   is in range but whose point is outside the box, and stop at the
-   first in-box entry — or at the range's end (-1). The entries in
-   [kmin, kmax] are the box's segments (A2's S_q/(2d) cluster law:
-   the scan touches exactly the range, never the whole lane). */
+/* Galloping (exponential) lower_bound starting from `lo`: O(log(delta))
+   when jumping between adjacent Hilbert box segments. */
+static int64_t sn_hilbert_lower_bound_from(SnHilbert *h, int64_t lo, int64_t key) {
+    int64_t n = h->len;
+    if (lo >= n || h->keys[lo] >= key) return lo;
+    int64_t step = 1;
+    int64_t hi = lo + step;
+    while (hi < n && h->keys[hi] < key) {
+        lo = hi;
+        step <<= 1;
+        hi = lo + step;
+    }
+    if (hi > n) hi = n;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (h->keys[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* Lawder-King BIGMIN segment advance: when `idx` lands outside the box,
+   compute BIGMIN(keys[idx] + 1, box) in Theta(k) and gallop directly to
+   the next curve segment entering the box instead of linearly scanning
+   out-of-box points. */
 static int64_t sn_hilbert_box_advance(SnHilbert *h, int64_t x0, int64_t y0,
                                       int64_t x1, int64_t y1, int64_t kmax,
                                       int64_t idx) {
+    int64_t side = 1ll << h->k;
+    int64_t cx0 = x0 < 0 ? 0 : x0;
+    int64_t cy0 = y0 < 0 ? 0 : y0;
+    int64_t cx1 = x1 > side - 1 ? side - 1 : x1;
+    int64_t cy1 = y1 > side - 1 ? side - 1 : y1;
+    if (cx0 > cx1 || cy0 > cy1) return -1;
+
     while (idx < h->len && h->keys[idx] <= kmax) {
-        if (h->xs[idx] >= x0 && h->xs[idx] <= x1
-            && h->ys[idx] >= y0 && h->ys[idx] <= y1) {
+        if (h->xs[idx] >= cx0 && h->xs[idx] <= cx1
+            && h->ys[idx] >= cy0 && h->ys[idx] <= cy1) {
             return idx;
         }
-        idx++;
+        int64_t next_k = sn_hilbert_bigmin(h->k, cx0, cy0, cx1, cy1,
+                                           h->keys[idx] + 1);
+        if (next_k < 0 || next_k > kmax) return -1;
+        idx = sn_hilbert_lower_bound_from(h, idx + 1, next_k);
     }
     return -1;
 }
@@ -4276,6 +4658,7 @@ static int64_t sn_hilbert_box_advance(SnHilbert *h, int64_t x0, int64_t y0,
 int64_t sn_hilbert_box_first(void *p, int64_t x0, int64_t y0,
                              int64_t x1, int64_t y1) {
     SnHilbert *h = sn_hilbert_of(p, "hilbert_box_first");
+    sn_hilbert_ensure_sorted(h);
     int64_t kmin, kmax;
     if (!sn_hilbert_box_range(h, x0, y0, x1, y1, &kmin, &kmax)) return -1;
     if (h->len == 0) return -1;
@@ -4295,6 +4678,7 @@ int64_t sn_hilbert_box_first(void *p, int64_t x0, int64_t y0,
 int64_t sn_hilbert_box_next(void *p, int64_t x0, int64_t y0, int64_t x1,
                             int64_t y1, int64_t idx) {
     SnHilbert *h = sn_hilbert_of(p, "hilbert_box_next");
+    sn_hilbert_ensure_sorted(h);
     int64_t kmax;
     if (h->ccached && h->cx0 == x0 && h->cy0 == y0 && h->cx1 == x1 && h->cy1 == y1) {
         /* the same query's chain: the cached range (the O(1)

@@ -1968,6 +1968,68 @@ impl Cx<'_> {
                 ));
                 (r, Type::Int)
             }
+            "morton_new_padded" => {
+                let d1 = self.sfc_i(&vs, 0);
+                let d2 = self.sfc_i(&vs, 1);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_morton_new_padded(i64 {d1}, i64 {d2})"));
+                (r, Type::Morton(Box::new(Type::Int), Vec::new()))
+            }
+            "morton_from_lex_padded" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let d1 = self.sfc_i(&vs, 1);
+                let d2 = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_morton_from_lex_padded(ptr {p}, i64 {d1}, i64 {d2})"));
+                (r, Type::Morton(Box::new(Type::Int), Vec::new()))
+            }
+            "morton_from_bytes_padded" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let d1 = self.sfc_i(&vs, 1);
+                let d2 = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_morton_from_bytes_padded(ptr {p}, i64 {d1}, i64 {d2})"));
+                (r, Type::Morton(Box::new(Type::Int), Vec::new()))
+            }
+            "morton_logical_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton_logical_len(ptr {p})"));
+                (r, Type::Int)
+            }
+            "hilbert_insert_unordered" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let v = self.sfc_i(&vs, 3);
+                self.line(&format!("call void @sn_hilbert_insert_unordered(ptr {p}, i64 {x}, i64 {y}, i64 {v})"));
+                ("0".into(), Type::Void)
+            }
+            "hilbert_rebuild" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert_rebuild(ptr {p})"));
+                (r, Type::Int)
+            }
+            "hilbert_epoch" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert_epoch(ptr {p})"));
+                (r, Type::Int)
+            }
+            "hilbert_is_dirty" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert_is_dirty(ptr {p})"));
+                (r, Type::Bool)
+            }
             "sfc_path" => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_sfc_path()"));
