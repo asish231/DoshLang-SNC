@@ -88,6 +88,8 @@ enum {
        the defense-in-depth backstop). */
     KIND_MORTON = 10,
     KIND_HILBERT = 11,
+    KIND_MORTON3 = 12,
+    KIND_HILBERT3 = 13,
     KIND_USER = 100
 };
 
@@ -3468,6 +3470,38 @@ void sn_wave_stream_free(void *stream) {
     free(st);
 }
 
+static void wave_drain_push_a(int64_t sender, int64_t seq, int64_t a, int64_t b, void *out) {
+    (void)sender; (void)seq; (void)b;
+    sn_list_push_i64(out, a);
+}
+
+static void wave_drain_push_b(int64_t sender, int64_t seq, int64_t a, int64_t b, void *out) {
+    (void)sender; (void)seq; (void)a;
+    sn_list_push_i64(out, b);
+}
+
+int64_t sn_wave_stream_len(void *stream) {
+    SnWaveStream *st = (SnWaveStream *)stream;
+    if (!st) return 0;
+    int64_t total = 0;
+    for (int64_t t = 0; t < st->ntiles; t++) {
+        total += st->tiles[t].len;
+    }
+    return total;
+}
+
+void *sn_wave_stream_drain_a(void *stream) {
+    void *lst = sn_list_new(0);
+    sn_wave_stream_drain(stream, wave_drain_push_a, lst);
+    return lst;
+}
+
+void *sn_wave_stream_drain_b(void *stream) {
+    void *lst = sn_list_new(0);
+    sn_wave_stream_drain(stream, wave_drain_push_b, lst);
+    return lst;
+}
+
 void sn_wave_tile_range(int64_t tid, int64_t ntiles, int64_t total,
                         int64_t *out_lo, int64_t *out_hi) {
     if (ntiles <= 0 || total <= 0 || tid < 0 || tid >= ntiles) {
@@ -4704,6 +4738,776 @@ int64_t sn_hilbert_box_next(void *p, int64_t x0, int64_t y0, int64_t x1,
         exit(1);
     }
     return sn_hilbert_box_advance(h, x0, y0, x1, y1, kmax, idx + 1);
+}
+
+/* ===================================================================== */
+/*  Track #3: 3D Morton, nD Hilbert (Hamilton/Skilling), & 3D Hilbert    */
+/*  with Lawder-King Theta(k) 3D BIGMIN + Unordered Rebuild-Epoch        */
+/* ===================================================================== */
+
+#define SN_SFC_3D_MASK 0x1249249249249249ULL
+
+static uint64_t sn_sfc_part1by2_soft(uint64_t x) {
+    x &= 0x1fffffULL; /* 21 bits -> 63-bit signed-safe code */
+    x = (x | (x << 32)) & 0x001f00000000ffffULL;
+    x = (x | (x << 16)) & 0x001f0000ff0000ffULL;
+    x = (x | (x <<  8)) & 0x100f00f00f00f00fULL;
+    x = (x | (x <<  4)) & 0x10c30c30c30c30c3ULL;
+    x = (x | (x <<  2)) & 0x1249249249249249ULL;
+    return x;
+}
+
+static uint64_t sn_sfc_compact1by2_soft(uint64_t x) {
+    x &= 0x1249249249249249ULL;
+    x = (x | (x >>  2)) & 0x10c30c30c30c30c3ULL;
+    x = (x | (x >>  4)) & 0x100f00f00f00f00fULL;
+    x = (x | (x >>  8)) & 0x001f0000ff0000ffULL;
+    x = (x | (x >> 16)) & 0x001f00000000ffffULL;
+    x = (x | (x >> 32)) & 0x00000000001fffffULL;
+    return x;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("bmi2")))
+#endif
+static uint64_t sn_morton3_interleave_bmi2(uint64_t x, uint64_t y, uint64_t z) {
+    return _pdep_u64(x, SN_SFC_3D_MASK)
+         | _pdep_u64(y, SN_SFC_3D_MASK << 1)
+         | _pdep_u64(z, SN_SFC_3D_MASK << 2);
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("bmi2")))
+#endif
+static void sn_morton3_deinterleave_bmi2(uint64_t m, uint64_t *x, uint64_t *y, uint64_t *z) {
+    *x = _pext_u64(m, SN_SFC_3D_MASK);
+    *y = _pext_u64(m, SN_SFC_3D_MASK << 1);
+    *z = _pext_u64(m, SN_SFC_3D_MASK << 2);
+}
+#endif
+
+static uint64_t sn_morton3_interleave(uint64_t x, uint64_t y, uint64_t z) {
+    if (sn_sfc_bmi2_ready()) {
+#if defined(__x86_64__) || defined(_M_X64)
+        return sn_morton3_interleave_bmi2(x, y, z);
+#endif
+    }
+    return sn_sfc_part1by2_soft(x)
+         | (sn_sfc_part1by2_soft(y) << 1)
+         | (sn_sfc_part1by2_soft(z) << 2);
+}
+
+static void sn_morton3_deinterleave(uint64_t m, uint64_t *x, uint64_t *y, uint64_t *z) {
+    if (sn_sfc_bmi2_ready()) {
+#if defined(__x86_64__) || defined(_M_X64)
+        sn_morton3_deinterleave_bmi2(m, x, y, z);
+        return;
+#endif
+    }
+    *x = sn_sfc_compact1by2_soft(m);
+    *y = sn_sfc_compact1by2_soft(m >> 1);
+    *z = sn_sfc_compact1by2_soft(m >> 2);
+}
+
+int64_t sn_morton3_index(int64_t x, int64_t y, int64_t z) {
+    if (x < 0 || y < 0 || z < 0 || x >= (1ll << 21) || y >= (1ll << 21) || z >= (1ll << 21)) {
+        fprintf(stderr, "runtime error: morton3_index(%lld, %lld, %lld) out of range [0, 2^21) [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z);
+        exit(1);
+    }
+    return (int64_t)sn_morton3_interleave((uint64_t)x, (uint64_t)y, (uint64_t)z);
+}
+
+int64_t sn_morton3_x(int64_t c) {
+    uint64_t x, y, z;
+    sn_morton3_deinterleave((uint64_t)c, &x, &y, &z);
+    return (int64_t)x;
+}
+
+int64_t sn_morton3_y(int64_t c) {
+    uint64_t x, y, z;
+    sn_morton3_deinterleave((uint64_t)c, &x, &y, &z);
+    return (int64_t)y;
+}
+
+int64_t sn_morton3_z(int64_t c) {
+    uint64_t x, y, z;
+    sn_morton3_deinterleave((uint64_t)c, &x, &y, &z);
+    return (int64_t)z;
+}
+
+typedef struct SnMorton3 {
+    int64_t rc;
+    int64_t kind; /* KIND_MORTON3 */
+    int64_t d1, d2, d3;
+    int64_t pad_side;
+    int64_t len;         /* pad_side^3 */
+    int64_t logical_len; /* d1 * d2 * d3 */
+    int64_t data[];
+} SnMorton3;
+
+static SnMorton3 *sn_morton3_of(void *p, const char *op) {
+    SnMorton3 *m = (SnMorton3 *)p;
+    if (!m || m->kind != KIND_MORTON3) {
+        fprintf(stderr, "runtime error: %s expects a morton3 grid [E-SFC]\n", op);
+        exit(1);
+    }
+    return m;
+}
+
+void *sn_morton3_new(int64_t d1, int64_t d2, int64_t d3) {
+    if (d1 <= 0 || d2 <= 0 || d3 <= 0) {
+        fprintf(stderr, "runtime error: morton3_new dims [%lld, %lld, %lld] must be > 0 [E-SFC]\n",
+                (long long)d1, (long long)d2, (long long)d3);
+        exit(1);
+    }
+    int64_t mx = d1 > d2 ? d1 : d2;
+    if (d3 > mx) mx = d3;
+    int64_t pad = 1;
+    while (pad < mx) {
+        if (pad > (1ll << 20)) {
+            fprintf(stderr, "runtime error: morton3_new dim %lld exceeds 2^21 [E-SFC]\n", (long long)mx);
+            exit(1);
+        }
+        pad <<= 1;
+    }
+    if (pad > 256) {
+        /* pad^3 * 8 <= 256MB => pad <= 322, power of 2 => pad <= 256 (128MB) */
+        fprintf(stderr, "runtime error: morton3_new padded side %lld exceeds 256 MB lane cap [E-SFC]\n", (long long)pad);
+        exit(1);
+    }
+    int64_t len = pad * pad * pad;
+    int64_t bytes = (int64_t)sizeof(SnMorton3) + len * (int64_t)sizeof(int64_t);
+    SnMorton3 *m = (SnMorton3 *)sn_lane_alloc_fwd(0, bytes);
+    m->rc = 1;
+    m->kind = KIND_MORTON3;
+    m->d1 = d1;
+    m->d2 = d2;
+    m->d3 = d3;
+    m->pad_side = pad;
+    m->len = len;
+    m->logical_len = d1 * d2 * d3;
+    memset(m->data, 0, (size_t)len * sizeof(int64_t));
+    return m;
+}
+
+int64_t sn_morton3_get(void *p, int64_t x, int64_t y, int64_t z) {
+    SnMorton3 *m = sn_morton3_of(p, "morton3_get");
+    if (x < 0 || x >= m->d1 || y < 0 || y >= m->d2 || z < 0 || z >= m->d3) {
+        fprintf(stderr, "runtime error: morton3_get(%lld, %lld, %lld) out of bounds [%lld, %lld, %lld] [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z,
+                (long long)m->d1, (long long)m->d2, (long long)m->d3);
+        exit(1);
+    }
+    return m->data[sn_morton3_interleave((uint64_t)x, (uint64_t)y, (uint64_t)z)];
+}
+
+void sn_morton3_set(void *p, int64_t x, int64_t y, int64_t z, int64_t v) {
+    SnMorton3 *m = sn_morton3_of(p, "morton3_set");
+    if (x < 0 || x >= m->d1 || y < 0 || y >= m->d2 || z < 0 || z >= m->d3) {
+        fprintf(stderr, "runtime error: morton3_set(%lld, %lld, %lld) out of bounds [%lld, %lld, %lld] [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z,
+                (long long)m->d1, (long long)m->d2, (long long)m->d3);
+        exit(1);
+    }
+    m->data[sn_morton3_interleave((uint64_t)x, (uint64_t)y, (uint64_t)z)] = v;
+}
+
+int64_t sn_morton3_len(void *p) { return sn_morton3_of(p, "morton3_len")->len; }
+int64_t sn_morton3_logical_len(void *p) { return sn_morton3_of(p, "morton3_logical_len")->logical_len; }
+
+int64_t sn_morton3_scan_get(void *p, int64_t k) {
+    SnMorton3 *m = sn_morton3_of(p, "morton3_scan_get");
+    if (k < 0 || k >= m->len) {
+        fprintf(stderr, "runtime error: morton3_scan_get(%lld) out of range [0, %lld) [E-SFC]\n",
+                (long long)k, (long long)m->len);
+        exit(1);
+    }
+    return m->data[k];
+}
+
+/* ---- Hamilton (2008) exact nD Hilbert recurrence (n in [2, 8]) ---- */
+
+static inline uint32_t sn_hilb_ror(uint32_t x, uint32_t s, uint32_t n) {
+    uint32_t mask = (1u << n) - 1u;
+    s %= n;
+    return ((x >> s) | (x << (n - s))) & mask;
+}
+
+static inline uint32_t sn_hilb_rol(uint32_t x, uint32_t s, uint32_t n) {
+    uint32_t mask = (1u << n) - 1u;
+    s %= n;
+    return ((x << s) | (x >> (n - s))) & mask;
+}
+
+static inline uint32_t sn_hilb_gc(uint32_t w) { return w ^ (w >> 1); }
+
+static inline uint32_t sn_hilb_gc_inv(uint32_t g, uint32_t n) {
+    uint32_t w = g;
+    for (uint32_t sh = 1; sh < n; sh <<= 1) w ^= (w >> sh);
+    return w;
+}
+
+static inline uint32_t sn_hilb_tsb(uint32_t x) {
+    uint32_t c = 0;
+    while ((x & 1u) != 0u) { c++; x >>= 1; }
+    return c;
+}
+
+static inline uint32_t sn_hilb_sub_e(uint32_t w) {
+    if (w == 0u) return 0u;
+    return sn_hilb_gc(2u * ((w - 1u) / 2u));
+}
+
+static inline uint32_t sn_hilb_sub_d(uint32_t w, uint32_t n) {
+    if (w == 0u) return 0u;
+    if ((w & 1u) == 0u) return sn_hilb_tsb(w - 1u) % n;
+    return sn_hilb_tsb(w) % n;
+}
+
+int64_t sn_hilbert_nd_code(void *coords_list, int64_t k) {
+    int64_t n = sn_list_len(coords_list);
+    if (n < 2 || n > 8 || k < 1 || n * k > 62) {
+        fprintf(stderr, "runtime error: hilbert_nd_code invalid dims=%lld k=%lld (require 2<=n<=8, n*k<=62) [E-SFC]\n",
+                (long long)n, (long long)k);
+        exit(1);
+    }
+    uint64_t coords[8];
+    int64_t side = 1ll << k;
+    for (int64_t dim = 0; dim < n; dim++) {
+        int64_t c = sn_list_get_i64(coords_list, dim);
+        if (c < 0 || c >= side) {
+            fprintf(stderr, "runtime error: hilbert_nd_code coord[%lld]=%lld out of [0, %lld) [E-SFC]\n",
+                    (long long)dim, (long long)c, (long long)side);
+            exit(1);
+        }
+        coords[dim] = (uint64_t)c;
+    }
+    uint32_t un = (uint32_t)n;
+    uint32_t e = 0, d = 0;
+    uint64_t h = 0;
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t l = 0;
+        for (uint32_t dim = 0; dim < un; dim++) {
+            l |= (uint32_t)(((coords[dim] >> i) & 1ULL) << dim);
+        }
+        uint32_t t = sn_hilb_ror(l ^ e, d + 1u, un);
+        uint32_t w = sn_hilb_gc_inv(t, un);
+        h = (h << un) | (uint64_t)w;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, un);
+        d = (d + sn_hilb_sub_d(w, un) + 1u) % un;
+    }
+    return (int64_t)h;
+}
+
+void *sn_hilbert_nd_decode(int64_t code, int64_t dims, int64_t k) {
+    if (dims < 2 || dims > 8 || k < 1 || dims * k > 62) {
+        fprintf(stderr, "runtime error: hilbert_nd_decode invalid dims=%lld k=%lld (require 2<=n<=8, n*k<=62) [E-SFC]\n",
+                (long long)dims, (long long)k);
+        exit(1);
+    }
+    int64_t max_code = (1ll << (dims * k)) - 1;
+    if (code < 0 || code > max_code) {
+        fprintf(stderr, "runtime error: hilbert_nd_decode code=%lld out of [0, %lld] [E-SFC]\n",
+                (long long)code, (long long)max_code);
+        exit(1);
+    }
+    uint32_t un = (uint32_t)dims;
+    uint32_t mask = (1u << un) - 1u;
+    uint32_t e = 0, d = 0;
+    int64_t coords[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t w = (uint32_t)(((uint64_t)code >> (i * dims)) & mask);
+        uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, un) ^ e;
+        for (uint32_t dim = 0; dim < un; dim++) {
+            coords[dim] |= ((int64_t)((l >> dim) & 1u)) << i;
+        }
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, un);
+        d = (d + sn_hilb_sub_d(w, un) + 1u) % un;
+    }
+    void *lst = sn_list_new(0);
+    for (int64_t dim = 0; dim < dims; dim++) {
+        sn_list_push_i64(lst, coords[dim]);
+    }
+    return lst;
+}
+
+/* ---- 3D Hilbert (k in [1, 20], 60-bit code space) ---- */
+
+static void sn_hilbert3_check_k(int64_t k, const char *op) {
+    if (k < 1 || k > 20) {
+        fprintf(stderr, "runtime error: %s order k=%lld out of range [1, 20] [E-SFC]\n", op, (long long)k);
+        exit(1);
+    }
+}
+
+int64_t sn_hilbert3_code(int64_t x, int64_t y, int64_t z, int64_t k) {
+    sn_hilbert3_check_k(k, "hilbert3_code");
+    int64_t side = 1ll << k;
+    if (x < 0 || x >= side || y < 0 || y >= side || z < 0 || z >= side) {
+        fprintf(stderr, "runtime error: hilbert3_code(%lld,%lld,%lld) out of [0, %lld) [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z, (long long)side);
+        exit(1);
+    }
+    uint32_t e = 0, d = 0;
+    uint64_t h = 0;
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t l = (uint32_t)(((x >> i) & 1ll) | (((y >> i) & 1ll) << 1) | (((z >> i) & 1ll) << 2));
+        uint32_t t = sn_hilb_ror(l ^ e, d + 1u, 3u);
+        uint32_t w = sn_hilb_gc_inv(t, 3u);
+        h = (h << 3) | (uint64_t)w;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+        d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+    }
+    return (int64_t)h;
+}
+
+static void sn_hilbert3_decode_xyz(int64_t c, int64_t k, int64_t *ox, int64_t *oy, int64_t *oz) {
+    sn_hilbert3_check_k(k, "hilbert3_decode");
+    uint32_t e = 0, d = 0;
+    int64_t x = 0, y = 0, z = 0;
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t w = (uint32_t)(((uint64_t)c >> (3 * i)) & 7ULL);
+        uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+        x |= ((int64_t)(l & 1u)) << i;
+        y |= ((int64_t)((l >> 1) & 1u)) << i;
+        z |= ((int64_t)((l >> 2) & 1u)) << i;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+        d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+    }
+    *ox = x; *oy = y; *oz = z;
+}
+
+int64_t sn_hilbert3_dx(int64_t c, int64_t k) { int64_t x, y, z; sn_hilbert3_decode_xyz(c, k, &x, &y, &z); return x; }
+int64_t sn_hilbert3_dy(int64_t c, int64_t k) { int64_t x, y, z; sn_hilbert3_decode_xyz(c, k, &x, &y, &z); return y; }
+int64_t sn_hilbert3_dz(int64_t c, int64_t k) { int64_t x, y, z; sn_hilbert3_decode_xyz(c, k, &x, &y, &z); return z; }
+
+/* ---- 3D Lawder-King Theta(k) BIGMIN & Exact 3D Box Range ---- */
+
+static inline int sn_hilb3_box_hits(int64_t ox, int64_t oy, int64_t oz, int64_t half,
+                                    int64_t x0, int64_t y0, int64_t z0,
+                                    int64_t x1, int64_t y1, int64_t z1) {
+    return ox <= x1 && ox + half - 1 >= x0
+        && oy <= y1 && oy + half - 1 >= y0
+        && oz <= z1 && oz + half - 1 >= z0;
+}
+
+static int64_t sn_hilb3_min_in_sub(int bit, int64_t ox, int64_t oy, int64_t oz,
+                                   uint32_t e, uint32_t d, int64_t prefix,
+                                   int64_t x0, int64_t y0, int64_t z0,
+                                   int64_t x1, int64_t y1, int64_t z1) {
+    for (int b = bit; b >= 0; b--) {
+        int64_t half = 1ll << b;
+        for (uint32_t w = 0; w < 8u; w++) {
+            uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+            int64_t sx = ox + (int64_t)(l & 1u) * half;
+            int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+            int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+            if (sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+                prefix |= ((int64_t)w << (3 * b));
+                ox = sx; oy = sy; oz = sz;
+                e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+                d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+                break;
+            }
+        }
+    }
+    return prefix;
+}
+
+static int64_t sn_hilb3_max_in_box(int64_t k,
+                                   int64_t x0, int64_t y0, int64_t z0,
+                                   int64_t x1, int64_t y1, int64_t z1) {
+    int64_t ox = 0, oy = 0, oz = 0, prefix = 0;
+    uint32_t e = 0, d = 0;
+    for (int b = (int)k - 1; b >= 0; b--) {
+        int64_t half = 1ll << b;
+        for (int wi = 7; wi >= 0; wi--) {
+            uint32_t w = (uint32_t)wi;
+            uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+            int64_t sx = ox + (int64_t)(l & 1u) * half;
+            int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+            int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+            if (sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+                prefix |= ((int64_t)w << (3 * b));
+                ox = sx; oy = sy; oz = sz;
+                e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+                d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+                break;
+            }
+        }
+    }
+    return prefix;
+}
+
+static int64_t sn_hilbert3_bigmin(int64_t k,
+                                  int64_t x0, int64_t y0, int64_t z0,
+                                  int64_t x1, int64_t y1, int64_t z1,
+                                  int64_t target) {
+    int64_t max_code = (1ll << (3 * k)) - 1;
+    if (target < 0) target = 0;
+    if (target > max_code) return -1;
+
+    int64_t ox = 0, oy = 0, oz = 0, prefix = 0;
+    uint32_t e = 0, d = 0;
+
+    int has_fb = 0;
+    int fb_bit = 0;
+    uint32_t fb_e = 0, fb_d = 0;
+    int64_t fb_ox = 0, fb_oy = 0, fb_oz = 0, fb_prefix = 0;
+
+    for (int b = (int)k - 1; b >= 0; b--) {
+        int64_t half = 1ll << b;
+        uint32_t tw = (uint32_t)(((uint64_t)target >> (3 * b)) & 7ULL);
+
+        for (uint32_t w = tw + 1u; w < 8u; w++) {
+            uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+            int64_t sx = ox + (int64_t)(l & 1u) * half;
+            int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+            int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+            if (sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+                has_fb = 1;
+                fb_bit = b - 1;
+                fb_ox = sx; fb_oy = sy; fb_oz = sz;
+                fb_e = e ^ sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+                fb_d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+                fb_prefix = prefix | ((int64_t)w << (3 * b));
+                break;
+            }
+        }
+
+        uint32_t l = sn_hilb_rol(sn_hilb_gc(tw), d + 1u, 3u) ^ e;
+        int64_t sx = ox + (int64_t)(l & 1u) * half;
+        int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+        int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+        if (!sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+            if (!has_fb) return -1;
+            return sn_hilb3_min_in_sub(fb_bit, fb_ox, fb_oy, fb_oz, fb_e, fb_d, fb_prefix,
+                                       x0, y0, z0, x1, y1, z1);
+        }
+        prefix |= ((int64_t)tw << (3 * b));
+        ox = sx; oy = sy; oz = sz;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(tw), d + 1u, 3u);
+        d = (d + sn_hilb_sub_d(tw, 3u) + 1u) % 3u;
+    }
+    return prefix;
+}
+
+typedef struct SnHilbert3 {
+    int64_t rc;
+    int64_t kind; /* KIND_HILBERT3 */
+    int64_t k;
+    int64_t len;
+    int64_t cap;
+    int64_t *keys;
+    int64_t *xs;
+    int64_t *ys;
+    int64_t *zs;
+    int64_t *vals;
+    int64_t *ords;
+    int64_t dirty;
+    int64_t epoch;
+    int64_t next_ord;
+    int64_t cx0, cy0, cz0, cx1, cy1, cz1, ckmin, ckmax;
+    int64_t ccached;
+} SnHilbert3;
+
+static SnHilbert3 *sn_hilbert3_of(void *p, const char *op) {
+    SnHilbert3 *h = (SnHilbert3 *)p;
+    if (!h || h->kind != KIND_HILBERT3) {
+        fprintf(stderr, "runtime error: %s expects a hilbert3 map [E-SFC]\n", op);
+        exit(1);
+    }
+    return h;
+}
+
+static void sn_hilbert3_grow(SnHilbert3 *h) {
+    int64_t ncap = h->cap == 0 ? 16 : h->cap * 2;
+    int64_t *nk = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *nx = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *ny = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *nz = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *nv = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *no = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    if (h->len > 0) {
+        memcpy(nk, h->keys, (size_t)h->len * sizeof(int64_t));
+        memcpy(nx, h->xs,   (size_t)h->len * sizeof(int64_t));
+        memcpy(ny, h->ys,   (size_t)h->len * sizeof(int64_t));
+        memcpy(nz, h->zs,   (size_t)h->len * sizeof(int64_t));
+        memcpy(nv, h->vals, (size_t)h->len * sizeof(int64_t));
+        memcpy(no, h->ords, (size_t)h->len * sizeof(int64_t));
+    }
+    h->keys = nk; h->xs = nx; h->ys = ny; h->zs = nz; h->vals = nv; h->ords = no;
+    h->cap = ncap;
+}
+
+void *sn_hilbert3_new(int64_t k) {
+    sn_hilbert3_check_k(k, "hilbert3_new");
+    SnHilbert3 *h = (SnHilbert3 *)sn_lane_alloc_fwd(0, (int64_t)sizeof(SnHilbert3));
+    memset(h, 0, sizeof(SnHilbert3));
+    h->rc = 1;
+    h->kind = KIND_HILBERT3;
+    h->k = k;
+    return h;
+}
+
+static inline void sn_hilbert3_swap(SnHilbert3 *h, int64_t i, int64_t j) {
+    int64_t t;
+    t = h->keys[i]; h->keys[i] = h->keys[j]; h->keys[j] = t;
+    t = h->xs[i];   h->xs[i]   = h->xs[j];   h->xs[j]   = t;
+    t = h->ys[i];   h->ys[i]   = h->ys[j];   h->ys[j]   = t;
+    t = h->zs[i];   h->zs[i]   = h->zs[j];   h->zs[j]   = t;
+    t = h->vals[i]; h->vals[i] = h->vals[j]; h->vals[j] = t;
+    t = h->ords[i]; h->ords[i] = h->ords[j]; h->ords[j] = t;
+}
+
+static inline int sn_hilbert3_lt(SnHilbert3 *h, int64_t i, int64_t j) {
+    if (h->keys[i] != h->keys[j]) return h->keys[i] < h->keys[j];
+    return h->ords[i] < h->ords[j];
+}
+
+static void sn_hilbert3_sift(SnHilbert3 *h, int64_t start, int64_t end) {
+    int64_t root = start;
+    while (2 * root + 1 < end) {
+        int64_t child = 2 * root + 1;
+        int64_t sw = root;
+        if (sn_hilbert3_lt(h, sw, child)) sw = child;
+        if (child + 1 < end && sn_hilbert3_lt(h, sw, child + 1)) sw = child + 1;
+        if (sw == root) return;
+        sn_hilbert3_swap(h, root, sw);
+        root = sw;
+    }
+}
+
+int64_t sn_hilbert3_rebuild(void *p) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_rebuild");
+    if (!h->dirty) return h->epoch;
+    int64_t n = h->len;
+    if (n > 1) {
+        for (int64_t i = n / 2 - 1; i >= 0; i--) sn_hilbert3_sift(h, i, n);
+        for (int64_t end = n - 1; end > 0; end--) {
+            sn_hilbert3_swap(h, 0, end);
+            sn_hilbert3_sift(h, 0, end);
+        }
+        /* Compact duplicates, keeping latest ord (retraction/update) */
+        int64_t out = 0;
+        for (int64_t i = 0; i < n; i++) {
+            if (out > 0 && h->keys[i] == h->keys[out - 1]) {
+                h->xs[out - 1]   = h->xs[i];
+                h->ys[out - 1]   = h->ys[i];
+                h->zs[out - 1]   = h->zs[i];
+                h->vals[out - 1] = h->vals[i];
+                h->ords[out - 1] = h->ords[i];
+            } else {
+                if (out != i) {
+                    h->keys[out] = h->keys[i];
+                    h->xs[out]   = h->xs[i];
+                    h->ys[out]   = h->ys[i];
+                    h->zs[out]   = h->zs[i];
+                    h->vals[out] = h->vals[i];
+                    h->ords[out] = h->ords[i];
+                }
+                out++;
+            }
+        }
+        h->len = out;
+    }
+    h->dirty = 0;
+    h->ccached = 0;
+    h->epoch++;
+    return h->epoch;
+}
+
+static inline void sn_hilbert3_ensure_sorted(SnHilbert3 *h) {
+    if (h->dirty) sn_hilbert3_rebuild(h);
+}
+
+void sn_hilbert3_insert(void *p, int64_t x, int64_t y, int64_t z, int64_t v) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_insert");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    if (h->len > 0) {
+        int64_t prev = h->keys[h->len - 1];
+        if (key == prev) {
+            fprintf(stderr, "runtime error: hilbert3_insert duplicate key %lld [E-SFC-DUP]\n", (long long)key);
+            exit(1);
+        }
+        if (key < prev) {
+            fprintf(stderr, "runtime error: hilbert3_insert out-of-order key %lld < %lld [E-SFC-ORDER]\n",
+                    (long long)key, (long long)prev);
+            exit(1);
+        }
+    }
+    if (h->len == h->cap) sn_hilbert3_grow(h);
+    int64_t i = h->len++;
+    h->keys[i] = key; h->xs[i] = x; h->ys[i] = y; h->zs[i] = z; h->vals[i] = v;
+    h->ords[i] = h->next_ord++;
+    h->ccached = 0;
+}
+
+void sn_hilbert3_insert_unordered(void *p, int64_t x, int64_t y, int64_t z, int64_t v) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_insert_unordered");
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    if (h->len > 0 && key <= h->keys[h->len - 1]) h->dirty = 1;
+    if (h->len == h->cap) sn_hilbert3_grow(h);
+    int64_t i = h->len++;
+    h->keys[i] = key; h->xs[i] = x; h->ys[i] = y; h->zs[i] = z; h->vals[i] = v;
+    h->ords[i] = h->next_ord++;
+    h->ccached = 0;
+}
+
+int64_t sn_hilbert3_is_dirty(void *p) { return sn_hilbert3_of(p, "hilbert3_is_dirty")->dirty; }
+int64_t sn_hilbert3_epoch(void *p)    { return sn_hilbert3_of(p, "hilbert3_epoch")->epoch; }
+
+static int64_t sn_hilbert3_lower_bound(SnHilbert3 *h, int64_t key) {
+    int64_t lo = 0, hi = h->len;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (h->keys[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int64_t sn_hilbert3_lower_bound_from(SnHilbert3 *h, int64_t lo, int64_t key) {
+    int64_t n = h->len;
+    if (lo >= n || h->keys[lo] >= key) return lo;
+    int64_t step = 1, hi = lo + step;
+    while (hi < n && h->keys[hi] < key) {
+        lo = hi; step <<= 1; hi = lo + step;
+    }
+    if (hi > n) hi = n;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (h->keys[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+int64_t sn_hilbert3_has(void *p, int64_t x, int64_t y, int64_t z) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_has");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t side = 1ll << h->k;
+    if (x < 0 || x >= side || y < 0 || y >= side || z < 0 || z >= side) return 0;
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    int64_t idx = sn_hilbert3_lower_bound(h, key);
+    return (idx < h->len && h->keys[idx] == key) ? 1 : 0;
+}
+
+int64_t sn_hilbert3_get(void *p, int64_t x, int64_t y, int64_t z) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_get");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    int64_t idx = sn_hilbert3_lower_bound(h, key);
+    if (idx >= h->len || h->keys[idx] != key) {
+        fprintf(stderr, "runtime error: hilbert3_get(%lld,%lld,%lld) absent [E-SFC-KEYX]\n",
+                (long long)x, (long long)y, (long long)z);
+        exit(1);
+    }
+    return h->vals[idx];
+}
+
+int64_t sn_hilbert3_len(void *p) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_len");
+    sn_hilbert3_ensure_sorted(h);
+    return h->len;
+}
+
+static void sn_hilbert3_check_idx(SnHilbert3 *h, int64_t idx, const char *op) {
+    if (idx < 0 || idx >= h->len) {
+        fprintf(stderr, "runtime error: %s(%lld) out of [0, %lld) [E-SFC]\n", op, (long long)idx, (long long)h->len);
+        exit(1);
+    }
+}
+
+int64_t sn_hilbert3_entry_key(void *p, int64_t idx) { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_key"); sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_key"); return h->keys[idx]; }
+int64_t sn_hilbert3_entry_x(void *p, int64_t idx)   { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_x");   sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_x");   return h->xs[idx]; }
+int64_t sn_hilbert3_entry_y(void *p, int64_t idx)   { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_y");   sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_y");   return h->ys[idx]; }
+int64_t sn_hilbert3_entry_z(void *p, int64_t idx)   { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_z");   sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_z");   return h->zs[idx]; }
+int64_t sn_hilbert3_entry_val(void *p, int64_t idx) { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_val"); sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_val"); return h->vals[idx]; }
+
+static int sn_hilbert3_box_range(SnHilbert3 *h,
+                                 int64_t x0, int64_t y0, int64_t z0,
+                                 int64_t x1, int64_t y1, int64_t z1,
+                                 int64_t *kmin, int64_t *kmax) {
+    int64_t side = 1ll << h->k;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (z0 < 0) z0 = 0;
+    if (x1 > side - 1) x1 = side - 1;
+    if (y1 > side - 1) y1 = side - 1;
+    if (z1 > side - 1) z1 = side - 1;
+    if (x0 > x1 || y0 > y1 || z0 > z1) return 0;
+    *kmin = sn_hilb3_min_in_sub((int)h->k - 1, 0, 0, 0, 0u, 0u, 0, x0, y0, z0, x1, y1, z1);
+    *kmax = sn_hilb3_max_in_box(h->k, x0, y0, z0, x1, y1, z1);
+    return 1;
+}
+
+static int64_t sn_hilbert3_box_advance(SnHilbert3 *h,
+                                       int64_t x0, int64_t y0, int64_t z0,
+                                       int64_t x1, int64_t y1, int64_t z1,
+                                       int64_t kmax, int64_t idx) {
+    int64_t side = 1ll << h->k;
+    int64_t cx0 = x0 < 0 ? 0 : x0;
+    int64_t cy0 = y0 < 0 ? 0 : y0;
+    int64_t cz0 = z0 < 0 ? 0 : z0;
+    int64_t cx1 = x1 > side - 1 ? side - 1 : x1;
+    int64_t cy1 = y1 > side - 1 ? side - 1 : y1;
+    int64_t cz1 = z1 > side - 1 ? side - 1 : z1;
+    if (cx0 > cx1 || cy0 > cy1 || cz0 > cz1) return -1;
+
+    while (idx < h->len && h->keys[idx] <= kmax) {
+        if (h->xs[idx] >= cx0 && h->xs[idx] <= cx1
+            && h->ys[idx] >= cy0 && h->ys[idx] <= cy1
+            && h->zs[idx] >= cz0 && h->zs[idx] <= cz1) {
+            return idx;
+        }
+        int64_t next_k = sn_hilbert3_bigmin(h->k, cx0, cy0, cz0, cx1, cy1, cz1,
+                                            h->keys[idx] + 1);
+        if (next_k < 0 || next_k > kmax) return -1;
+        idx = sn_hilbert3_lower_bound_from(h, idx + 1, next_k);
+    }
+    return -1;
+}
+
+int64_t sn_hilbert3_box_first(void *p, int64_t x0, int64_t y0, int64_t z0,
+                              int64_t x1, int64_t y1, int64_t z1) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_box_first");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t kmin, kmax;
+    if (!sn_hilbert3_box_range(h, x0, y0, z0, x1, y1, z1, &kmin, &kmax)) return -1;
+    if (h->len == 0) return -1;
+    h->cx0 = x0; h->cy0 = y0; h->cz0 = z0;
+    h->cx1 = x1; h->cy1 = y1; h->cz1 = z1;
+    h->ckmin = kmin; h->ckmax = kmax;
+    h->ccached = 1;
+    return sn_hilbert3_box_advance(h, x0, y0, z0, x1, y1, z1, kmax,
+                                   sn_hilbert3_lower_bound(h, kmin));
+}
+
+int64_t sn_hilbert3_box_next(void *p, int64_t x0, int64_t y0, int64_t z0,
+                             int64_t x1, int64_t y1, int64_t z1, int64_t idx) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_box_next");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t kmax;
+    if (h->ccached && h->cx0 == x0 && h->cy0 == y0 && h->cz0 == z0
+        && h->cx1 == x1 && h->cy1 == y1 && h->cz1 == z1) {
+        kmax = h->ckmax;
+    } else {
+        int64_t kmin;
+        if (!sn_hilbert3_box_range(h, x0, y0, z0, x1, y1, z1, &kmin, &kmax)) return -1;
+        h->cx0 = x0; h->cy0 = y0; h->cz0 = z0;
+        h->cx1 = x1; h->cy1 = y1; h->cz1 = z1;
+        h->ckmin = kmin; h->ckmax = kmax;
+        h->ccached = 1;
+    }
+    if (idx < 0 || idx >= h->len) {
+        fprintf(stderr, "runtime error: hilbert3_box_next position %lld out of [0, %lld) [E-SFC]\n",
+                (long long)idx, (long long)h->len);
+        exit(1);
+    }
+    return sn_hilbert3_box_advance(h, x0, y0, z0, x1, y1, z1, kmax, idx + 1);
 }
 
 

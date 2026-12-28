@@ -1041,7 +1041,7 @@ impl Checker<'_> {
                                     ),
                                 );
                             }
-                        } else if matches!(n.as_str(), "read_W" | "contrib" | "read_J") {
+                        } else if matches!(n.as_str(), "read_W" | "contrib" | "read_J" | "wave_emit") {
                             // The wave's own surface — checked at the
                             // call arms (ident_call).
                         } else if self.db.funcs.contains_key(n) {

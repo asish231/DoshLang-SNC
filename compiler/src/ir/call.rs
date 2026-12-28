@@ -2035,6 +2035,222 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call i64 @sn_sfc_path()"));
                 (r, Type::Int)
             }
+            "wave_stream_new" => {
+                let n = self.sfc_i(&vs, 0);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_wave_stream_new(i64 {n})"));
+                (r, Type::Ptr)
+            }
+            "wave_emit" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let tid = self.sfc_i(&vs, 1);
+                let seq = self.sfc_i(&vs, 2);
+                let a = self.sfc_i(&vs, 3);
+                let b = self.sfc_i(&vs, 4);
+                self.line(&format!("call void @sn_wave_emit(ptr {p}, i64 {tid}, i64 {seq}, i64 {a}, i64 {b})"));
+                ("0".into(), Type::Void)
+            }
+            "wave_stream_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_wave_stream_len(ptr {p})"));
+                (r, Type::Int)
+            }
+            "wave_stream_drain_a" | "wave_stream_drain_b" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let f = if n == "wave_stream_drain_a" { "sn_wave_stream_drain_a" } else { "sn_wave_stream_drain_b" };
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @{f}(ptr {p})"));
+                (r, Type::List(Box::new(Type::Int)))
+            }
+            "wave_stream_free" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                self.line(&format!("call void @sn_wave_stream_free(ptr {p})"));
+                ("0".into(), Type::Void)
+            }
+            "morton3_index" => {
+                let x = self.sfc_i(&vs, 0);
+                let y = self.sfc_i(&vs, 1);
+                let z = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton3_index(i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Int)
+            }
+            "morton3_x" | "morton3_y" | "morton3_z" => {
+                let c = self.sfc_i(&vs, 0);
+                let f = match n { "morton3_x" => "sn_morton3_x", "morton3_y" => "sn_morton3_y", _ => "sn_morton3_z" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(i64 {c})"));
+                (r, Type::Int)
+            }
+            "morton3_new" => {
+                let d1 = self.sfc_i(&vs, 0);
+                let d2 = self.sfc_i(&vs, 1);
+                let d3 = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_morton3_new(i64 {d1}, i64 {d2}, i64 {d3})"));
+                (r, Type::Ptr)
+            }
+            "morton3_get" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton3_get(ptr {p}, i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Int)
+            }
+            "morton3_set" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let v = self.sfc_i(&vs, 4);
+                self.line(&format!("call void @sn_morton3_set(ptr {p}, i64 {x}, i64 {y}, i64 {z}, i64 {v})"));
+                ("0".into(), Type::Void)
+            }
+            "morton3_len" | "morton3_logical_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let f = if n == "morton3_len" { "sn_morton3_len" } else { "sn_morton3_logical_len" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(ptr {p})"));
+                (r, Type::Int)
+            }
+            "morton3_scan_get" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let k = self.sfc_i(&vs, 1);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton3_scan_get(ptr {p}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert_nd_code" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let k = self.sfc_i(&vs, 1);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert_nd_code(ptr {p}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert_nd_decode" => {
+                let code = self.sfc_i(&vs, 0);
+                let dims = self.sfc_i(&vs, 1);
+                let k = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_hilbert_nd_decode(i64 {code}, i64 {dims}, i64 {k})"));
+                (r, Type::List(Box::new(Type::Int)))
+            }
+            "hilbert3_code" => {
+                let x = self.sfc_i(&vs, 0);
+                let y = self.sfc_i(&vs, 1);
+                let z = self.sfc_i(&vs, 2);
+                let k = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_code(i64 {x}, i64 {y}, i64 {z}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert3_dx" | "hilbert3_dy" | "hilbert3_dz" => {
+                let c = self.sfc_i(&vs, 0);
+                let k = self.sfc_i(&vs, 1);
+                let f = match n { "hilbert3_dx" => "sn_hilbert3_dx", "hilbert3_dy" => "sn_hilbert3_dy", _ => "sn_hilbert3_dz" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(i64 {c}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert3_new" => {
+                let k = self.sfc_i(&vs, 0);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_hilbert3_new(i64 {k})"));
+                (r, Type::Ptr)
+            }
+            "hilbert3_insert" | "hilbert3_insert_unordered" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let v = self.sfc_i(&vs, 4);
+                let f = if n == "hilbert3_insert" { "sn_hilbert3_insert" } else { "sn_hilbert3_insert_unordered" };
+                self.line(&format!("call void @{f}(ptr {p}, i64 {x}, i64 {y}, i64 {z}, i64 {v})"));
+                ("0".into(), Type::Void)
+            }
+            "hilbert3_rebuild" | "hilbert3_epoch" | "hilbert3_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let f = match n { "hilbert3_rebuild" => "sn_hilbert3_rebuild", "hilbert3_epoch" => "sn_hilbert3_epoch", _ => "sn_hilbert3_len" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(ptr {p})"));
+                (r, Type::Int)
+            }
+            "hilbert3_is_dirty" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_is_dirty(ptr {p})"));
+                (r, Type::Bool)
+            }
+            "hilbert3_get" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_get(ptr {p}, i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Int)
+            }
+            "hilbert3_has" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_has(ptr {p}, i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Bool)
+            }
+            "hilbert3_entry_key" | "hilbert3_entry_x" | "hilbert3_entry_y"
+            | "hilbert3_entry_z" | "hilbert3_entry_val" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let idx = self.sfc_i(&vs, 1);
+                let f = match n {
+                    "hilbert3_entry_key" => "sn_hilbert3_entry_key",
+                    "hilbert3_entry_x" => "sn_hilbert3_entry_x",
+                    "hilbert3_entry_y" => "sn_hilbert3_entry_y",
+                    "hilbert3_entry_z" => "sn_hilbert3_entry_z",
+                    _ => "sn_hilbert3_entry_val",
+                };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(ptr {p}, i64 {idx})"));
+                (r, Type::Int)
+            }
+            "hilbert3_box_first" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x0 = self.sfc_i(&vs, 1); let y0 = self.sfc_i(&vs, 2); let z0 = self.sfc_i(&vs, 3);
+                let x1 = self.sfc_i(&vs, 4); let y1 = self.sfc_i(&vs, 5); let z1 = self.sfc_i(&vs, 6);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_box_first(ptr {p}, i64 {x0}, i64 {y0}, i64 {z0}, i64 {x1}, i64 {y1}, i64 {z1})"));
+                (r, Type::Int)
+            }
+            "hilbert3_box_next" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x0 = self.sfc_i(&vs, 1); let y0 = self.sfc_i(&vs, 2); let z0 = self.sfc_i(&vs, 3);
+                let x1 = self.sfc_i(&vs, 4); let y1 = self.sfc_i(&vs, 5); let z1 = self.sfc_i(&vs, 6);
+                let idx = self.sfc_i(&vs, 7);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_box_next(ptr {p}, i64 {x0}, i64 {y0}, i64 {z0}, i64 {x1}, i64 {y1}, i64 {z1}, i64 {idx})"));
+                (r, Type::Int)
+            }
             /* Tape builtins (SWARM RABBIT HOLE, Wave 16, Impl-U,
                Cohort Delta; W2C §36–§38 + §48 item 4 — the P5↔P2
                elevation plan made executable). The chronicle header
