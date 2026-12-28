@@ -311,6 +311,14 @@ impl Checker<'_> {
                     || n == "hilbert_entry_val"
                     || n == "hilbert_box_first"
                     || n == "hilbert_box_next"
+                    || n == "morton_new_padded"
+                    || n == "morton_from_lex_padded"
+                    || n == "morton_from_bytes_padded"
+                    || n == "morton_logical_len"
+                    || n == "hilbert_insert_unordered"
+                    || n == "hilbert_rebuild"
+                    || n == "hilbert_is_dirty"
+                    || n == "hilbert_epoch"
                     || n == "sfc_path"
                     /* Tape builtins (SWARM RABBIT HOLE, Wave 16,
                        Impl-U, Cohort Delta; W2C §36–§38 + §48 item 4 —
@@ -2053,6 +2061,69 @@ impl Checker<'_> {
             /* The dispatch readout (C2.8's honest self-report): 0 =
                the software shift-or path (this AArch64 machine), 1 =
                BMI2 PDEP/PEXT. */
+            "morton_new_padded" => {
+                if args.len() != 2 {
+                    self.diag.error(span, format!("morton_new_padded expects 2 args (d1, d2), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 0, n, span);
+                self.sfc_int_arg(args, 1, n, span);
+                Type::Morton(Box::new(Type::Int), Vec::new())
+            }
+            "morton_from_lex_padded" => {
+                if args.len() != 3 {
+                    self.diag.error(span, format!("morton_from_lex_padded expects 3 args (src, d1, d2), got {}", args.len()));
+                }
+                let st = self.sfc_arg_ty(args, 0);
+                if !matches!(&st, Type::List(e) if e.is_fixed_int() || matches!(**e, Type::Any)) {
+                    self.diag.error(span, format!("morton_from_lex_padded arg 1 must be list<int>, got {st}"));
+                }
+                self.sfc_int_arg(args, 1, n, span);
+                self.sfc_int_arg(args, 2, n, span);
+                Type::Morton(Box::new(Type::Int), Vec::new())
+            }
+            "morton_from_bytes_padded" => {
+                if args.len() != 3 {
+                    self.diag.error(span, format!("morton_from_bytes_padded expects 3 args (bytes, d1, d2), got {}", args.len()));
+                }
+                let st = self.sfc_arg_ty(args, 0);
+                if !matches!(st, Type::Ptr | Type::Any) {
+                    self.diag.error(span, format!("morton_from_bytes_padded arg 1 must be a to_bytes blob (ptr), got {st}"));
+                }
+                self.sfc_int_arg(args, 1, n, span);
+                self.sfc_int_arg(args, 2, n, span);
+                Type::Morton(Box::new(Type::Int), Vec::new())
+            }
+            "morton_logical_len" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("morton_logical_len expects 1 arg (m), got {}", args.len()));
+                }
+                self.sfc_morton_arg(args, 0, n, span);
+                Type::Int
+            }
+            "hilbert_insert_unordered" => {
+                if args.len() != 4 {
+                    self.diag.error(span, format!("hilbert_insert_unordered expects 4 args (h, x, y, v), got {}", args.len()));
+                }
+                self.sfc_hilbert_arg(args, 0, n, span);
+                self.sfc_int_arg(args, 1, n, span);
+                self.sfc_int_arg(args, 2, n, span);
+                self.sfc_int_arg(args, 3, n, span);
+                Type::Void
+            }
+            "hilbert_rebuild" | "hilbert_epoch" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("{n} expects 1 arg (h), got {}", args.len()));
+                }
+                self.sfc_hilbert_arg(args, 0, n, span);
+                Type::Int
+            }
+            "hilbert_is_dirty" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("hilbert_is_dirty expects 1 arg (h), got {}", args.len()));
+                }
+                self.sfc_hilbert_arg(args, 0, n, span);
+                Type::Bool
+            }
             "sfc_path" => Type::Int,
             /* SWARM RABBIT HOLE — Wave 16 (Impl-U, Cohort Delta):
                THE TAPE — W2C's P5↔P2 elevation plan made executable

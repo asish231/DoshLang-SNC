@@ -472,6 +472,109 @@ static void probe_forced_bmi2(void) {
     _exit(0);
 }
 
+extern void   *sn_morton_new_padded(int64_t d1, int64_t d2);
+extern void   *sn_morton_from_lex_padded(void *src, int64_t d1, int64_t d2);
+extern void   *sn_morton_from_bytes_padded(void *bytes, int64_t d1, int64_t d2);
+extern int64_t sn_morton_logical_len(void *p);
+extern void    sn_hilbert_insert_unordered(void *p, int64_t x, int64_t y, int64_t v);
+extern int64_t sn_hilbert_rebuild(void *p);
+extern int64_t sn_hilbert_is_dirty(void *p);
+extern int64_t sn_hilbert_epoch(void *p);
+
+/* ── Slice 2 checks: Lawder-King BIGMIN, unordered Hilbert + rebuild-epoch,
+   and non-square padded Morton grids ──────────────────────────────────── */
+static void slice2_checks(void) {
+    /* 1. Non-square padded Morton: 5x11 pads to 16x16=256 code space, 55 logical */
+    void *mp = sn_morton_new_padded(5, 11);
+    ck(sn_morton_len(mp), 256, "padded morton 5x11 code len == 256");
+    ck(sn_morton_logical_len(mp), 55, "padded morton 5x11 logical len == 55");
+    for (int64_t i = 0; i < 5; i++) {
+        for (int64_t j = 0; j < 11; j++) {
+            sn_morton_set(mp, i, j, i * 100 + j);
+        }
+    }
+    int64_t ok_vals = 1;
+    for (int64_t i = 0; i < 5; i++) {
+        for (int64_t j = 0; j < 11; j++) {
+            if (sn_morton_get(mp, i, j) != i * 100 + j) ok_vals = 0;
+        }
+    }
+    ck(ok_vals, 1, "padded morton 5x11 get/set roundtrip");
+    void *blob = sn_morton_to_bytes(mp);
+    void *mp2 = sn_morton_from_bytes_padded(blob, 5, 11);
+    int64_t ok_rt = 1;
+    for (int64_t i = 0; i < 5; i++) {
+        for (int64_t j = 0; j < 11; j++) {
+            if (sn_morton_get(mp2, i, j) != i * 100 + j) ok_rt = 0;
+        }
+    }
+    ck(ok_rt, 1, "padded morton 5x11 to_bytes/from_bytes_padded roundtrip");
+
+    /* 2. Unordered Hilbert insert + duplicate retraction + rebuild-epoch */
+    void *h = sn_hilbert_new(6); /* 64x64 */
+    ck(sn_hilbert_is_dirty(h), 0, "fresh hilbert is not dirty");
+    ck(sn_hilbert_epoch(h), 0, "fresh hilbert epoch == 0");
+    sn_hilbert_insert_unordered(h, 50, 50, 5050);
+    sn_hilbert_insert_unordered(h, 10, 20, 111);
+    sn_hilbert_insert_unordered(h, 3, 7, 307);
+    sn_hilbert_insert_unordered(h, 10, 20, 999);
+    sn_hilbert_insert_unordered(h, 0, 0, 1);
+    ck(sn_hilbert_is_dirty(h), 1, "unordered inserts mark hilbert dirty");
+    int64_t ep = sn_hilbert_rebuild(h);
+    ck(ep, 1, "hilbert_rebuild increments epoch to 1");
+    ck(sn_hilbert_is_dirty(h), 0, "hilbert clean after rebuild");
+    ck(sn_hilbert_len(h), 4, "hilbert_rebuild deduplicates duplicate key (5 -> 4)");
+    ck(sn_hilbert_get(h, 10, 20), 999, "duplicate key retains latest value (999)");
+    ck(sn_hilbert_get(h, 0, 0), 1, "unordered point (0,0) present");
+    ck(sn_hilbert_get(h, 50, 50), 5050, "unordered point (50,50) present");
+    /* Auto-rebuild on read */
+    sn_hilbert_insert_unordered(h, 1, 2, 12);
+    ck(sn_hilbert_get(h, 1, 2), 12, "auto-rebuild on get finds newly inserted point");
+    ck(sn_hilbert_epoch(h), 2, "auto-rebuild bumped epoch to 2");
+
+    /* 3. Lawder-King BIGMIN exactness vs brute force on 128x128 (k=7) sparse+dense */
+    void *hb = sn_hilbert_new(7);
+    int64_t side = 128;
+    for (int64_t x = 0; x < side; x += 2) {
+        for (int64_t y = 0; y < side; y += 3) {
+            sn_hilbert_insert_unordered(hb, x, y, x * 1000 + y);
+        }
+    }
+    sn_hilbert_rebuild(hb);
+    int64_t boxes[5][4] = {
+        {10, 10, 40, 40},
+        {0, 60, 127, 65},
+        {63, 63, 64, 64},
+        {30, 5, 35, 120},
+        {100, 100, 127, 127},
+    };
+    int64_t all_match = 1;
+    for (int b = 0; b < 5; b++) {
+        int64_t x0 = boxes[b][0], y0 = boxes[b][1], x1 = boxes[b][2], y1 = boxes[b][3];
+        int64_t brute_cnt = 0, brute_sum = 0;
+        int64_t n = sn_hilbert_len(hb);
+        for (int64_t i = 0; i < n; i++) {
+            int64_t px = sn_hilbert_entry_x(hb, i);
+            int64_t py = sn_hilbert_entry_y(hb, i);
+            if (px >= x0 && px <= x1 && py >= y0 && py <= y1) {
+                brute_cnt++;
+                brute_sum += sn_hilbert_entry_val(hb, i);
+            }
+        }
+        int64_t bm_cnt = 0, bm_sum = 0;
+        for (int64_t it = sn_hilbert_box_first(hb, x0, y0, x1, y1);
+             it >= 0;
+             it = sn_hilbert_box_next(hb, x0, y0, x1, y1, it)) {
+            bm_cnt++;
+            bm_sum += sn_hilbert_entry_val(hb, it);
+        }
+        if (bm_cnt != brute_cnt || bm_sum != brute_sum) {
+            all_match = 0;
+        }
+    }
+    ck(all_match, 1, "Lawder-King BIGMIN box queries match brute-force across 5 boxes (k=7)");
+}
+
 int main(void) {
     sn_rt_init(0, NULL);
 
@@ -480,6 +583,7 @@ int main(void) {
     hilbert_curve_checks();
     box_query_checks();
     lane_backing_checks();
+    slice2_checks();
 
     ck(probe_dies(probe_morton_oob), 1, "backstop: the morton bounds refusal dies [E-SFC]");
     ck(probe_dies(probe_from_lex_len), 1, "backstop: the from_lex length refusal dies [E-SFC]");
