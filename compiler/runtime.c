@@ -8469,6 +8469,7 @@ static void *json_new(int64_t tag, int64_t ival, void *pval) {
     j[2] = tag;
     j[3] = ival;
     j[4] = (int64_t)(intptr_t)pval;
+    gc_alloc(j, (int64_t)(sizeof(int64_t) * 5));
     return j;
 }
 

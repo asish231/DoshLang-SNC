@@ -170,3 +170,33 @@ fn fmt_check_is_lexer_aware_and_non_mutating() {
     assert!(check2.status.success(), "fmt --check must pass after formatting");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_object_survives_gc_collect_with_rodata_strings() {
+    let dir = tmp_dir("json_gc");
+    let src = dir.join("json_gc.sn");
+    let bin = dir.join("json_gc");
+    std::fs::write(
+        &src,
+        r#"fn main() {
+    json obj = json_object_new()
+    json_set(obj, "greeting", json_string_new("hello"))
+    json_set(obj, "target", json_string_new("world"))
+    gc_collect()
+    gc_collect()
+    print(json_encode(obj))
+}
+"#,
+    )
+    .unwrap();
+    let build = Command::new(snc_bin())
+        .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success(), "run failed: {:?}", run.status);
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains(r#""greeting":"hello""#) && out.contains(r#""target":"world""#), "unexpected output: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
