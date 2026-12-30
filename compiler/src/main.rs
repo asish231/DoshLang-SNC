@@ -111,6 +111,12 @@ enum Cmd {
         /// Worker threads for compile+run (S3b); default: all cores
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
+        /// Enforce E0750 green-tests-required merge gate (fail if 0 tests or any failure)
+        #[arg(long)]
+        merge_gate: bool,
+        /// Write a cryptographic sn-test-receipt-v1 file for SN_TEST_RECEIPT gating
+        #[arg(long)]
+        emit_receipt: Option<PathBuf>,
     },
     /// Language server (JSON-RPC over stdio)
     Lsp,
@@ -253,6 +259,8 @@ fn main() -> ExitCode {
             opt,
             clang,
             jobs,
+            merge_gate,
+            emit_receipt,
         }) => {
             let root = root.unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -272,6 +280,34 @@ fn main() -> ExitCode {
                         _ => None,
                     };
                     print!("{}", snc::test::report(&run, pct));
+                    if let Some(receipt_path) = emit_receipt {
+                        let total = run.results.len();
+                        let failed_names: Vec<String> = run
+                            .results
+                            .iter()
+                            .filter(|c| !c.passed && !c.skipped)
+                            .map(|c| c.name.clone())
+                            .collect();
+                        let failed = failed_names.len();
+                        let passed = total.saturating_sub(failed);
+                        let receipt = snc::merge_gate::TestReceipt::mint(
+                            "*",
+                            total,
+                            passed,
+                            failed,
+                            failed_names,
+                        );
+                        if let Err(e) = std::fs::write(&receipt_path, receipt.render()) {
+                            eprintln!("error: failed to write test receipt '{}': {e}", receipt_path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    if merge_gate {
+                        if let Err(msg) = snc::merge_gate::evaluate_test_run_gate(&run) {
+                            eprintln!("error: {msg}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                     if run.failed() == 0 {
                         ExitCode::SUCCESS
                     } else {

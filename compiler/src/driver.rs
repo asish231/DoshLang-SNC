@@ -476,6 +476,8 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         .is_some_and(|v| !v.is_empty());
     let wells_lock_active = std::env::var_os("SN_WELLS_LOCK")
         .is_some_and(|v| !v.is_empty());
+    let test_receipt_active = std::env::var_os("SN_TEST_RECEIPT")
+        .is_some_and(|v| !v.is_empty());
     let pre = if opts.coverage
         || opts.certify
         || opts.ratchet
@@ -484,6 +486,7 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         || data_ledger_baseline_active
         || sealed_build_active
         || wells_lock_active
+        || test_receipt_active
     {
         None
     } else {
