@@ -106,39 +106,22 @@ pub fn parse_origin_tag(tag: &str) -> Option<SecLabel> {
 }
 
 fn builtin_source_label(name: &str) -> Option<SecLabel> {
-    match name {
-        "input" | "read_line" => Some(SecLabel { origins: ORIGIN_USER, conf: Conf::Public }),
-        "http_get" | "http_post" | "http_request" | "tcp_read" => {
-            Some(SecLabel { origins: ORIGIN_NET, conf: Conf::Public })
-        }
-        "file_read" => Some(SecLabel { origins: ORIGIN_FILE, conf: Conf::Public }),
-        "env_get" => Some(SecLabel { origins: ORIGIN_ENV, conf: Conf::Public }),
+    match crate::caps::builtin_source_origin(name)? {
+        "user" => Some(SecLabel { origins: ORIGIN_USER, conf: Conf::Public }),
+        "net" => Some(SecLabel { origins: ORIGIN_NET, conf: Conf::Public }),
+        "file" => Some(SecLabel { origins: ORIGIN_FILE, conf: Conf::Public }),
+        "env" => Some(SecLabel { origins: ORIGIN_ENV, conf: Conf::Public }),
         _ => None,
     }
 }
 
 fn builtin_required_grant(name: &str) -> Option<&'static str> {
-    match name {
-        "exec" => Some("exec"),
-        "http_get" | "http_post" | "http_request" | "tcp_connect" | "tcp_listen"
-        | "tcp_accept" | "tcp_read" | "tcp_write" => Some("net"),
-        "file_read" | "file_write" | "file_append" => Some("fs"),
-        "env_get" => Some("env"),
-        _ => None,
-    }
+    crate::caps::builtin_required_grant(name)
 }
 
 /// Returns `(checks_taint, checks_secret)` for built-in sinks.
 fn builtin_sink_policy(name: &str) -> Option<(bool, bool)> {
-    match name {
-        // exec: both command-injection (taint) and secret exfiltration
-        "exec" => Some((true, true)),
-        // file_write / file_append: path/data taint + secret exfiltration
-        "file_write" | "file_append" => Some((false, true)),
-        // network & stdout exfiltration sinks
-        "print" | "http_get" | "http_post" | "http_request" | "tcp_write" => Some((false, true)),
-        _ => None,
-    }
+    crate::caps::builtin_sink_policy(name)
 }
 
 /// Returns `(checks_taint, checks_secret)` for user-declared `@sink("...")`.

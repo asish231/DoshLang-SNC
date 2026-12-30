@@ -30,7 +30,16 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, String> {
         let mut items = Vec::new();
         while !self.at(TokenKind::Eof) {
-            items.push(self.parse_item()?);
+            let item = self.parse_item()?;
+            let extra_ext = match &item {
+                Item::Record(r) if !r.derives.is_empty() => Some(synthesize_record_derives(r)?),
+                Item::Enum(e) if !e.derives.is_empty() => Some(synthesize_enum_derives(e)?),
+                _ => None,
+            };
+            items.push(item);
+            if let Some(ext) = extra_ext {
+                items.push(Item::Extension(ext));
+            }
         }
         Ok(Program {
             file: self.file,
@@ -47,17 +56,30 @@ impl Parser {
                 if self.at(TokenKind::Record) {
                     let mut r = self.parse_record()?;
                     r.epoch = attrs.8;
+                    r.derives = attrs.17;
                     return Ok(Item::Record(r));
                 }
-                if self.at(TokenKind::PackedKw) && !matches!(self.peek_n(1), TokenKind::EnumKw) {
+                if self.at(TokenKind::PackedKw) {
+                    if matches!(self.peek_n(1), TokenKind::EnumKw) {
+                        self.bump();
+                        let mut e = self.parse_enum()?;
+                        e.derives = attrs.17;
+                        return Ok(Item::Enum(e));
+                    }
                     let mut r = self.parse_packed_record()?;
                     r.epoch = attrs.8;
+                    r.derives = attrs.17;
                     return Ok(Item::Record(r));
+                }
+                if self.at(TokenKind::EnumKw) {
+                    let mut e = self.parse_enum()?;
+                    e.derives = attrs.17;
+                    return Ok(Item::Enum(e));
                 }
                 if self.at(TokenKind::Blueprint) || self.at(TokenKind::Resource) {
                     let mut b = self.parse_blueprint()?;
                     b.derives = attrs.17;
-                    synthesize_blueprint_derives(&mut b);
+                    synthesize_blueprint_derives(&mut b)?;
                     return Ok(Item::Blueprint(b));
                 }
                 let mut f = self.parse_fn()?;
@@ -107,6 +129,9 @@ impl Parser {
                 if attrs.16.is_some() {
                     f.gap = attrs.16;
                 }
+                if attrs.18.is_some() {
+                    f.prop_cases = attrs.18;
+                }
                 Ok(Item::Fn(f))
             }
             TokenKind::Async | TokenKind::Fn | TokenKind::Verified => Ok(Item::Fn(self.parse_fn()?)),
@@ -142,7 +167,7 @@ impl Parser {
     }
 
     #[allow(clippy::type_complexity)]
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>, Option<GapSpec>, Vec<String>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>, Option<GapSpec>, Vec<String>, Option<usize>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
@@ -161,6 +186,7 @@ impl Parser {
         let mut attempt: Option<AttemptSpec> = None;
         let mut gap: Option<GapSpec> = None;
         let mut derives: Vec<String> = Vec::new();
+        let mut prop_cases: Option<usize> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -868,8 +894,10 @@ impl Parser {
                     self.eat(TokenKind::LParen)?;
                     while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                         let tr = self.expect_ident()?;
-                        if tr != "Eq" && tr != "Debug" {
-                            return Err(format!("unknown @derive trait '{tr}' (supported: Eq, Debug)"));
+                        if tr != "Eq" && tr != "Debug" && tr != "Json" {
+                            return Err(format!(
+                                "unknown @derive trait '{tr}' (supported: Eq, Debug, Json) [E1701]"
+                            ));
                         }
                         if !derives.contains(&tr) {
                             derives.push(tr);
@@ -880,10 +908,33 @@ impl Parser {
                     }
                     self.eat(TokenKind::RParen)?;
                 }
+                "prop" => {
+                    let mut cases = 32usize;
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                            if self.at(TokenKind::Int) {
+                                let tok = self.bump();
+                                cases = tok.text.parse::<usize>().unwrap_or(32).max(1);
+                            } else {
+                                let key = self.expect_ident()?;
+                                self.eat(TokenKind::Eq)?;
+                                let tok = self.bump();
+                                if key == "cases" {
+                                    cases = tok.text.parse::<usize>().unwrap_or(32).max(1);
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                    prop_cases = Some(cases);
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt, gap, derives))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt, gap, derives, prop_cases))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -940,6 +991,7 @@ impl Parser {
             overlay: None,
             attempt: None,
             gap: None,
+            prop_cases: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -1051,6 +1103,7 @@ impl Parser {
             overlay: None,
             attempt: None,
             gap: None,
+            prop_cases: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -1168,6 +1221,7 @@ impl Parser {
             fields,
             packed: false,
             epoch: None,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -1187,6 +1241,7 @@ impl Parser {
             fields,
             packed: true,
             epoch: None,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -1236,6 +1291,7 @@ impl Parser {
         Ok(EnumItem {
             name,
             variants,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -1275,6 +1331,7 @@ impl Parser {
                     fields,
                     packed: true,
                     epoch: None,
+                    derives: Vec::new(),
                     span: s_start.merge(self.prev_span()),
                 });
                 continue;
@@ -3483,102 +3540,217 @@ fn desugar_compare_chains(e: Expr) -> Expr {
 }
 
 /// Wave C (Track 6): synthesize real AST methods for `@derive(Eq, Debug)` on a
-/// `BlueprintItem` without overwriting user-defined methods.
-fn synthesize_blueprint_derives(b: &mut BlueprintItem) {
+/// Wave C — Track 6: synthesize real AST methods for `@derive(Eq, Debug, Json)`.
+fn make_derived_fn(
+    name: &str,
+    params: Vec<Param>,
+    ret: TypeAst,
+    body: Vec<Stmt>,
+    sp: Span,
+) -> FnItem {
+    FnItem {
+        access: Access::Open,
+        is_static: false,
+        is_async: false,
+        is_abstract: false,
+        is_verified: false,
+        name: name.to_string(),
+        type_params: Vec::new(),
+        params,
+        ret: Some(ret),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        body,
+        export_name: None,
+        symbol_name: None,
+        budget: None,
+        warrant: None,
+        belt: None,
+        ffi_gates: None,
+        proof_gate: None,
+        assumes: Vec::new(),
+        migration: None,
+        schema_boundaries: Vec::new(),
+        chronicle: None,
+        well: None,
+        patch: None,
+        overlay: None,
+        attempt: None,
+        gap: None,
+        prop_cases: None,
+        span: sp,
+    }
+}
+
+fn build_eq_body(fields: &[Field], sp: Span) -> Vec<Stmt> {
+    let eq_expr = if fields.is_empty() {
+        Expr { kind: ExprKind::Bool(true), span: sp }
+    } else {
+        let mut iter = fields.iter().map(|f| Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(Expr {
+                    kind: ExprKind::Member {
+                        base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                        name: f.name.clone(),
+                    },
+                    span: sp,
+                }),
+                rhs: Box::new(Expr {
+                    kind: ExprKind::Member {
+                        base: Box::new(Expr {
+                            kind: ExprKind::Ident("other".to_string()),
+                            span: sp,
+                        }),
+                        name: f.name.clone(),
+                    },
+                    span: sp,
+                }),
+            },
+            span: sp,
+        });
+        let first = iter.next().unwrap();
+        iter.fold(first, |acc, next| Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::And,
+                lhs: Box::new(acc),
+                rhs: Box::new(next),
+            },
+            span: sp,
+        })
+    };
+    vec![Stmt::Return { value: Some(eq_expr), from_fn: None, span: sp }]
+}
+
+fn build_debug_expr(type_name: &str, fields: &[Field], sp: Span) -> Expr {
+    let mut parts: Vec<InterpPart> = Vec::new();
+    parts.push(InterpPart::Lit(format!("{type_name}(")));
+    for (idx, f) in fields.iter().enumerate() {
+        if idx > 0 {
+            parts.push(InterpPart::Lit(format!(", {}=", f.name)));
+        } else {
+            parts.push(InterpPart::Lit(format!("{}=", f.name)));
+        }
+        parts.push(InterpPart::Expr(Expr {
+            kind: ExprKind::Member {
+                base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                name: f.name.clone(),
+            },
+            span: sp,
+        }));
+    }
+    parts.push(InterpPart::Lit(")".to_string()));
+    Expr { kind: ExprKind::Interpolate { parts }, span: sp }
+}
+
+fn field_to_json_expr(f: &Field, sp: Span) -> Result<Expr, String> {
+    let self_field = Expr {
+        kind: ExprKind::Member {
+            base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+            name: f.name.clone(),
+        },
+        span: sp,
+    };
+    let wrap = |ctor: &str, arg: Expr| Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr { kind: ExprKind::Ident(ctor.to_string()), span: sp }),
+            type_args: Vec::new(),
+            args: vec![Arg::Pos(arg)],
+        },
+        span: sp,
+    };
+    match &f.ty {
+        TypeAst::Int
+        | TypeAst::I8
+        | TypeAst::I16
+        | TypeAst::I32
+        | TypeAst::U8
+        | TypeAst::U16
+        | TypeAst::U32
+        | TypeAst::U64 => Ok(wrap("json_int_new", self_field)),
+        TypeAst::Float | TypeAst::Dec(_) => Ok(wrap("json_float_new", self_field)),
+        TypeAst::Bool => Ok(wrap("json_bool_new", self_field)),
+        TypeAst::Str => Ok(wrap("json_string_new", self_field)),
+        TypeAst::Named(n) if n == "json" => Ok(self_field),
+        TypeAst::Named(_) => Ok(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Member {
+                        base: Box::new(self_field),
+                        name: "to_json".to_string(),
+                    },
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span: sp,
+        }),
+        other => Err(format!(
+            "unsupported field type '{other:?}' for field '{}' in @derive(Json) [E1702]",
+            f.name
+        )),
+    }
+}
+
+fn build_to_json_body(fields: &[Field], sp: Span) -> Result<Vec<Stmt>, String> {
+    let mut body = Vec::new();
+    body.push(Stmt::Decl {
+        is_const: false,
+        ty: Some(TypeAst::Named("json".to_string())),
+        names: vec!["_j".to_string()],
+        value: Some(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("json_object_new".to_string()),
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span: sp,
+        }),
+        mode: PoolMode::Frozen,
+        span: sp,
+    });
+    for f in fields {
+        let val_expr = field_to_json_expr(f, sp)?;
+        body.push(Stmt::Expr(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("json_set".to_string()),
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: vec![
+                    Arg::Pos(Expr { kind: ExprKind::Ident("_j".to_string()), span: sp }),
+                    Arg::Pos(Expr { kind: ExprKind::Str(f.name.clone()), span: sp }),
+                    Arg::Pos(val_expr),
+                ],
+            },
+            span: sp,
+        }));
+    }
+    body.push(Stmt::Return {
+        value: Some(Expr { kind: ExprKind::Ident("_j".to_string()), span: sp }),
+        from_fn: None,
+        span: sp,
+    });
+    Ok(body)
+}
+
+fn synthesize_blueprint_derives(b: &mut BlueprintItem) -> Result<(), String> {
     if b.derives.is_empty() {
-        return;
+        return Ok(());
     }
     let sp = b.span;
-    let make_fn = |name: &str, params: Vec<Param>, ret: TypeAst, ret_expr: Expr| -> FnItem {
-        FnItem {
-            is_async: false,
-            is_static: false,
-            is_abstract: false,
-            is_verified: false,
-            access: Access::Open,
-            name: name.to_string(),
-            type_params: Vec::new(),
-            params,
-            ret: Some(ret),
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            body: vec![Stmt::Return {
-                value: Some(ret_expr),
-                from_fn: None,
-                span: sp,
-            }],
-            export_name: None,
-            symbol_name: None,
-            budget: None,
-            warrant: None,
-            belt: None,
-            ffi_gates: None,
-            proof_gate: None,
-            assumes: Vec::new(),
-            migration: None,
-            schema_boundaries: Vec::new(),
-            chronicle: None,
-            well: None,
-            patch: None,
-            overlay: None,
-            attempt: None,
-            gap: None,
-            span: sp,
-        }
-    };
-
     if b.derives.iter().any(|d| d == "Eq") && !b.methods.iter().any(|m| m.name == "equals") {
-        let eq_expr = if b.fields.is_empty() {
-            Expr {
-                kind: ExprKind::Bool(true),
-                span: sp,
-            }
-        } else {
-            let mut iter = b.fields.iter().map(|f| Expr {
-                kind: ExprKind::Binary {
-                    op: BinOp::Eq,
-                    lhs: Box::new(Expr {
-                        kind: ExprKind::Member {
-                            base: Box::new(Expr {
-                                kind: ExprKind::Self_,
-                                span: sp,
-                            }),
-                            name: f.name.clone(),
-                        },
-                        span: sp,
-                    }),
-                    rhs: Box::new(Expr {
-                        kind: ExprKind::Member {
-                            base: Box::new(Expr {
-                                kind: ExprKind::Ident("other".to_string()),
-                                span: sp,
-                            }),
-                            name: f.name.clone(),
-                        },
-                        span: sp,
-                    }),
-                },
-                span: sp,
-            });
-            let first = iter.next().unwrap();
-            iter.fold(first, |acc, next| Expr {
-                kind: ExprKind::Binary {
-                    op: BinOp::And,
-                    lhs: Box::new(acc),
-                    rhs: Box::new(next),
-                },
-                span: sp,
-            })
-        };
         let other_ty = if b.type_params.is_empty() {
             TypeAst::Named(b.name.clone())
         } else {
             TypeAst::Generic(
                 b.name.clone(),
-                b.type_params
-                    .iter()
-                    .map(|tp| TypeAst::Named(tp.name.clone()))
-                    .collect(),
+                b.type_params.iter().map(|tp| TypeAst::Named(tp.name.clone())).collect(),
             )
         };
         let param = Param {
@@ -3587,39 +3759,162 @@ fn synthesize_blueprint_derives(b: &mut BlueprintItem) {
             name: "other".to_string(),
             default: None,
         };
-        b.methods.push(make_fn("equals", vec![param], TypeAst::Bool, eq_expr));
+        b.methods.push(make_derived_fn(
+            "equals",
+            vec![param],
+            TypeAst::Bool,
+            build_eq_body(&b.fields, sp),
+            sp,
+        ));
     }
-
     if b.derives.iter().any(|d| d == "Debug") {
-        let mut parts: Vec<InterpPart> = Vec::new();
-        parts.push(InterpPart::Lit(format!("{}(", b.name)));
-        for (idx, f) in b.fields.iter().enumerate() {
-            if idx > 0 {
-                parts.push(InterpPart::Lit(format!(", {}=", f.name)));
-            } else {
-                parts.push(InterpPart::Lit(format!("{}=", f.name)));
-            }
-            parts.push(InterpPart::Expr(Expr {
-                kind: ExprKind::Member {
-                    base: Box::new(Expr {
-                        kind: ExprKind::Self_,
-                        span: sp,
-                    }),
-                    name: f.name.clone(),
-                },
-                span: sp,
-            }));
-        }
-        parts.push(InterpPart::Lit(")".to_string()));
-        let dbg_expr = Expr {
-            kind: ExprKind::Interpolate { parts },
-            span: sp,
-        };
+        let dbg_expr = build_debug_expr(&b.name, &b.fields, sp);
         if !b.methods.iter().any(|m| m.name == "debug_str") {
-            b.methods.push(make_fn("debug_str", Vec::new(), TypeAst::Str, dbg_expr.clone()));
+            b.methods.push(make_derived_fn(
+                "debug_str",
+                Vec::new(),
+                TypeAst::Str,
+                vec![Stmt::Return { value: Some(dbg_expr.clone()), from_fn: None, span: sp }],
+                sp,
+            ));
         }
         if !b.methods.iter().any(|m| m.name == "to_str") {
-            b.methods.push(make_fn("to_str", Vec::new(), TypeAst::Str, dbg_expr));
+            b.methods.push(make_derived_fn(
+                "to_str",
+                Vec::new(),
+                TypeAst::Str,
+                vec![Stmt::Return { value: Some(dbg_expr), from_fn: None, span: sp }],
+                sp,
+            ));
         }
     }
+    if b.derives.iter().any(|d| d == "Json") && !b.methods.iter().any(|m| m.name == "to_json") {
+        let body = build_to_json_body(&b.fields, sp)?;
+        b.methods.push(make_derived_fn("to_json", Vec::new(), TypeAst::Named("json".to_string()), body, sp));
+    }
+    Ok(())
+}
+
+fn synthesize_record_derives(r: &RecordItem) -> Result<ExtensionItem, String> {
+    let sp = r.span;
+    let mut methods = Vec::new();
+    if r.derives.iter().any(|d| d == "Eq") {
+        let param = Param {
+            is_inout: false,
+            ty: TypeAst::Named(r.name.clone()),
+            name: "other".to_string(),
+            default: None,
+        };
+        methods.push(make_derived_fn(
+            "equals",
+            vec![param],
+            TypeAst::Bool,
+            build_eq_body(&r.fields, sp),
+            sp,
+        ));
+    }
+    if r.derives.iter().any(|d| d == "Debug") {
+        let dbg_expr = build_debug_expr(&r.name, &r.fields, sp);
+        methods.push(make_derived_fn(
+            "debug_str",
+            Vec::new(),
+            TypeAst::Str,
+            vec![Stmt::Return { value: Some(dbg_expr.clone()), from_fn: None, span: sp }],
+            sp,
+        ));
+        methods.push(make_derived_fn(
+            "to_str",
+            Vec::new(),
+            TypeAst::Str,
+            vec![Stmt::Return { value: Some(dbg_expr), from_fn: None, span: sp }],
+            sp,
+        ));
+    }
+    if r.derives.iter().any(|d| d == "Json") {
+        let body = build_to_json_body(&r.fields, sp)?;
+        methods.push(make_derived_fn("to_json", Vec::new(), TypeAst::Named("json".to_string()), body, sp));
+    }
+    Ok(ExtensionItem {
+        ty: TypeAst::Named(r.name.clone()),
+        methods,
+        span: sp,
+    })
+}
+
+fn synthesize_enum_derives(e: &EnumItem) -> Result<ExtensionItem, String> {
+    let sp = e.span;
+    let mut methods = Vec::new();
+    if e.derives.iter().any(|d| d == "Eq") {
+        let param = Param {
+            is_inout: false,
+            ty: TypeAst::Named(e.name.clone()),
+            name: "other".to_string(),
+            default: None,
+        };
+        let eq_expr = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                rhs: Box::new(Expr { kind: ExprKind::Ident("other".to_string()), span: sp }),
+            },
+            span: sp,
+        };
+        methods.push(make_derived_fn(
+            "equals",
+            vec![param],
+            TypeAst::Bool,
+            vec![Stmt::Return { value: Some(eq_expr), from_fn: None, span: sp }],
+            sp,
+        ));
+    }
+    if e.derives.iter().any(|d| d == "Debug") {
+        let arms: Vec<(Expr, Vec<Stmt>)> = e
+            .variants
+            .iter()
+            .map(|v| {
+                let pat = Expr {
+                    kind: ExprKind::Member {
+                        base: Box::new(Expr { kind: ExprKind::Ident(e.name.clone()), span: sp }),
+                        name: v.name.clone(),
+                    },
+                    span: sp,
+                };
+                let ret_str = Expr {
+                    kind: ExprKind::Str(format!("{}::{}", e.name, v.name)),
+                    span: sp,
+                };
+                (pat, vec![Stmt::Return { value: Some(ret_str), from_fn: None, span: sp }])
+            })
+            .collect();
+        let body = vec![
+            Stmt::Match {
+                expr: Expr { kind: ExprKind::Self_, span: sp },
+                arms,
+                default: Some(vec![Stmt::Return {
+                    value: Some(Expr { kind: ExprKind::Str(e.name.clone()), span: sp }),
+                    from_fn: None,
+                    span: sp,
+                }]),
+                span: sp,
+            },
+            Stmt::Return {
+                value: Some(Expr { kind: ExprKind::Str(e.name.clone()), span: sp }),
+                from_fn: None,
+                span: sp,
+            },
+        ];
+        methods.push(make_derived_fn("debug_str", Vec::new(), TypeAst::Str, body.clone(), sp));
+        methods.push(make_derived_fn("to_str", Vec::new(), TypeAst::Str, body, sp));
+    }
+    if e.derives.iter().any(|d| d == "Json") {
+        return Err(format!(
+            "@derive(Json) is not yet supported on enum '{}' [E1703]",
+            e.name
+        ));
+    }
+    Ok(ExtensionItem {
+        ty: TypeAst::Named(e.name.clone()),
+        methods,
+        span: sp,
+    })
 }

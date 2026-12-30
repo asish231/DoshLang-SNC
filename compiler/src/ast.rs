@@ -106,6 +106,8 @@ pub struct FnItem {
     /// Speculative fork attempt with kill-3 demotion (`@attempt(...)` / `@fork(...)`, `E1303`).
     pub attempt: Option<AttemptSpec>,
     pub gap: Option<GapSpec>,
+    /// Property-based test annotation (`@prop` / `@prop(cases=N)`).
+    pub prop_cases: Option<usize>,
     pub span: Span,
 }
 
@@ -219,6 +221,7 @@ pub struct RecordItem {
     pub packed: bool,
     /// Data Ledger v2 schema epoch specification (`@epoch(...)`, `E1601`/`E1613`).
     pub epoch: Option<SchemaEpochSpec>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 
@@ -249,6 +252,7 @@ pub struct SchemaBoundarySpec {
 pub struct EnumItem {
     pub name: String,
     pub variants: Vec<EnumVariant>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 

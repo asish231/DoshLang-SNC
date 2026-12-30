@@ -536,7 +536,18 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                     let (key, self_ty) = match &e.ty {
                         TypeAst::Str => ("str", Type::Str),
                         TypeAst::Int => ("int", Type::Int),
-                        TypeAst::Named(n) => (n.as_str(), Type::Named(n.clone())),
+                        TypeAst::Named(n) => {
+                            let ty = if db.records.contains_key(n) {
+                                Type::Record(n.clone())
+                            } else if db.enums.contains_key(n) {
+                                Type::Enum(n.clone())
+                            } else if db.blueprints.contains_key(n) {
+                                Type::Blueprint(n.clone())
+                            } else {
+                                Type::Named(n.clone())
+                            };
+                            (n.as_str(), ty)
+                        }
                         _ => ("ext", Type::Int),
                     };
                     for m in &e.methods {
@@ -749,7 +760,18 @@ pub fn lower_module(
                 let (key, self_ty) = match &e.ty {
                     TypeAst::Str => ("str", Type::Str),
                     TypeAst::Int => ("int", Type::Int),
-                    TypeAst::Named(n) => (n.as_str(), Type::Named(n.clone())),
+                    TypeAst::Named(n) => {
+                            let ty = if db.records.contains_key(n) {
+                                Type::Record(n.clone())
+                            } else if db.enums.contains_key(n) {
+                                Type::Enum(n.clone())
+                            } else if db.blueprints.contains_key(n) {
+                                Type::Blueprint(n.clone())
+                            } else {
+                                Type::Named(n.clone())
+                            };
+                            (n.as_str(), ty)
+                        }
                     _ => ("ext", Type::Int),
                 };
                 for m in &e.methods {

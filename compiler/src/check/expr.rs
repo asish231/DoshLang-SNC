@@ -3509,6 +3509,15 @@ impl Checker<'_> {
             // A6 (PRODUCTION_READY_UPGRADE.md): the fixed array's
             // length is the type's dimension.
             (Type::Array(_, _), "length") => Type::Int,
+            (Type::Record(rn), m) | (Type::Enum(rn), m) => {
+                let key = format!("{rn}::{m}");
+                if let Some(sig) = self.db.funcs.get(&key).cloned() {
+                    self.check_arity(&sig, args, span);
+                    return sig.ret;
+                }
+                self.diag.error(span, format!("unknown method '{m}' on {rn}"));
+                Type::Void
+            }
             _ => {
                 self.diag.error(span, format!("unknown method '{name}'"));
                 Type::Void

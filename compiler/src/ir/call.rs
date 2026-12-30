@@ -3277,6 +3277,38 @@ impl Cx<'_> {
 
                 self.vcall(&b, m, &sig, &vs)
             }
+            (Type::Record(rn), m) | (Type::Enum(rn), m) => {
+                let key = format!("{rn}::{m}");
+                if let Some(sig) = self.db.funcs.get(&key).cloned() {
+                    let self_is_non_ptr = matches!(&bt, Type::Enum(en) if !self.db.is_algebraic_enum(en));
+                    let self_ll = if self_is_non_ptr { llty(&bt) } else { "ptr".to_string() };
+                    let mut argv = vec![format!("{self_ll} {b}")];
+                    let extra_params = if sig.params.first().is_some_and(|p| p.0 == "self") {
+                        &sig.params[1..]
+                    } else {
+                        &sig.params[..]
+                    };
+                    for (i, p) in extra_params.iter().enumerate() {
+                        if i < vs.len() {
+                            let (v2, _) = self.coerce(vs[i].0.clone(), &vs[i].1, &p.1);
+                            let pll = match &p.1 {
+                                Type::Enum(en) if self.db.is_algebraic_enum(en) => "ptr".to_string(),
+                                _ => llty(&p.1),
+                            };
+                            argv.push(format!("{pll} {v2}"));
+                        }
+                    }
+                    let rty = llty_ret(&sig.ret);
+                    if rty == "void" {
+                        self.line(&format!("call void @{}({})", sig.llvm, argv.join(", ")));
+                        return ("0".into(), Type::Void);
+                    }
+                    let r = self.t();
+                    self.line(&format!("{r} = call {rty} @{}({})", sig.llvm, argv.join(", ")));
+                    return (r, sig.ret.clone());
+                }
+                ("0".into(), Type::Void)
+            }
             (Type::Contract(c), m) => {
                 let sig = self.lookup_contract_method(c, m);
                 let Some(sig) = sig else {

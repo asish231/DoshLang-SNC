@@ -84,6 +84,12 @@ fn fn_item_abi(f: &FnItem, with_body: bool, out: &mut String) {
     if let Some(x) = &f.symbol_name {
         out.push_str(&format!("sym:{x}|"));
     }
+    if let Some(w) = &f.warrant {
+        out.push_str(&format!("war:{}|", canon(w)));
+    }
+    if let Some(c) = &f.chronicle {
+        out.push_str(&format!("chr:{}|", canon(c)));
+    }
     if with_body {
         out.push_str(&format!("body:{}", canon(&f.body)));
     }
@@ -168,6 +174,12 @@ fn item_abi(item: &Item, with_body: bool, out: &mut String) {
                 ));
                 for p in &f.params {
                     out.push_str(&format!("p{}:{}:{},", p.is_inout as u8, p.name, canon(&p.ty)));
+                }
+                if let Some(w) = &f.warrant {
+                    out.push_str(&format!("war:{}|", canon(w)));
+                }
+                if let Some(c) = &f.chronicle {
+                    out.push_str(&format!("chr:{}|", canon(c)));
                 }
                 out.push(';');
             }

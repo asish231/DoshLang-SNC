@@ -344,6 +344,32 @@ impl Cx<'_> {
                             self.line(&format!("{cur} = load {}, ptr {an}", llty(&lt)));
                             self.arith_op(assign_bin(*op), cur, vr, &lt)
                         };
+                        // Track 5 P1: own<Bp> overwrite-drop — when overwriting an existing
+                        // owned blueprint binding, invoke its drop() if non-null and not self-assign.
+                        if *op == AssignOp::Eq {
+                            if let Type::Own(inner) = &lt {
+                                if let Type::Blueprint(bp) = inner.as_ref() {
+                                    let drop_key = format!("{bp}::drop");
+                                    if let Some(ds) = self.db.funcs.get(&drop_key).cloned() {
+                                        let oldv = self.t();
+                                        let is_null = self.t();
+                                        let is_same = self.t();
+                                        let skip = self.t();
+                                        let l_drop = self.l("owndrop_ov");
+                                        let l_done = self.l("owndrop_ov_done");
+                                        self.line(&format!("{oldv} = load ptr, ptr {an}"));
+                                        self.line(&format!("{is_null} = icmp eq ptr {oldv}, null"));
+                                        self.line(&format!("{is_same} = icmp eq ptr {oldv}, {src}"));
+                                        self.line(&format!("{skip} = or i1 {is_null}, {is_same}"));
+                                        self.line(&format!("br i1 {skip}, label %{l_done}, label %{l_drop}"));
+                                        self.raw(&format!("{l_drop}:"));
+                                        self.line(&format!("call void @{}(ptr {oldv})", ds.llvm));
+                                        self.line(&format!("br label %{l_done}"));
+                                        self.raw(&format!("{l_done}:"));
+                                    }
+                                }
+                            }
+                        }
                         self.line(&format!("store {} {src}, ptr {an}", llty(&lt)));
                         // A11: MOVE-NULLING — when the value came from
                         // an own-typed binding, the copy that just
@@ -1850,7 +1876,11 @@ entry:
                     return (an, t);
                 }
                 let v = self.t();
-                self.line(&format!("{v} = load ptr, ptr {an}"));
+                let load_ty = match &t {
+                    Type::Enum(en) if self.db.is_algebraic_enum(en) => "ptr".to_string(),
+                    _ => llty(&t),
+                };
+                self.line(&format!("{v} = load {load_ty}, ptr {an}"));
                 (v, t)
             }
             ExprKind::Ident(n) => {

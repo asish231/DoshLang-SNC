@@ -126,6 +126,9 @@ enum Cmd {
         /// Number of octagon-sampled inputs per contracted function when --fuzz-contracts is set
         #[arg(long, default_value_t = 32)]
         fuzz_samples: usize,
+        /// Emit structured JSON output for test results
+        #[arg(long)]
+        json: bool,
     },
     /// Language server (JSON-RPC over stdio)
     Lsp,
@@ -172,6 +175,9 @@ enum Cmd {
         /// The ENTRY .sn file whose store is re-checked (not the record:
         /// the kernel re-derives from the tree).
         input: PathBuf,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Strict parse-only structural symbol map (no typecheck, no codegen)
     Map {
@@ -188,9 +194,12 @@ enum Cmd {
         /// Number of octagon-sampled concrete inputs per function
         #[arg(long, default_value_t = 32)]
         samples: usize,
-        /// Deterministic PRNG seed for interior octagon sampling
-        #[arg(long, default_value_t = 0x5EED_C0DE)]
+        /// Deterministic PRNG seed (0 = derive from sha256(source || fn_name))
+        #[arg(long, default_value_t = 0)]
         seed: u64,
+        /// Replay a single sn-replay-v1:... counterexample token
+        #[arg(long)]
+        replay: Option<String>,
         /// Emit JSON report instead of text
         #[arg(long)]
         json: bool,
@@ -302,6 +311,7 @@ fn main() -> ExitCode {
             emit_receipt,
             fuzz_contracts,
             fuzz_samples,
+            json,
         }) => {
             let root = root.unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -322,7 +332,30 @@ fn main() -> ExitCode {
                         (Some(d), Some(l)) => Some(snc::test::coverage_percent(d, l)),
                         _ => None,
                     };
-                    print!("{}", snc::test::report(&run, pct));
+                    if json {
+                        let cases: Vec<serde_json::Value> = run
+                            .results
+                            .iter()
+                            .map(|c| {
+                                serde_json::json!({
+                                    "name": c.name,
+                                    "passed": c.passed,
+                                    "skipped": c.skipped,
+                                    "duration_ms": c.duration_ms,
+                                })
+                            })
+                            .collect();
+                        let payload = serde_json::json!({
+                            "passed": run.results.iter().filter(|c| c.passed && !c.skipped).count(),
+                            "failed": run.failed(),
+                            "skipped": run.skipped(),
+                            "coverage_percent": pct,
+                            "cases": cases,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                    } else {
+                        print!("{}", snc::test::report(&run, pct));
+                    }
                     if let Some(receipt_path) = emit_receipt {
                         let total = run.results.len();
                         let failed_names: Vec<String> = run
@@ -333,8 +366,9 @@ fn main() -> ExitCode {
                             .collect();
                         let failed = failed_names.len();
                         let passed = run.results.iter().filter(|c| c.passed && !c.skipped).count();
+                        let src_digest = compute_root_source_sha256(&fuzz_root);
                         let receipt = snc::merge_gate::TestReceipt::mint(
-                            "*",
+                            &src_digest,
                             total,
                             passed,
                             failed,
@@ -355,7 +389,7 @@ fn main() -> ExitCode {
                     if fuzz_contracts {
                         let fopts = snc::fuzz_contracts::FuzzOptions {
                             samples: fuzz_samples,
-                            seed: 0x5EED_C0DE,
+                            seed: 0,
                             clang: fuzz_clang,
                         };
                         match snc::fuzz_contracts::fuzz_dir(&fuzz_root, &fopts) {
@@ -434,14 +468,34 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(Cmd::Verify { input }) => match snc::driver::verify(&input) {
+        Some(Cmd::Verify { input, json }) => match snc::driver::verify(&input) {
             Ok(msg) => {
-                println!("{msg}");
+                if json {
+                    let payload = serde_json::json!({
+                        "file": input.display().to_string(),
+                        "ok": true,
+                        "message": msg,
+                        "errors": [],
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                } else {
+                    println!("{msg}");
+                }
                 ExitCode::SUCCESS
             }
             Err(msgs) => {
-                for m in msgs {
-                    eprintln!("{m}");
+                if json {
+                    let payload = serde_json::json!({
+                        "file": input.display().to_string(),
+                        "ok": false,
+                        "message": null,
+                        "errors": msgs,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                } else {
+                    for m in msgs {
+                        eprintln!("{m}");
+                    }
                 }
                 ExitCode::FAILURE
             }
@@ -450,9 +504,33 @@ fn main() -> ExitCode {
             input,
             samples,
             seed,
+            replay,
             json,
             clang,
         }) => {
+            if let Some(tok) = replay {
+                match snc::fuzz_contracts::replay_file(&input, &tok, &clang) {
+                    Ok(rep) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&rep.to_json()).unwrap_or_default()
+                            );
+                        } else {
+                            print!("{}", rep.render_text());
+                        }
+                        return if rep.passed() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        };
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             let fopts = snc::fuzz_contracts::FuzzOptions {
                 samples,
                 seed,
@@ -773,4 +851,40 @@ fn run_pkg(action: PkgCmd) -> Result<String, String> {
             }
         }
     }
+}
+
+fn compute_root_source_sha256(root: &std::path::Path) -> String {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    fn walk_sn(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if matches!(name, "target" | ".git" | "node_modules" | ".snc_cache") {
+                    continue;
+                }
+                walk_sn(&p, out);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("sn") {
+                out.push(p);
+            }
+        }
+    }
+    if root.is_file() {
+        files.push(root.to_path_buf());
+    } else {
+        walk_sn(root, &mut files);
+    }
+    files.sort();
+    let mut buf = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(root).unwrap_or(f);
+        buf.extend_from_slice(rel.to_string_lossy().as_bytes());
+        buf.push(0);
+        if let Ok(bytes) = std::fs::read(f) {
+            buf.extend_from_slice(&bytes);
+        }
+        buf.push(0);
+    }
+    snc::pkg::sha256_hex(&buf)
 }

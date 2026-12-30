@@ -50,6 +50,45 @@ impl Default for FuzzOptions {
 pub struct FuzzCounterexample {
     pub args: Vec<(String, i64)>,
     pub reason: String,
+    pub replay_token: String,
+}
+
+/// Deterministic E0750-grade seed derived from `sha256(source_sha256 || "||" || fn_name)`.
+pub fn deterministic_seed(source_sha256: &str, fn_name: &str) -> u64 {
+    let hex = crate::pkg::sha256_hex(format!("{source_sha256}||{fn_name}").as_bytes());
+    u64::from_str_radix(&hex[..16], 16).unwrap_or(0x5EED_C0DE)
+}
+
+pub fn format_replay_token(fn_name: &str, seed: u64, vals: &[i64]) -> String {
+    let csv: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+    format!("sn-replay-v1:{fn_name}:{seed:016x}:{}", csv.join(","))
+}
+
+pub fn parse_replay_token(token: &str) -> Result<(String, u64, Vec<i64>), String> {
+    let rest = token
+        .trim()
+        .strip_prefix("sn-replay-v1:")
+        .ok_or_else(|| format!("malformed replay token '{token}' (expected 'sn-replay-v1:<fn>:<seed>:<args>')"))?;
+    let parts: Vec<&str> = rest.splitn(3, ':').collect();
+    if parts.len() != 3 || parts[0].is_empty() {
+        return Err(format!("malformed replay token '{token}'"));
+    }
+    let fn_name = parts[0].to_string();
+    let seed = u64::from_str_radix(parts[1], 16)
+        .map_err(|_| format!("invalid hex seed in replay token '{token}'"))?;
+    let vals = if parts[2].is_empty() {
+        Vec::new()
+    } else {
+        parts[2]
+            .split(',')
+            .map(|x| {
+                x.trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid integer '{x}' in replay token '{token}'"))
+            })
+            .collect::<Result<Vec<i64>, String>>()?
+    };
+    Ok((fn_name, seed, vals))
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +129,7 @@ impl FuzzReport {
                     serde_json::json!({
                         "args": args,
                         "reason": c.reason,
+                        "replay_token": c.replay_token,
                     })
                 });
                 serde_json::json!({
@@ -135,7 +175,7 @@ impl FuzzReport {
                     let cx_str = if let Some(cx) = &f.counterexample {
                         let pairs: Vec<String> =
                             cx.args.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        format!("counterexample ({}) — {}", pairs.join(", "), cx.reason)
+                        format!("counterexample ({}) — {} [replay: {}]", pairs.join(", "), cx.reason, cx.replay_token)
                     } else {
                         f.reason.clone().unwrap_or_else(|| "contract failed".into())
                     };
@@ -166,20 +206,7 @@ fn is_int_like(ty: &TypeAst) -> bool {
 }
 
 fn is_impure_builtin(name: &str) -> bool {
-    name == "print"
-        || name == "println"
-        || name == "input"
-        || name == "sn_panic"
-        || name == "panic"
-        || name == "exit"
-        || name == "time_sleep_ms"
-        || name.starts_with("file_")
-        || name.starts_with("os_")
-        || name.starts_with("http_")
-        || name.starts_with("tcp_")
-        || name.starts_with("udp_")
-        || name.starts_with("env_")
-        || name.starts_with("sys_")
+    crate::caps::builtin_is_unpure_io(name) || name.starts_with("sys_")
 }
 
 fn collect_callees_expr(e: &Expr, out: &mut Vec<String>) {
@@ -551,6 +578,8 @@ struct FuzzTarget {
     name: String,
     param_names: Vec<String>,
     param_types: Vec<TypeAst>,
+    seed: u64,
+    octagon: Octagon,
     samples: Vec<Vec<i64>>,
 }
 
@@ -558,6 +587,7 @@ struct FuzzTarget {
 /// octagon sampling and POSIX `fork()` isolation.
 pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String> {
     let src = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let src_sha = crate::pkg::sha256_hex(src.as_bytes());
     let prog: Program = Parser::parse_file(0, &src)?;
 
     let mut impure_externs: HashSet<String> = HashSet::new();
@@ -583,7 +613,7 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
         let Item::Fn(f) = item else {
             continue;
         };
-        if f.requires.is_empty() && f.ensures.is_empty() {
+        if f.requires.is_empty() && f.ensures.is_empty() && f.prop_cases.is_none() {
             continue;
         }
         if !f.type_params.is_empty() {
@@ -618,7 +648,13 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
         }
 
         let oct = build_requires_octagon(f);
-        let samples = oct.sample_models(opts.samples, opts.seed);
+        let n_cases = f.prop_cases.unwrap_or(opts.samples);
+        let fn_seed = if opts.seed == 0 {
+            deterministic_seed(&src_sha, &f.name)
+        } else {
+            opts.seed
+        };
+        let samples = oct.sample_models(n_cases, fn_seed);
         if samples.is_empty() {
             reports.push(FuzzFnReport {
                 name: f.name.clone(),
@@ -634,6 +670,8 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
             name: f.name.clone(),
             param_names: f.params.iter().map(|p| p.name.clone()).collect(),
             param_types: f.params.iter().map(|p| p.ty.clone()).collect(),
+            seed: fn_seed,
+            octagon: oct,
             samples,
         });
     }
@@ -761,6 +799,7 @@ fn run_forked_harness(
         "#include <stdio.h>\n\
          #include <stdint.h>\n\
          #include <stdlib.h>\n\
+         #include <string.h>\n\
          #include <unistd.h>\n\
          #include <sys/wait.h>\n\n\
          extern void sn_rt_init(int argc, char **argv);\n",
@@ -786,6 +825,28 @@ fn run_forked_harness(
     if has_init_globals {
         c_src.push_str("\tsn_init_globals();\n");
     }
+    c_src.push_str("\tif (argc >= 3 && strcmp(argv[1], \"--single\") == 0) {\n");
+    c_src.push_str("\t\tint tidx = atoi(argv[2]);\n");
+    c_src.push_str("\t\tfflush(stdout); fflush(stderr);\n");
+    c_src.push_str("\t\tpid_t pid = fork();\n");
+    c_src.push_str("\t\tif (pid == 0) {\n\t\t\talarm(2);\n");
+    for (idx, t) in targets.iter().enumerate() {
+        let mut parsed_args = Vec::new();
+        for pi in 0..t.param_names.len() {
+            parsed_args.push(format!("(argc > {} ? strtoll(argv[{}], NULL, 10) : 0LL)", pi + 3, pi + 3));
+        }
+        c_src.push_str(&format!(
+            "\t\t\tif (tidx == {idx}) {{ (void){}({}); _exit(0); }}\n",
+            entry_syms[idx],
+            parsed_args.join(", ")
+        ));
+    }
+    c_src.push_str("\t\t\t_exit(0);\n\t\t} else if (pid > 0) {\n");
+    c_src.push_str("\t\t\tint st = 0; waitpid(pid, &st, 0);\n");
+    c_src.push_str("\t\t\tif (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;\n");
+    c_src.push_str("\t\t\tif (WIFSIGNALED(st)) { printf(\"signal=%d\\n\", WTERMSIG(st)); return 1; }\n");
+    c_src.push_str("\t\t\tprintf(\"exit=%d\\n\", WEXITSTATUS(st)); return 1;\n");
+    c_src.push_str("\t\t}\n\t\treturn 1;\n\t}\n");
     c_src.push_str("\tint any_fail = 0;\n");
 
     for (idx, t) in targets.iter().enumerate() {
@@ -876,7 +937,15 @@ fn run_forked_harness(
             if let (Ok(idx), Ok(si)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
                 if let Some(rep) = out_reports.get_mut(idx) {
                     let t = &targets[idx];
-                    let vals = t.samples.get(si).cloned().unwrap_or_default();
+                    let raw_vals = t.samples.get(si).cloned().unwrap_or_default();
+                    let (vals, reason) = shrink_counterexample(
+                        &bin_path,
+                        idx,
+                        &t.octagon,
+                        raw_vals,
+                        parts[4].to_string(),
+                    );
+                    let token = format_replay_token(&t.name, t.seed, &vals);
                     let pairs: Vec<(String, i64)> = t
                         .param_names
                         .iter()
@@ -887,7 +956,8 @@ fn run_forked_harness(
                     rep.samples_run = si + 1;
                     rep.counterexample = Some(FuzzCounterexample {
                         args: pairs,
-                        reason: parts[4].to_string(),
+                        reason,
+                        replay_token: token,
                     });
                 }
             }
@@ -932,4 +1002,118 @@ pub fn fuzz_dir(root: &Path, opts: &FuzzOptions) -> Result<Vec<FuzzReport>, Stri
         }
     }
     Ok(reports)
+}
+
+fn run_single_sample(bin_path: &Path, idx: usize, vals: &[i64]) -> Option<String> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("--single").arg(idx.to_string());
+    for v in vals {
+        cmd.arg(v.to_string());
+    }
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        None
+    } else {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Some(if s.is_empty() { "exit=1".to_string() } else { s })
+    }
+}
+
+/// Deterministic coordinate shrinking toward 0 while preserving octagon membership.
+fn shrink_counterexample(
+    bin_path: &Path,
+    idx: usize,
+    oct: &Octagon,
+    mut best: Vec<i64>,
+    mut best_reason: String,
+) -> (Vec<i64>, String) {
+    if best.is_empty() {
+        return (best, best_reason);
+    }
+    for _round in 0..8 {
+        let mut improved = false;
+        for dim in 0..best.len() {
+            let cur = best[dim];
+            if cur == 0 {
+                continue;
+            }
+            let candidates = [
+                0,
+                cur / 2,
+                if cur > 0 { cur - 1 } else { cur + 1 },
+            ];
+            for cand_v in candidates {
+                if cand_v == cur || cand_v.unsigned_abs() >= cur.unsigned_abs() {
+                    continue;
+                }
+                let mut cand = best.clone();
+                cand[dim] = cand_v;
+                if !oct.contains_point(&cand) {
+                    continue;
+                }
+                if let Some(reason) = run_single_sample(bin_path, idx, &cand) {
+                    best = cand;
+                    best_reason = reason;
+                    improved = true;
+                    break;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    (best, best_reason)
+}
+
+/// Deterministically replay a single `sn-replay-v1:...` counterexample token.
+pub fn replay_file(input: &Path, token: &str, clang: &str) -> Result<FuzzReport, String> {
+    let (fn_name, seed, vals) = parse_replay_token(token)?;
+    let src = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let prog: Program = Parser::parse_file(0, &src)?;
+    let target_fn = prog
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Fn(f) if f.name == fn_name => Some(f),
+            _ => None,
+        })
+        .ok_or_else(|| format!("replay target function '{fn_name}' not found in {}", input.display()))?;
+
+    if target_fn.params.len() != vals.len() {
+        return Err(format!(
+            "replay token arity mismatch for '{fn_name}': expected {}, got {}",
+            target_fn.params.len(),
+            vals.len()
+        ));
+    }
+    let oct = build_requires_octagon(target_fn);
+    let targets = vec![FuzzTarget {
+        name: target_fn.name.clone(),
+        param_names: target_fn.params.iter().map(|p| p.name.clone()).collect(),
+        param_types: target_fn.params.iter().map(|p| p.ty.clone()).collect(),
+        seed,
+        octagon: oct,
+        samples: vec![vals],
+    }];
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "snc_fuzz_replay_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let opts = FuzzOptions {
+        samples: 1,
+        seed,
+        clang: clang.to_string(),
+    };
+    let result = run_forked_harness(input, &src, &targets, &opts, &tmp_dir);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(FuzzReport {
+        file: input.display().to_string(),
+        functions: result?,
+    })
 }

@@ -60,27 +60,7 @@ fn arg_expr(a: &Arg) -> &Expr {
 }
 
 fn is_builtin_unpure_io(name: &str) -> bool {
-    matches!(
-        name,
-        "print"
-            | "println"
-            | "eprint"
-            | "input"
-            | "read_file"
-            | "write_file"
-            | "append_file"
-            | "delete_file"
-            | "http_get"
-            | "http_post"
-            | "http_request"
-            | "env_get"
-            | "env_set"
-            | "shell"
-            | "exec"
-            | "random"
-            | "clock_now"
-            | "sleep"
-    )
+    crate::caps::builtin_is_unpure_io(name)
 }
 
 fn is_builtin_tick_advance(name: &str) -> bool {
@@ -245,9 +225,9 @@ fn check_ghost_stmts(
             Stmt::If {
                 cond,
                 then_body,
+                else_ifs,
                 else_body,
                 span,
-                ..
             } => {
                 if !is_ghost_fn {
                     if let Some(g) = expr_uses_ghost(cond, ghost_vars, ghost_fns) {
@@ -262,12 +242,94 @@ fn check_ghost_stmts(
                 }
                 let mut t_gv = ghost_vars.clone();
                 check_ghost_stmts(f, then_body, &mut t_gv, ghost_fns, fn_ghost_params, diag);
+                for (ec, eb) in else_ifs {
+                    if !is_ghost_fn {
+                        if let Some(g) = expr_uses_ghost(ec, ghost_vars, ghost_fns) {
+                            diag.error(
+                                ec.span,
+                                format!(
+                                    "E1501: ghost escape in '{}' — ghost value '{}' controls runtime 'else if' branch [E1501]",
+                                    f.name, g
+                                ),
+                            );
+                        }
+                    }
+                    let mut ei_gv = ghost_vars.clone();
+                    check_ghost_stmts(f, eb, &mut ei_gv, ghost_fns, fn_ghost_params, diag);
+                    ghost_vars.extend(ei_gv);
+                }
                 if let Some(eb) = else_body {
                     let mut e_gv = ghost_vars.clone();
                     check_ghost_stmts(f, eb, &mut e_gv, ghost_fns, fn_ghost_params, diag);
                     ghost_vars.extend(e_gv);
                 }
                 ghost_vars.extend(t_gv);
+            }
+            Stmt::ForCount { init, cond, step, body, span } => {
+                check_ghost_stmts(f, std::slice::from_ref(init.as_ref()), ghost_vars, ghost_fns, fn_ghost_params, diag);
+                if !is_ghost_fn {
+                    if let Some(g) = expr_uses_ghost(cond, ghost_vars, ghost_fns) {
+                        diag.error(
+                            *span,
+                            format!(
+                                "E1501: ghost escape in '{}' — ghost value '{}' controls runtime 'for' loop [E1501]",
+                                f.name, g
+                            ),
+                        );
+                    }
+                }
+                check_ghost_stmts(f, std::slice::from_ref(step.as_ref()), ghost_vars, ghost_fns, fn_ghost_params, diag);
+                check_ghost_stmts(f, body, ghost_vars, ghost_fns, fn_ghost_params, diag);
+            }
+            Stmt::Match { expr, arms, default, span } => {
+                if !is_ghost_fn {
+                    if let Some(g) = expr_uses_ghost(expr, ghost_vars, ghost_fns) {
+                        diag.error(
+                            *span,
+                            format!(
+                                "E1501: ghost escape in '{}' — ghost value '{}' controls runtime 'match' [E1501]",
+                                f.name, g
+                            ),
+                        );
+                    }
+                }
+                for (_, ab) in arms {
+                    let mut a_gv = ghost_vars.clone();
+                    check_ghost_stmts(f, ab, &mut a_gv, ghost_fns, fn_ghost_params, diag);
+                }
+                if let Some(def) = default {
+                    let mut d_gv = ghost_vars.clone();
+                    check_ghost_stmts(f, def, &mut d_gv, ghost_fns, fn_ghost_params, diag);
+                }
+            }
+            Stmt::Guard { cond, else_body, span } => {
+                if !is_ghost_fn {
+                    if let Some(g) = expr_uses_ghost(cond, ghost_vars, ghost_fns) {
+                        diag.error(
+                            *span,
+                            format!(
+                                "E1501: ghost escape in '{}' — ghost value '{}' controls runtime 'guard' [E1501]",
+                                f.name, g
+                            ),
+                        );
+                    }
+                }
+                check_ghost_stmts(f, else_body, ghost_vars, ghost_fns, fn_ghost_params, diag);
+            }
+            Stmt::Region { body, .. }
+            | Stmt::NurseryBlock { body, .. }
+            | Stmt::Frozen { body, .. }
+            | Stmt::Unfrozen { body, .. }
+            | Stmt::SpawnBlock { body, .. }
+            | Stmt::LockBlock { body, .. }
+            | Stmt::GoroutineBlock { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::ErrDefer { body, .. }
+            | Stmt::Wave { body, .. } => {
+                check_ghost_stmts(f, body, ghost_vars, ghost_fns, fn_ghost_params, diag);
+            }
+            Stmt::SpawnExpr { expr, .. } => {
+                check_ghost_call_expr(f, expr, ghost_vars, ghost_fns, fn_ghost_params, is_ghost_fn, diag);
             }
             Stmt::While { cond, body, span } => {
                 if !is_ghost_fn {
@@ -370,11 +432,16 @@ fn collect_calls_stmts<'a>(stmts: &'a [Stmt], in_loop: bool, out: &mut Vec<CallS
             Stmt::If {
                 cond,
                 then_body,
+                else_ifs,
                 else_body,
                 ..
             } => {
                 collect_calls_expr(cond, in_loop, out);
                 collect_calls_stmts(then_body, in_loop, out);
+                for (ec, eb) in else_ifs {
+                    collect_calls_expr(ec, in_loop, out);
+                    collect_calls_stmts(eb, in_loop, out);
+                }
                 if let Some(eb) = else_body {
                     collect_calls_stmts(eb, in_loop, out);
                 }
@@ -383,9 +450,44 @@ fn collect_calls_stmts<'a>(stmts: &'a [Stmt], in_loop: bool, out: &mut Vec<CallS
                 collect_calls_expr(cond, true, out);
                 collect_calls_stmts(body, true, out);
             }
+            Stmt::ForCount { init, cond, step, body, .. } => {
+                collect_calls_stmts(std::slice::from_ref(init.as_ref()), in_loop, out);
+                collect_calls_expr(cond, true, out);
+                collect_calls_stmts(std::slice::from_ref(step.as_ref()), true, out);
+                collect_calls_stmts(body, true, out);
+            }
             Stmt::ForIn { iter, body, .. } => {
                 collect_calls_expr(iter, in_loop, out);
                 collect_calls_stmts(body, true, out);
+            }
+            Stmt::Match { expr, arms, default, .. } => {
+                collect_calls_expr(expr, in_loop, out);
+                for (pat, ab) in arms {
+                    collect_calls_expr(pat, in_loop, out);
+                    collect_calls_stmts(ab, in_loop, out);
+                }
+                if let Some(def) = default {
+                    collect_calls_stmts(def, in_loop, out);
+                }
+            }
+            Stmt::Guard { cond, else_body, .. } => {
+                collect_calls_expr(cond, in_loop, out);
+                collect_calls_stmts(else_body, in_loop, out);
+            }
+            Stmt::Region { body, .. }
+            | Stmt::NurseryBlock { body, .. }
+            | Stmt::Frozen { body, .. }
+            | Stmt::Unfrozen { body, .. }
+            | Stmt::SpawnBlock { body, .. }
+            | Stmt::LockBlock { body, .. }
+            | Stmt::GoroutineBlock { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::ErrDefer { body, .. }
+            | Stmt::Wave { body, .. } => {
+                collect_calls_stmts(body, in_loop, out);
+            }
+            Stmt::SpawnExpr { expr, .. } => {
+                collect_calls_expr(expr, in_loop, out);
             }
             _ => {}
         }
@@ -436,6 +538,7 @@ fn collect_calls_expr<'a>(e: &'a Expr, in_loop: bool, out: &mut Vec<CallSite<'a>
             collect_calls_expr(index, in_loop, out);
         }
         ExprKind::Member { base, .. } => collect_calls_expr(base, in_loop, out),
+        ExprKind::Lambda { body, .. } => collect_calls_stmts(body, in_loop, out),
         _ => {}
     }
 }
@@ -466,6 +569,27 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                         fn_ghost_params.insert(f.name.clone(), idxs);
                     }
                     fns.insert(f.name.clone(), f);
+                }
+                Item::Blueprint(bp) => {
+                    for m in &bp.methods {
+                        let key = format!("{}::{}", bp.name, m.name);
+                        let sp = fn_spec(m);
+                        if sp.is_ghost_fn {
+                            ghost_fns.insert(key.clone());
+                        }
+                        fns.insert(key, m);
+                    }
+                }
+                Item::Extension(ext) => {
+                    let ext_name = format!("{:?}", ext.ty);
+                    for m in &ext.methods {
+                        let key = format!("{}::{}", ext_name, m.name);
+                        let sp = fn_spec(m);
+                        if sp.is_ghost_fn {
+                            ghost_fns.insert(key.clone());
+                        }
+                        fns.insert(key, m);
+                    }
                 }
                 Item::Extern(eb) => {
                     for ef in &eb.funcs {

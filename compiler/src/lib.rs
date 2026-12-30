@@ -11,6 +11,7 @@ pub mod cert;
 pub mod dbm;
 pub mod octagon;
 pub mod toll;
+pub mod caps;
 pub mod warrant;
 pub mod ffi_belt;
 pub mod proof_ledger;

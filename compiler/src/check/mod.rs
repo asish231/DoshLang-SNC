@@ -1100,7 +1100,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
                 }
                 Item::Extension(e) => {
                     let ext_key = extension_key(&e.ty);
-                    let self_ty = ast_to_type(&e.ty);
+                    let self_ty = resolve_type_ast(&e.ty, c.db);
                     for m in &e.methods {
                         c.push();
                         c.declare("self", self_ty.clone(), true, m.span);

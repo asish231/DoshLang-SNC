@@ -650,6 +650,33 @@ static REGISTRY: &[ECode] = &[
 
 
 
+    ECode {
+        code: "E1701",
+        band: "Derive & Synthesis",
+        kind: CodeKind::Error,
+        status: CodeStatus::Emitted,
+        stable_since: "0.3.1",
+        summary: "Unknown or malformed @derive(...) trait.",
+        remedy: "Use supported traits: @derive(Eq, Debug, Json).",
+    },
+    ECode {
+        code: "E1702",
+        band: "Derive & Synthesis",
+        kind: CodeKind::Error,
+        status: CodeStatus::Emitted,
+        stable_since: "0.3.1",
+        summary: "Unsupported field type in @derive(...) synthesis (e.g. raw ptr in @derive(Json)).",
+        remedy: "Use JSON-serializable field types (int, float, bool, str, json, or nested derived types) or implement to_json() manually.",
+    },
+    ECode {
+        code: "E1703",
+        band: "Derive & Synthesis",
+        kind: CodeKind::Error,
+        status: CodeStatus::Emitted,
+        stable_since: "0.3.1",
+        summary: "Invalid @derive(...) target or derived symbol collision.",
+        remedy: "Apply @derive(...) to blueprint, resource, record, packed record, or enum declarations without conflicting method signatures.",
+    },
 ];
 
 /// Look up the registry entry for a diagnostic message.

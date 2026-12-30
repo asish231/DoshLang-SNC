@@ -425,3 +425,301 @@ fn main() {
     assert!(bad_out.contains("FAIL  broken_nonneg"), "missing FAIL in stdout:\n{bad_out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn derive_json_and_record_enum_derives_end_to_end() {
+    let dir = tmp_dir("derive_json_rec_enum");
+    let src = dir.join("derives_all.sn");
+    let bin = dir.join("derives_all");
+    std::fs::write(
+        &src,
+        r#"@derive(Eq, Debug, Json)
+blueprint Metric {
+    open int id
+    open float score
+    open bool active
+    open str name
+}
+
+@derive(Eq, Debug, Json)
+record Pair {
+    int a
+    int b
+}
+
+@derive(Eq, Debug)
+enum Color {
+    Red
+    Green
+    Blue
+}
+
+fn main() {
+    new Metric m(7, 9.5, true, "latency")
+    json jm = m.to_json()
+    print(jm.get("id").as_int())
+    print(jm.get("score").as_float())
+    print(jm.get("active").as_bool())
+    print(jm.get("name").as_str())
+
+    Pair p1
+    p1.a = 3
+    p1.b = 4
+    Pair p2
+    p2.a = 3
+    p2.b = 4
+    Pair p3
+    p3.a = 3
+    p3.b = 9
+    print(p1.equals(p2))
+    print(p1.equals(p3))
+    print(p1.debug_str())
+    json jp = p1.to_json()
+    print(jp.get("a").as_int())
+    print(jp.get("b").as_int())
+
+    Color c1 = Color.Green
+    Color c2 = Color.Green
+    Color c3 = Color.Blue
+    print(c1.equals(c2))
+    print(c1.equals(c3))
+    print(c1.debug_str())
+}
+"#,
+    )
+    .unwrap();
+
+    let build = Command::new(snc_bin())
+        .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success());
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        out,
+        "7\n9.5\ntrue\nlatency\ntrue\nfalse\nPair(a=3, b=4)\n3\n4\ntrue\nfalse\nColor::Green\n"
+    );
+
+    // Verify E1702 on unsupported field type (`ptr`) in @derive(Json)
+    let bad = dir.join("bad_json.sn");
+    std::fs::write(&bad, "@derive(Json)\nblueprint Bad { open ptr raw }\nfn main() {}\n").unwrap();
+    let bad_out = Command::new(snc_bin())
+        .args([bad.to_str().unwrap(), "-o", dir.join("bad_json").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("E1702"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prop_annotation_shrink_and_replay_token_e2e() {
+    let dir = tmp_dir("prop_shrink_replay");
+    let src = dir.join("prop.sn");
+    std::fs::write(
+        &src,
+        r#"@prop(cases=32)
+fn prop_threshold(int x) -> int
+    requires (x >= 0 && x <= 100)
+    ensures (result == 0)
+{
+    if (x >= 7) {
+        return 1
+    }
+    return 0
+}
+
+fn main() {}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(snc_bin())
+        .args(["fuzz-contracts", src.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "prop_threshold must fail");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cx = &v["functions"][0]["counterexample"];
+    // Shrinker must minimize counterexample down to exact threshold x = 7!
+    assert_eq!(cx["args"]["x"], 7, "expected shrunk x=7, got {cx}");
+    let tok = cx["replay_token"].as_str().unwrap();
+    assert!(tok.starts_with("sn-replay-v1:prop_threshold:"), "bad token: {tok}");
+
+    // Replay the exact token and confirm it reproduces FAIL with x = 7
+    let rep = Command::new(snc_bin())
+        .args(["fuzz-contracts", src.to_str().unwrap(), "--replay", tok, "--json"])
+        .output()
+        .unwrap();
+    assert!(!rep.status.success(), "replayed counterexample must fail");
+    let rv: serde_json::Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rv["functions"][0]["status"], "failed");
+    assert_eq!(rv["functions"][0]["counterexample"]["args"]["x"], 7);
+
+    // Malformed replay token must be rejected cleanly
+    let bad = Command::new(snc_bin())
+        .args(["fuzz-contracts", src.to_str().unwrap(), "--replay", "bogus-token"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("malformed replay token"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn errdefer_rejected_in_non_error_fn_and_own_overwrite_drops() {
+    let dir = tmp_dir("errdefer_and_own");
+
+    // 1. errdefer in non-error function must fail typecheck
+    let bad = dir.join("bad_errdefer.sn");
+    std::fs::write(
+        &bad,
+        r#"fn not_fallible() -> int {
+    errdefer {
+        print("never")
+    }
+    return 1
+}
+fn main() { print(not_fallible()) }
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(snc_bin())
+        .args([bad.to_str().unwrap(), "-o", dir.join("bad_err").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let err_str = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        err_str.contains("errdefer is only valid inside a function whose return type includes 'error'"),
+        "unexpected stderr: {err_str}"
+    );
+
+    // 2. own<Bp> overwrite-drop invokes drop() on overwritten value before scope exit
+    let own_src = dir.join("own_overwrite.sn");
+    let own_bin = dir.join("own_overwrite");
+    std::fs::write(
+        &own_src,
+        r#"blueprint Res {
+    open int id
+    open fn drop() {
+        print("drop:{self.id}")
+    }
+}
+
+fn work() {
+    new Res r1(1)
+    own<Res> h = r1
+    new Res r2(2)
+    h = r2
+    print("after_overwrite")
+}
+
+fn main() {
+    work()
+}
+"#,
+    )
+    .unwrap();
+    let ok_build = Command::new(snc_bin())
+        .args([own_src.to_str().unwrap(), "-o", own_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ok_build.status.success(),
+        "own overwrite build failed:\n{}",
+        String::from_utf8_lossy(&ok_build.stderr)
+    );
+    let run = Command::new(&own_bin).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "drop:1\nafter_overwrite\ndrop:2\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chronicle_else_ifs_and_caps_unification_caught() {
+    let dir = tmp_dir("chronicle_else_if");
+    let src = dir.join("sneaky.sn");
+    std::fs::write(
+        &src,
+        r#"@pure
+fn sneaky(int x) -> int {
+    if (x == 1) {
+        return 1
+    } else if (x == 2) {
+        str _ = file_read("secret.txt")
+        return 2
+    } else {
+        return 3
+    }
+}
+fn main() { print(sneaky(1)) }
+"#,
+    )
+    .unwrap();
+    let out = Command::new(snc_bin())
+        .args(["llm-dump", src.to_str().unwrap(), "--no-catalog", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("E1506"),
+        "expected Chronicle purity violation on file_read inside else-if:\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_and_verify_json_parity_and_real_receipt_sha256() {
+    let dir = tmp_dir("json_and_receipt");
+    let tfile = dir.join("basic_test.sn");
+    let receipt = dir.join("receipt.txt");
+    std::fs::write(
+        &tfile,
+        "fn main() {\n    int x = 2 + 2\n    if (x != 4) { os_exit(1) }\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(snc_bin())
+        .args([
+            "test",
+            "--root",
+            dir.to_str().unwrap(),
+            "--json",
+            "--emit-receipt",
+            receipt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "snc test --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["passed"], 1);
+    assert_eq!(v["failed"], 0);
+
+    let rtxt = std::fs::read_to_string(&receipt).unwrap();
+    assert!(!rtxt.contains("source_sha256=*"), "receipt must not use wildcard:\n{rtxt}");
+    assert!(rtxt.contains("source_sha256="), "receipt missing source_sha256:\n{rtxt}");
+
+    // snc verify --json on file without sn.proof.toml returns valid JSON error payload
+    let ver = Command::new(snc_bin())
+        .args(["verify", tfile.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let vv: serde_json::Value = serde_json::from_slice(&ver.stdout).unwrap();
+    assert!(vv.get("ok").is_some(), "verify --json must emit JSON object: {vv}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

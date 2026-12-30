@@ -644,6 +644,29 @@ impl Octagon {
     ///   - Deterministic SplitMix64 interior + wide-range samples across
     ///     rotated variable instantiation orders, re-closing with
     ///     `tight_close()` after every variable assignment.
+    /// Exact membership check: returns `true` iff `pt` satisfies every finite
+    /// constraint in the octagonal DBM (`±x_i ± x_j <= c`).
+    pub fn contains_point(&self, pt: &[i64]) -> bool {
+        if pt.len() != self.n_vars {
+            return false;
+        }
+        let dim = self.dim;
+        for u in 0..dim {
+            let vu = if u % 2 == 0 { pt[u / 2] } else { pt[u / 2].saturating_neg() };
+            for v in 0..dim {
+                let bound = self.d[u * dim + v];
+                if bound < INF {
+                    let vv = if v % 2 == 0 { pt[v / 2] } else { pt[v / 2].saturating_neg() };
+                    // Edge u -> v <= c encodes (v_u - v_v <= c).
+                    if vu.saturating_sub(vv) > bound {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn sample_models(&self, count: usize, seed: u64) -> Vec<Vec<i64>> {
         if count == 0 {
             return Vec::new();

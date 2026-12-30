@@ -658,14 +658,30 @@ pub(super) fn lower_ext_fn(
         contract_entry: Vec::new(),
         contract_exit: Vec::new(),
     };
-    let mut params_ll = vec!["ptr %p_self".to_string()];
+    let self_is_non_ptr = match self_ty {
+        Type::Enum(en) => !db.is_algebraic_enum(en),
+        _ => llty(self_ty) != "ptr",
+    };
+    let self_ll = if self_is_non_ptr { llty(self_ty) } else { "ptr".to_string() };
+    let mut params_ll = vec![format!("{self_ll} %p_self")];
     for p in &f.params {
         let t = resolve_type_ast(&p.ty, db);
-        params_ll.push(format!("{} %p_{}", llty(&t), p.name));
+        let pll = match &t {
+            Type::Enum(en) if db.is_algebraic_enum(en) => "ptr".to_string(),
+            _ => llty(&t),
+        };
+        params_ll.push(format!("{pll} %p_{}", p.name));
     }
     let rty = llty_ret(&ret_ty);
-    cx.locals
-        .insert("self".into(), ("%p_self".into(), self_ty.clone()));
+    if self_is_non_ptr {
+        cx.emit_alloca(&format!("%v_self = alloca {self_ll}"));
+        cx.line(&format!("store {self_ll} %p_self, ptr %v_self"));
+        cx.locals
+            .insert("self".into(), ("%v_self".into(), self_ty.clone()));
+    } else {
+        cx.locals
+            .insert("self".into(), ("%p_self".into(), self_ty.clone()));
+    }
     // S1b: the param-copy prologue carries the declaration line.
     if dbg_info_on() {
         cx.cur_loc = Some((f.span.file, decl_line, 1));

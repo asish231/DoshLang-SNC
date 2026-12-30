@@ -8332,7 +8332,7 @@ void sn_cov_hit(int64_t slot) {
         if (!g_cov) return;
     }
     if (slot < 0 || (size_t)slot >= SN_COV_SLOTS) return;
-    g_cov[slot]++;
+    __atomic_fetch_add(&g_cov[slot], 1, __ATOMIC_RELAXED);
     size_t end = (size_t)slot + 1;
     if (end > g_cov_used) g_cov_used = end;
 }

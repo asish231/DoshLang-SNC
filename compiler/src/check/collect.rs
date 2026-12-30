@@ -829,7 +829,7 @@ pub(super) fn collect(db: &mut CheckDb, programs: &[Program], diag: &mut Diagnos
                     sig.name = ext_name.clone();
                     sig.llvm = format!("sn_ext_{}_{}", key, m.name);
                     sig.is_method = true;
-                    sig.params.insert(0, ("self".into(), ast_to_type(&e.ty), false));
+                    sig.params.insert(0, ("self".into(), resolve_type_ast(&e.ty, db), false));
                     sig.inout_params.insert(0, false);
                     db.funcs.insert(format!("{key}::{mname}", key = key, mname = m.name), sig);
                     db.extensions
