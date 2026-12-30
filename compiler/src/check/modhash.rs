@@ -42,7 +42,7 @@ fn strip_spans(s: &str) -> String {
 /// spans stripped. (A source string literal that happens to contain
 /// `Span {` is mangled identically on every build, so the hash stays
 /// stable; it cannot alias two different programs in practice.)
-fn canon<T: std::fmt::Debug>(t: &T) -> String {
+pub(crate) fn canon<T: std::fmt::Debug>(t: &T) -> String {
     strip_spans(&format!("{t:?}"))
 }
 

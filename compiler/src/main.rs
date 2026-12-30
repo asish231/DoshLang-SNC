@@ -289,7 +289,7 @@ fn main() -> ExitCode {
                             .map(|c| c.name.clone())
                             .collect();
                         let failed = failed_names.len();
-                        let passed = total.saturating_sub(failed);
+                        let passed = run.results.iter().filter(|c| c.passed && !c.skipped).count();
                         let receipt = snc::merge_gate::TestReceipt::mint(
                             "*",
                             total,

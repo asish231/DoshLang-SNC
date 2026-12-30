@@ -384,7 +384,7 @@ fn deps_fast_path(
         }
         // Coarse-timestamp guard: a recorded file newer than the manifest
         // was edited after the manifest was written — miss.
-        if mt > deps_mtime {
+        if mt >= deps_mtime {
             return Ok(None);
         }
     }

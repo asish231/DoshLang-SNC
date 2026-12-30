@@ -11,7 +11,7 @@
 
 use crate::ast::{Item, Program};
 use crate::cert::sha256_hex;
-use crate::data_ledger::canonical_schema_type;
+use crate::check::canon;
 use crate::diag::Diagnostics;
 use crate::span::Span;
 
@@ -42,31 +42,27 @@ pub fn compute_programs_digest(programs: &[Program]) -> String {
         for item in &p.items {
             match item {
                 Item::Fn(f) => {
-                    let params: Vec<String> = f
-                        .params
-                        .iter()
-                        .map(|p| format!("{}:{}", p.name, canonical_schema_type(&p.ty)))
-                        .collect();
-                    let ret = f
-                        .ret
-                        .as_ref()
-                        .map(canonical_schema_type)
-                        .unwrap_or_else(|| "void".to_string());
-                    lines.push(format!(
-                        "fn|{}|({})|{}|{}",
-                        f.name,
-                        params.join(","),
-                        ret,
-                        f.body.len()
-                    ));
+                    lines.push(format!("fn|{}|{}", f.name, canon(f)));
                 }
                 Item::Blueprint(b) => {
-                    lines.push(format!("bp|{}|fields={}|methods={}", b.name, b.fields.len(), b.methods.len()));
+                    lines.push(format!("bp|{}|{}", b.name, canon(b)));
+                }
+                Item::Record(r) => {
+                    lines.push(format!("rec|{}|{}", r.name, canon(r)));
                 }
                 Item::Enum(e) => {
-                    lines.push(format!("enum|{}|variants={}", e.name, e.variants.len()));
+                    lines.push(format!("enum|{}|{}", e.name, canon(e)));
                 }
-                _ => {}
+                Item::Contract(c) => {
+                    lines.push(format!("contract|{}|{}", c.name, canon(c)));
+                }
+                Item::Extern(x) => {
+                    lines.push(format!("extern|{}|{}", x.lib, canon(x)));
+                }
+                Item::Extension(ex) => {
+                    lines.push(format!("ext|{}", canon(ex)));
+                }
+                Item::Use(_) | Item::Stmt(_) => {}
             }
         }
     }
@@ -333,6 +329,12 @@ pub fn evaluate_test_run_gate(run: &crate::test::TestRun) -> Result<(), String> 
             failed.join(", ")
         ));
     }
+    let executed = run.results.iter().filter(|c| !c.skipped).count();
+    if executed == 0 {
+        return Err(format!(
+            "E0750: merge gate failed — green-tests-required: all {total} test(s) were skipped (0 executed) [E0750]"
+        ));
+    }
     Ok(())
 }
 
@@ -351,5 +353,53 @@ mod tests {
         let tampered = rendered.replace("passed=5", "passed=99");
         let err = TestReceipt::parse(&tampered).unwrap_err();
         assert!(err.contains("E0750"), "tampered receipt must emit E0750: {err}");
+    }
+
+    fn parse_one(src: &str) -> Vec<Program> {
+        let p = crate::parser::Parser::parse_file(0, src)
+            .expect("unexpected parse errors in test snippet");
+        vec![p]
+    }
+
+    #[test]
+    fn digest_changes_on_body_edit_with_same_len() {
+        let a = parse_one("fn add(int x) -> int {\n    return x + 1\n}\n");
+        let b = parse_one("fn add(int x) -> int {\n    return x + 2\n}\n");
+        assert_ne!(
+            compute_programs_digest(&a),
+            compute_programs_digest(&b),
+            "changing a literal inside a function body must change the receipt digest"
+        );
+    }
+
+    #[test]
+    fn digest_changes_on_field_type_edit_with_same_len() {
+        let a = parse_one("blueprint Point {\n    int x\n}\n");
+        let b = parse_one("blueprint Point {\n    float x\n}\n");
+        assert_ne!(
+            compute_programs_digest(&a),
+            compute_programs_digest(&b),
+            "changing a blueprint field type must change the receipt digest"
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn merge_gate_rejects_all_skipped_run() {
+        let run = crate::test::TestRun {
+            results: vec![crate::test::TestResult {
+                name: "test_skip".to_string(),
+                passed: false,
+                skipped: true,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }],
+            covered_declared: None,
+            covered_lines: None,
+        };
+        let err = evaluate_test_run_gate(&run).unwrap_err();
+        assert!(err.contains("E0750"), "all-skipped run must emit E0750: {err}");
+        assert!(err.contains("skipped"), "error must explain skipped tests: {err}");
     }
 }

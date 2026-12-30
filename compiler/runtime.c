@@ -975,6 +975,8 @@ static void gc_free(void *p) {
     free(p);
 }
 
+static void gc_mark_dstack(void);
+
 /* Runs a full collection. Safe only when g_active_threads == 1. */
 void sn_gc_collect(void) {
     gc_lock();
@@ -1007,6 +1009,7 @@ void sn_gc_collect(void) {
 
     int64_t i;
     for (i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
+    gc_mark_dstack();
     /* Other threads registered at creation time have exact bounds. This is
        only safe because the GC refuses to run while any mutator is active. */
     for (i = 0; i < g_gc_nthreads; i++) {
@@ -1057,6 +1060,7 @@ void sn_gc_collect_roots(void) {
     g_gc_running = 1;
     for (int64_t i = 0; i < g_gc_count; i++) g_gc_objs[i].marked = 0;
     for (int64_t i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
+    gc_mark_dstack();
     /* The compiler-supplied roots are authoritative; no stack scan is needed,
        and avoiding one keeps the collector from walking off the stack. */
     for (int64_t i = 0; i < n; i++) gc_mark(roots[i]);
@@ -1519,6 +1523,7 @@ void *sn_str_concat(void *a, void *b) {
     memcpy(st->data, sn_str_cstr(a), (size_t)la);
     memcpy(st->data + la, sn_str_cstr(b), (size_t)lb);
     st->data[la + lb] = 0;
+    gc_alloc(st, (int64_t)(sizeof(Str) + (size_t)(la + lb) + 1));
     return st;
 }
 
@@ -8412,6 +8417,13 @@ typedef struct {
 } SnDeferStack;
 
 static SN_TLS SnDeferStack *sn_dstack = NULL;
+
+static void gc_mark_dstack(void) {
+    if (!sn_dstack) return;
+    for (int64_t i = 0; i < sn_dstack->len; i++) {
+        gc_mark(sn_dstack->items[i].clos);
+    }
+}
 
 int64_t sn_defer_mark(void) {
     return sn_dstack ? sn_dstack->len : 0;
