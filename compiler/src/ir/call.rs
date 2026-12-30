@@ -512,6 +512,31 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call ptr @sn_json_int(i64 {})", vs[0].0));
                 (r, Type::Json)
             }
+            "json_float_new" => {
+                let fv = match vs[0].1 {
+                    Type::Float => vs[0].0.clone(),
+                    Type::Dec(scale) => {
+                        let c = self.t();
+                        self.line(&format!("{c} = sitofp i64 {} to double", vs[0].0));
+                        if scale == 0 {
+                            c
+                        } else {
+                            let div = 10f64.powi(scale as i32);
+                            let d = self.t();
+                            self.line(&format!("{d} = fdiv double {c}, {div:.1}"));
+                            d
+                        }
+                    }
+                    _ => {
+                        let c = self.t();
+                        self.line(&format!("{c} = sitofp i64 {} to double", vs[0].0));
+                        c
+                    }
+                };
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_float(double {fv})"));
+                (r, Type::Json)
+            }
             "json_bool_new" => {
                 let r = self.t();
                 self.line(&format!("{r} = call ptr @sn_json_bool(i64 {})", vs[0].0));
@@ -3101,6 +3126,11 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call i64 @sn_json_as_int(ptr {b})"));
                 (r, Type::Int)
             }
+            (Type::Json, "as_float") => {
+                let r = self.t();
+                self.line(&format!("{r} = call double @sn_json_as_float(ptr {b})"));
+                (r, Type::Float)
+            }
             (Type::Json, "as_bool") => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_json_as_bool(ptr {b})"));
@@ -3119,6 +3149,16 @@ impl Cx<'_> {
             (Type::Json, "is_list") => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_json_is_list(ptr {b})"));
+                (r, Type::Bool)
+            }
+            (Type::Json, "is_int") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_json_is_int(ptr {b})"));
+                (r, Type::Bool)
+            }
+            (Type::Json, "is_float") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_json_is_float(ptr {b})"));
                 (r, Type::Bool)
             }
             (Type::Json, "length") => {

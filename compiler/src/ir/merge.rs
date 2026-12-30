@@ -117,6 +117,9 @@ pub fn parse_module_ll(text: &str, has_main: bool, main_ret_void: bool) -> IrMod
             }
             continue;
         }
+        if line.starts_with("@.snstr.") {
+            continue;
+        }
         if line.starts_with('@') {
             globals.push(line.to_string());
             continue;

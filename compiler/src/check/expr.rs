@@ -107,6 +107,7 @@ impl Checker<'_> {
                     || n == "json_array_new"
                     || n == "json_string_new"
                     || n == "json_int_new"
+                    || n == "json_float_new"
                     || n == "json_bool_new"
                     || n == "json_null_new"
                     || n == "json_set"
@@ -1560,7 +1561,7 @@ impl Checker<'_> {
             "json_parse" => Type::Tuple(vec![Type::Json, Type::Error]),
             "json_encode" => Type::Str,
             "json_object_new" | "json_array_new" | "json_bool_new" | "json_null_new"
-            | "json_string_new" | "json_int_new" => Type::Json,
+            | "json_string_new" | "json_int_new" | "json_float_new" => Type::Json,
             "json_set" | "json_push" => Type::Void,
             "http_get" | "http_post" | "http_request" => Type::Tuple(vec![Type::Str, Type::Error]),
             "http_serve_once" => Type::Error,
@@ -3402,10 +3403,13 @@ impl Checker<'_> {
             (Type::Error, "message") => Type::Str,
             (Type::Json, "encode") | (Type::Json, "as_str") => Type::Str,
             (Type::Json, "as_int") => Type::Int,
+            (Type::Json, "as_float") => Type::Float,
             (Type::Json, "as_bool") => Type::Bool,
-            (Type::Json, "is_null") | (Type::Json, "is_object") | (Type::Json, "is_list") => {
-                Type::Bool
-            }
+            (Type::Json, "is_null")
+            | (Type::Json, "is_object")
+            | (Type::Json, "is_list")
+            | (Type::Json, "is_int")
+            | (Type::Json, "is_float") => Type::Bool,
             (Type::Json, "length") => Type::Int,
             (Type::Json, "get") => Type::Json,
             (Type::Json, "at") => Type::Json,

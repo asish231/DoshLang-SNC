@@ -431,6 +431,7 @@ static void *xmalloc(size_t n) {
 void sn_retain(void *p) {
     if (!p) return;
     Obj *o = (Obj *)p;
+    if (o->rc < 0) return; /* immortal .rodata object (e.g. Str literal) */
     o->rc++;
 }
 
@@ -1122,6 +1123,7 @@ void sn_release(void *p) {
        store rejections are the primary line. Wave 16 (Impl-U): the
        tape joins the no-op — the chronicle header is lane-backed
        (the hilbert precedent) and dies at the lane's rewind. */
+    if (o->rc < 0) return; /* immortal .rodata object (e.g. Str literal) */
     if (o->kind == KIND_MORTON || o->kind == KIND_HILBERT || o->kind == KIND_TAPE) return;
     o->rc--;
     if (o->rc > 0) return;
@@ -8457,8 +8459,8 @@ void sn_defer_unwind(int64_t mark, int64_t is_err) {
     }
 }
 
-/* JSON: [rc, kind, tag, ival, pval] */
-enum { J_NULL = 0, J_BOOL = 1, J_INT = 2, J_STR = 3, J_ARR = 4, J_OBJ = 5 };
+/* JSON: [rc, kind, tag, ival/fval_bits, pval] */
+enum { J_NULL = 0, J_BOOL = 1, J_INT = 2, J_STR = 3, J_ARR = 4, J_OBJ = 5, J_FLOAT = 6 };
 
 static void *json_new(int64_t tag, int64_t ival, void *pval) {
     int64_t *j = (int64_t *)xmalloc(sizeof(int64_t) * 5);
@@ -8470,8 +8472,21 @@ static void *json_new(int64_t tag, int64_t ival, void *pval) {
     return j;
 }
 
+static void *json_new_float(double d) {
+    int64_t bits = 0;
+    memcpy(&bits, &d, sizeof(bits));
+    return json_new(J_FLOAT, bits, NULL);
+}
+
 static int64_t json_tag(void *p) { return p ? ((int64_t *)p)[2] : J_NULL; }
 static int64_t json_ival(void *p) { return p ? ((int64_t *)p)[3] : 0; }
+static double json_fval(void *p) {
+    if (!p) return 0.0;
+    int64_t bits = ((int64_t *)p)[3];
+    double d = 0.0;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
 static void *json_pval(void *p) {
     return p ? (void *)(intptr_t)((int64_t *)p)[4] : NULL;
 }
@@ -8547,7 +8562,9 @@ static void *jparse_string(JParse *p) {
 }
 
 static void *jparse_number(JParse *p) {
+    size_t start = p->i;
     int neg = 0;
+    int is_float = 0;
     if (p->i < p->n && p->s[p->i] == '-') {
         neg = 1;
         p->i++;
@@ -8562,8 +8579,34 @@ static void *jparse_number(JParse *p) {
         p->i++;
     }
     if (p->i < p->n && p->s[p->i] == '.') {
+        is_float = 1;
         p->i++;
+        if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') {
+            p->err = "invalid fraction in number";
+            return NULL;
+        }
         while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
+    }
+    if (p->i < p->n && (p->s[p->i] == 'e' || p->s[p->i] == 'E')) {
+        is_float = 1;
+        p->i++;
+        if (p->i < p->n && (p->s[p->i] == '+' || p->s[p->i] == '-')) p->i++;
+        if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') {
+            p->err = "invalid exponent in number";
+            return NULL;
+        }
+        while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
+    }
+    if (is_float) {
+        size_t len = p->i - start;
+        char stack_buf[128];
+        char *buf = len < sizeof(stack_buf) ? stack_buf : (char *)xmalloc(len + 1);
+        memcpy(buf, p->s + start, len);
+        buf[len] = 0;
+        char *endp = NULL;
+        double d = strtod(buf, &endp);
+        if (buf != stack_buf) free(buf);
+        return json_new_float(d);
     }
     if (neg) v = -v;
     return json_new(J_INT, v, NULL);
@@ -8702,6 +8745,22 @@ static void json_encode_into(void *p, char **buf, size_t *n, size_t *cap) {
     } else if (tag == J_INT) {
         snprintf(tmp, sizeof(tmp), "%" PRId64, json_ival(p));
         jappend(buf, n, cap, tmp, strlen(tmp));
+    } else if (tag == J_FLOAT) {
+        double d = json_fval(p);
+        if (d != d || (d - d) != 0.0) {
+            jappend(buf, n, cap, "null", 4);
+        } else {
+            snprintf(tmp, sizeof(tmp), "%.17g", d);
+            if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) {
+                size_t tl = strlen(tmp);
+                if (tl + 2 < sizeof(tmp)) {
+                    tmp[tl] = '.';
+                    tmp[tl + 1] = '0';
+                    tmp[tl + 2] = 0;
+                }
+            }
+            jappend(buf, n, cap, tmp, strlen(tmp));
+        }
     } else if (tag == J_STR) {
         const char *s = sn_str_cstr(json_pval(p));
         jappend(buf, n, cap, "\"", 1);
@@ -8743,6 +8802,7 @@ void *sn_json_object(void) { return json_new(J_OBJ, 0, sn_map_new(1, 1)); }
 void *sn_json_array(void) { return json_new(J_ARR, 0, sn_list_new(1)); }
 void *sn_json_string(void *s) { sn_retain(s); return json_new(J_STR, 0, s); }
 void *sn_json_int(int64_t v) { return json_new(J_INT, v, NULL); }
+void *sn_json_float(double v) { return json_new_float(v); }
 void *sn_json_bool(int64_t v) { return json_new(J_BOOL, v != 0, NULL); }
 void *sn_json_null(void) { return json_new(J_NULL, 0, NULL); }
 
@@ -8775,15 +8835,27 @@ void *sn_json_as_str(void *p) {
     return sn_json_encode(p);
 }
 
-int64_t sn_json_as_int(void *p) { return json_tag(p) == J_INT ? json_ival(p) : 0; }
+int64_t sn_json_as_int(void *p) {
+    if (json_tag(p) == J_INT) return json_ival(p);
+    if (json_tag(p) == J_FLOAT) return (int64_t)json_fval(p);
+    return 0;
+}
+double sn_json_as_float(void *p) {
+    if (json_tag(p) == J_FLOAT) return json_fval(p);
+    if (json_tag(p) == J_INT) return (double)json_ival(p);
+    return 0.0;
+}
 int64_t sn_json_as_bool(void *p) {
     if (json_tag(p) == J_BOOL) return json_ival(p);
     if (json_tag(p) == J_INT) return json_ival(p) != 0;
+    if (json_tag(p) == J_FLOAT) return json_fval(p) != 0.0;
     return 0;
 }
 int64_t sn_json_is_null(void *p) { return !p || json_tag(p) == J_NULL; }
 int64_t sn_json_is_object(void *p) { return json_tag(p) == J_OBJ; }
 int64_t sn_json_is_list(void *p) { return json_tag(p) == J_ARR; }
+int64_t sn_json_is_int(void *p) { return json_tag(p) == J_INT; }
+int64_t sn_json_is_float(void *p) { return json_tag(p) == J_FLOAT; }
 int64_t sn_json_len(void *p) {
     if (json_tag(p) == J_ARR) return sn_list_len(json_pval(p));
     if (json_tag(p) == J_OBJ) return sn_map_len(json_pval(p));

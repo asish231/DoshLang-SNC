@@ -82,7 +82,10 @@ enum Cmd {
     },
     /// Format .sn files (trim trailing space, normalize indent, ensure final newline)
     Fmt {
-        /// One or more .sn files (in-place)
+        /// Check formatting without modifying files (exit 1 if any file differs)
+        #[arg(long)]
+        check: bool,
+        /// One or more .sn files (in-place unless --check)
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -145,6 +148,12 @@ enum Cmd {
         /// exit 2 by default, gated or not.
         #[arg(long)]
         gate: Option<String>,
+        /// Omit the full diagnostic-code catalog from file dumps (smaller agent context)
+        #[arg(long)]
+        no_catalog: bool,
+        /// Look up a single diagnostic code (e.g. --code E0750) and exit
+        #[arg(long)]
+        code: Option<String>,
     },
     /// P2 (CERT-KERNEL): re-check the proof store (sn.proof.toml, next
     /// to FILE) with the closure-free kernel — re-derives every
@@ -227,7 +236,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(Cmd::Fmt { files }) => match run_fmt(&files) {
+        Some(Cmd::Fmt { check, files }) => match run_fmt(&files, check) {
             Ok(msg) => {
                 if !msg.is_empty() {
                     eprintln!("{msg}");
@@ -345,7 +354,9 @@ fn main() -> ExitCode {
             json,
             freestanding,
             gate,
-        }) => run_llm_dump(input, freestanding, json, gate.as_deref()),
+            no_catalog,
+            code,
+        }) => run_llm_dump(input, freestanding, json, gate.as_deref(), no_catalog, code.as_deref()),
         Some(Cmd::Verify { input }) => match snc::driver::verify(&input) {
             Ok(msg) => {
                 println!("{msg}");
@@ -398,6 +409,8 @@ fn run_llm_dump(
     freestanding: bool,
     json: bool,
     gate: Option<&str>,
+    no_catalog: bool,
+    code: Option<&str>,
 ) -> ExitCode {
     if let Some(g) = gate {
         if g != "contracts" {
@@ -407,6 +420,26 @@ fn run_llm_dump(
     }
     let gate_contracts = gate == Some("contracts");
     let version = env!("CARGO_PKG_VERSION");
+    if let Some(code_query) = code {
+        match snc::ecodes::lookup_code(code_query) {
+            Some(entry) => {
+                let payload = if json {
+                    serde_json::to_string_pretty(&snc::ecodes::render_single_code_json(
+                        version, entry,
+                    ))
+                    .unwrap_or_default()
+                } else {
+                    snc::ecodes::render_single_code_markdown(version, entry)
+                };
+                println!("{payload}");
+                return ExitCode::SUCCESS;
+            }
+            None => {
+                eprintln!("unknown diagnostic code '{}'", code_query.trim());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let Some(input) = input else {
         // Catalog-only mode: the stable code table agents pin against.
         let payload = if json {
@@ -421,11 +454,17 @@ fn run_llm_dump(
     match snc::driver::check_only(&input, freestanding) {
         Ok(report) => {
             let path = input.display().to_string();
+            let include_catalog = !no_catalog;
             let payload = if json {
-                serde_json::to_string_pretty(&snc::ecodes::render_dump_json(version, &path, &report))
-                    .unwrap_or_default()
+                serde_json::to_string_pretty(&snc::ecodes::render_dump_json_opts(
+                    version,
+                    &path,
+                    &report,
+                    include_catalog,
+                ))
+                .unwrap_or_default()
             } else {
-                snc::ecodes::render_dump_markdown(version, &path, &report)
+                snc::ecodes::render_dump_markdown_opts(version, &path, &report, include_catalog)
             };
             println!("{payload}");
             if !report.passed() {
@@ -494,12 +533,29 @@ fn run_translate(from: &str, input: &PathBuf, output: Option<&PathBuf>) -> Resul
     }
 }
 
-fn run_fmt(files: &[PathBuf]) -> Result<String, String> {
+fn run_fmt(files: &[PathBuf], check: bool) -> Result<String, String> {
     let mut out = String::new();
+    let mut unformatted: Vec<String> = Vec::new();
     for path in files {
-        let formatted = snc::fmt::format_file(path)?;
-        std::fs::write(path, &formatted).map_err(|e| format!("{}: {e}", path.display()))?;
-        out.push_str(&format!("formatted {}\n", path.display()));
+        let orig = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let formatted = snc::fmt::format_source(&orig);
+        if check {
+            if orig != formatted {
+                unformatted.push(path.display().to_string());
+            }
+        } else {
+            std::fs::write(path, &formatted).map_err(|e| format!("{}: {e}", path.display()))?;
+            out.push_str(&format!("formatted {}\n", path.display()));
+        }
+    }
+    if check {
+        if !unformatted.is_empty() {
+            return Err(format!(
+                "fmt --check failed: unformatted file(s): {}",
+                unformatted.join(", ")
+            ));
+        }
+        return Ok(String::new());
     }
     Ok(out)
 }

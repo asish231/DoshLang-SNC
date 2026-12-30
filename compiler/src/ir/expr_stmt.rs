@@ -1841,12 +1841,8 @@ entry:
             ExprKind::Bool(b) => (if *b { "1".into() } else { "0".into() }, Type::Bool),
             ExprKind::None => ("null".into(), Type::None),
             ExprKind::Str(s) => {
-                let (sym, slen) = self.intern(s);
-                let t = self.t();
-                self.line(&format!(
-                    "{t} = call ptr @sn_str_new(ptr {sym}, i64 {slen})"
-                ));
-                (t, Type::Str)
+                let _ = self.intern(s);
+                (format!("@{}", str_obj_global(s)), Type::Str)
             }
             ExprKind::Self_ => {
                 let (an, t) = self.locals.get("self").cloned().unwrap();

@@ -898,7 +898,7 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "error" => Some((1, 1)),
         "json_parse" | "json_encode" => Some((1, 1)),
         "json_object_new" | "json_array_new" | "json_null_new" => Some((0, 0)),
-        "json_string_new" | "json_int_new" | "json_bool_new" => Some((1, 1)),
+        "json_string_new" | "json_int_new" | "json_float_new" | "json_bool_new" => Some((1, 1)),
         "json_set" => Some((3, 3)),
         "json_push" => Some((2, 2)),
         "http_get" => Some((1, 1)),

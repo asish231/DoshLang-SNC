@@ -114,6 +114,7 @@ pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String
     // The unit's own content-addressed string globals are definitions.
     for lit in &module.strings {
         g_defined.insert(crate::ir::str_global(lit));
+        g_defined.insert(crate::ir::str_obj_global(lit));
     }
     let mut referenced: HashSet<String> = HashSet::new();
     for f in &module.functions {
@@ -174,9 +175,14 @@ pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String
     lits.sort();
     for lit in lits {
         let (esc, n) = llvm_escape(lit);
+        let byte_len = lit.len();
         s.push_str(&format!(
             "@{} = linkonce_odr unnamed_addr constant [{n} x i8] c\"{esc}\"\n",
             crate::ir::str_global(lit)
+        ));
+        s.push_str(&format!(
+            "@{} = linkonce_odr unnamed_addr constant {{ i64, i64, i64, [{n} x i8] }} {{ i64 -1, i64 1, i64 {byte_len}, [{n} x i8] c\"{esc}\" }}, align 8\n",
+            crate::ir::str_obj_global(lit)
         ));
     }
     s.push('\n');
@@ -276,9 +282,14 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
     lits.sort();
     for lit in lits {
         let (esc, n) = llvm_escape(lit);
+        let byte_len = lit.len();
         s.push_str(&format!(
             "@{} = linkonce_odr unnamed_addr constant [{n} x i8] c\"{esc}\"\n",
             crate::ir::str_global(lit)
+        ));
+        s.push_str(&format!(
+            "@{} = linkonce_odr unnamed_addr constant {{ i64, i64, i64, [{n} x i8] }} {{ i64 -1, i64 1, i64 {byte_len}, [{n} x i8] c\"{esc}\" }}, align 8\n",
+            crate::ir::str_obj_global(lit)
         ));
     }
     s.push('\n');
@@ -626,6 +637,7 @@ declare ptr @sn_json_object()
 declare ptr @sn_json_array()
 declare ptr @sn_json_string(ptr)
 declare ptr @sn_json_int(i64)
+declare ptr @sn_json_float(double)
 declare ptr @sn_json_bool(i64)
 declare ptr @sn_json_null()
 declare void @sn_json_set(ptr, ptr, ptr)
@@ -633,10 +645,13 @@ declare void @sn_json_push(ptr, ptr)
 declare ptr @sn_json_encode(ptr)
 declare ptr @sn_json_as_str(ptr)
 declare i64 @sn_json_as_int(ptr)
+declare double @sn_json_as_float(ptr)
 declare i64 @sn_json_as_bool(ptr)
 declare i64 @sn_json_is_null(ptr)
 declare i64 @sn_json_is_object(ptr)
 declare i64 @sn_json_is_list(ptr)
+declare i64 @sn_json_is_int(ptr)
+declare i64 @sn_json_is_float(ptr)
 declare i64 @sn_json_len(ptr)
 declare ptr @sn_json_get(ptr, ptr)
 declare ptr @sn_json_at(ptr, i64)

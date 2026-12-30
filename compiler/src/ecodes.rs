@@ -810,8 +810,58 @@ pub fn render_catalog_markdown(version: &str) -> String {
     out
 }
 
+/// Case-insensitive lookup of a single diagnostic code in the registry.
+pub fn lookup_code(code: &str) -> Option<&'static ECode> {
+    let q = code.trim();
+    REGISTRY.iter().find(|e| e.code.eq_ignore_ascii_case(q))
+}
+
+/// Render a single diagnostic code entry as Markdown (`snc llm-dump --code <CODE>`).
+pub fn render_single_code_markdown(version: &str, e: &ECode) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# snc llm-dump — `{}`
+
+", e.code));
+    out.push_str(&format!(
+        "snc version: {version} · registry version: {REGISTRY_VERSION}
+
+"
+    ));
+    out.push_str(&code_line(e));
+    out.push_str(&format!(
+        "
+- status: {}
+- meaning: {}
+- remedy: {}
+",
+        if e.status == CodeStatus::Emitted { "emitted" } else { "allocated" },
+        e.summary,
+        e.remedy
+    ));
+    out
+}
+
+/// Render a single diagnostic code entry as JSON (`snc llm-dump --code <CODE> --json`).
+pub fn render_single_code_json(version: &str, e: &ECode) -> serde_json::Value {
+    serde_json::json!({
+        "snc_version": version,
+        "registry_version": REGISTRY_VERSION,
+        "code": ejson(e),
+    })
+}
+
 /// One file's diagnostics, annotated, plus the catalog.
 pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> String {
+    render_dump_markdown_opts(version, file, report, true)
+}
+
+/// One file's diagnostics, annotated, with optional catalog inclusion (`--no-catalog`).
+pub fn render_dump_markdown_opts(
+    version: &str,
+    file: &str,
+    report: &CheckDump,
+    include_catalog: bool,
+) -> String {
     let mut out = String::new();
     out.push_str("# snc llm-dump — SNlang agent primer\n\n");
     // Z0.1: a file whose contract was REFUTED is never "PASSED" — the
@@ -892,7 +942,9 @@ pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> St
         }
         out.push('\n');
     }
-    out.push_str(&render_catalog_markdown(version));
+    if include_catalog {
+        out.push_str(&render_catalog_markdown(version));
+    }
     out
 }
 
@@ -919,6 +971,16 @@ pub fn render_catalog_json(version: &str) -> serde_json::Value {
 
 /// One file's annotated diagnostics plus the catalog, as JSON.
 pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_json::Value {
+    render_dump_json_opts(version, file, report, true)
+}
+
+/// One file's annotated diagnostics as JSON, with optional catalog inclusion (`--no-catalog`).
+pub fn render_dump_json_opts(
+    version: &str,
+    file: &str,
+    report: &CheckDump,
+    include_catalog: bool,
+) -> serde_json::Value {
     let diagnostics: Vec<serde_json::Value> = annotate_all(report)
         .into_iter()
         .map(|a| {
@@ -969,7 +1031,11 @@ pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_
         },
         "diagnostics": diagnostics,
         "contract_goals": goals,
-        "catalog": render_catalog_json(version)["catalog"],
+        "catalog": if include_catalog {
+            render_catalog_json(version)["catalog"].clone()
+        } else {
+            serde_json::Value::Null
+        },
     })
 }
 

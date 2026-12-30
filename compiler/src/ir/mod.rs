@@ -192,6 +192,12 @@ pub fn str_global(s: &str) -> String {
     format!(".str.{}_{}", crate::cache::fnv1a64(s.as_bytes()), s.len())
 }
 
+/// Wave B (Track 5): content-addressed immortal `.rodata` `Str` object
+/// (`{ i64 rc = -1, i64 kind = KIND_STR (1), i64 len, [N+1 x i8] data }`).
+pub fn str_obj_global(s: &str) -> String {
+    format!(".snstr.{}_{}", crate::cache::fnv1a64(s.as_bytes()), s.len())
+}
+
 pub fn llvm_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
