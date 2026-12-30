@@ -38,6 +38,8 @@ pub mod fmt;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod map;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod fuzz_contracts;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ir;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod llvm;

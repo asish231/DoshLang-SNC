@@ -1617,7 +1617,7 @@ fn link_libraries(
     out
 }
 
-fn runtime_c_path() -> PathBuf {
+pub(crate) fn runtime_c_path() -> PathBuf {
     // Release archives keep runtime.c next to the snc binary; dev checkouts
     // resolve it the same way (…/target/release/snc walks up to compiler/).
     let mut dir = std::env::current_exe()

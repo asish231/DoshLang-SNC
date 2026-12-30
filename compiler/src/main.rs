@@ -120,6 +120,12 @@ enum Cmd {
         /// Write a cryptographic sn-test-receipt-v1 file for SN_TEST_RECEIPT gating
         #[arg(long)]
         emit_receipt: Option<PathBuf>,
+        /// Run purity-gated contract fuzzing (Miné §4.3 octagon sampling + POSIX fork() isolation)
+        #[arg(long)]
+        fuzz_contracts: bool,
+        /// Number of octagon-sampled inputs per contracted function when --fuzz-contracts is set
+        #[arg(long, default_value_t = 32)]
+        fuzz_samples: usize,
     },
     /// Language server (JSON-RPC over stdio)
     Lsp,
@@ -174,6 +180,22 @@ enum Cmd {
         /// Emit JSON instead of text
         #[arg(long)]
         json: bool,
+    },
+    /// Purity-gated contract fuzzer (Miné §4.3 octagon sampling + POSIX fork() isolation)
+    FuzzContracts {
+        /// Input .sn file or directory to fuzz
+        input: PathBuf,
+        /// Number of octagon-sampled concrete inputs per function
+        #[arg(long, default_value_t = 32)]
+        samples: usize,
+        /// Deterministic PRNG seed for interior octagon sampling
+        #[arg(long, default_value_t = 0x5EED_C0DE)]
+        seed: u64,
+        /// Emit JSON report instead of text
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = "clang")]
+        clang: String,
     },
 }
 
@@ -278,10 +300,14 @@ fn main() -> ExitCode {
             jobs,
             merge_gate,
             emit_receipt,
+            fuzz_contracts,
+            fuzz_samples,
         }) => {
             let root = root.unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
             });
+            let fuzz_root = root.clone();
+            let fuzz_clang = clang.clone();
             let opts = snc::test::Options {
                 root,
                 clang,
@@ -325,7 +351,29 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     }
-                    if run.failed() == 0 {
+                    let mut fuzz_failed = false;
+                    if fuzz_contracts {
+                        let fopts = snc::fuzz_contracts::FuzzOptions {
+                            samples: fuzz_samples,
+                            seed: 0x5EED_C0DE,
+                            clang: fuzz_clang,
+                        };
+                        match snc::fuzz_contracts::fuzz_dir(&fuzz_root, &fopts) {
+                            Ok(reports) => {
+                                for rep in &reports {
+                                    print!("{}", rep.render_text());
+                                    if !rep.passed() {
+                                        fuzz_failed = true;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("fuzz-contracts error: {e}");
+                                fuzz_failed = true;
+                            }
+                        }
+                    }
+                    if run.failed() == 0 && !fuzz_failed {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -396,6 +444,69 @@ fn main() -> ExitCode {
                     eprintln!("{m}");
                 }
                 ExitCode::FAILURE
+            }
+        },
+        Some(Cmd::FuzzContracts {
+            input,
+            samples,
+            seed,
+            json,
+            clang,
+        }) => {
+            let fopts = snc::fuzz_contracts::FuzzOptions {
+                samples,
+                seed,
+                clang,
+            };
+            if input.is_dir() {
+                match snc::fuzz_contracts::fuzz_dir(&input, &fopts) {
+                    Ok(reports) => {
+                        let any_fail = reports.iter().any(|r| !r.passed());
+                        if json {
+                            let arr: Vec<serde_json::Value> =
+                                reports.iter().map(|r| r.to_json()).collect();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&arr).unwrap_or_default()
+                            );
+                        } else {
+                            for rep in &reports {
+                                print!("{}", rep.render_text());
+                            }
+                        }
+                        if any_fail {
+                            ExitCode::FAILURE
+                        } else {
+                            ExitCode::SUCCESS
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                match snc::fuzz_contracts::fuzz_file(&input, &fopts) {
+                    Ok(rep) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&rep.to_json()).unwrap_or_default()
+                            );
+                        } else {
+                            print!("{}", rep.render_text());
+                        }
+                        if rep.passed() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                }
             }
         },
         None => {
