@@ -757,7 +757,14 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         );
     }
     let ir = lower(&programs, &db, &files);
-    let llvm_ir = emit_llvm(&ir, &triple);
+    let llvm_ir = {
+        let raw = emit_llvm(&ir, &triple);
+        if opts.freestanding {
+            crate::llvm::strip_unused_gc_decls(raw)
+        } else {
+            raw
+        }
+    };
     // Coverage builds only: their cov_slots need the full lower, so their
     // content GET stays post-lower (the non-coverage GET ran above).
     if opts.coverage && cache::cache_enabled() {
@@ -1342,7 +1349,14 @@ fn compile_mo(
         parts.push(crate::ir::parse_module_ll(&text, false, true));
     }
     let merged = crate::ir::IrModule::merge(parts);
-    let llvm_ir = emit_llvm(&merged, triple);
+    let llvm_ir = {
+        let raw = emit_llvm(&merged, triple);
+        if opts.freestanding {
+            crate::llvm::strip_unused_gc_decls(raw)
+        } else {
+            raw
+        }
+    };
     if cache::cache_enabled() {
         if let Ok(bytes) = fs::read(&out_bin) {
             cache::put(fp, &llvm_ir, Some(&bytes));

@@ -193,6 +193,35 @@ pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String
     s
 }
 
+/// Strip unused `@sn_gc_*` declarations from freestanding LLVM IR while
+/// preserving any declaration that the module body actually references.
+pub fn strip_unused_gc_decls(llvm_ir: String) -> String {
+    let mut referenced: HashSet<String> = HashSet::new();
+    for line in llvm_ir.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("declare ") {
+            continue;
+        }
+        if trimmed.contains("@sn_gc_") {
+            scan_referenced(trimmed, &mut referenced);
+        }
+    }
+    let mut out = String::with_capacity(llvm_ir.len());
+    for line in llvm_ir.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("declare ") {
+            if let Some(name) = defined_fn_name(trimmed) {
+                if name.starts_with("sn_gc_") && !referenced.contains(name) {
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
     let is_wasm = triple.starts_with("wasm");
     let mut defined: HashSet<String> = HashSet::new();
