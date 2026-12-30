@@ -332,6 +332,30 @@ fn main() -> ExitCode {
                         (Some(d), Some(l)) => Some(snc::test::coverage_percent(d, l)),
                         _ => None,
                     };
+                    let mut fuzz_failed = false;
+                    let mut fuzz_reports: Vec<snc::fuzz_contracts::FuzzReport> = Vec::new();
+                    let mut fuzz_error: Option<String> = None;
+                    if fuzz_contracts {
+                        let fopts = snc::fuzz_contracts::FuzzOptions {
+                            samples: fuzz_samples,
+                            seed: 0,
+                            clang: fuzz_clang,
+                        };
+                        match snc::fuzz_contracts::fuzz_dir(&fuzz_root, &fopts) {
+                            Ok(reports) => {
+                                for rep in &reports {
+                                    if !rep.passed() {
+                                        fuzz_failed = true;
+                                    }
+                                }
+                                fuzz_reports = reports;
+                            }
+                            Err(e) => {
+                                fuzz_failed = true;
+                                fuzz_error = Some(e);
+                            }
+                        }
+                    }
                     if json {
                         let cases: Vec<serde_json::Value> = run
                             .results
@@ -345,16 +369,33 @@ fn main() -> ExitCode {
                                 })
                             })
                             .collect();
-                        let payload = serde_json::json!({
+                        let fuzz_failed_count: usize = fuzz_reports.iter().map(|r| r.failed_count()).sum::<usize>()
+                            + usize::from(fuzz_error.is_some());
+                        let mut payload = serde_json::json!({
                             "passed": run.results.iter().filter(|c| c.passed && !c.skipped).count(),
-                            "failed": run.failed(),
+                            "failed": run.failed() + fuzz_failed_count,
                             "skipped": run.skipped(),
                             "coverage_percent": pct,
                             "cases": cases,
                         });
+                        if fuzz_contracts {
+                            let fuzz_json: Vec<serde_json::Value> =
+                                fuzz_reports.iter().map(|r| r.to_json()).collect();
+                            payload["fuzz_contracts"] = serde_json::Value::Array(fuzz_json);
+                            payload["fuzz_failed"] = serde_json::json!(fuzz_failed);
+                            if let Some(ref e) = fuzz_error {
+                                payload["fuzz_error"] = serde_json::json!(e);
+                            }
+                        }
                         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
                     } else {
                         print!("{}", snc::test::report(&run, pct));
+                        for rep in &fuzz_reports {
+                            print!("{}", rep.render_text());
+                        }
+                        if let Some(ref e) = fuzz_error {
+                            eprintln!("fuzz-contracts error: {e}");
+                        }
                     }
                     if let Some(receipt_path) = emit_receipt {
                         let total = run.results.len();
@@ -383,28 +424,6 @@ fn main() -> ExitCode {
                         if let Err(msg) = snc::merge_gate::evaluate_test_run_gate(&run) {
                             eprintln!("error: {msg}");
                             return ExitCode::FAILURE;
-                        }
-                    }
-                    let mut fuzz_failed = false;
-                    if fuzz_contracts {
-                        let fopts = snc::fuzz_contracts::FuzzOptions {
-                            samples: fuzz_samples,
-                            seed: 0,
-                            clang: fuzz_clang,
-                        };
-                        match snc::fuzz_contracts::fuzz_dir(&fuzz_root, &fopts) {
-                            Ok(reports) => {
-                                for rep in &reports {
-                                    print!("{}", rep.render_text());
-                                    if !rep.passed() {
-                                        fuzz_failed = true;
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("fuzz-contracts error: {e}");
-                                fuzz_failed = true;
-                            }
                         }
                     }
                     if run.failed() == 0 && !fuzz_failed {
@@ -463,7 +482,17 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    if json {
+                        let err_obj = serde_json::json!({
+                            "file": input.display().to_string(),
+                            "mode": "parse_only",
+                            "ok": false,
+                            "error": e.trim_end(),
+                        });
+                        println!("{}", serde_json::to_string_pretty(&err_obj).unwrap_or_default());
+                    } else {
+                        eprintln!("{e}");
+                    }
                     ExitCode::FAILURE
                 }
             }
@@ -729,7 +758,11 @@ fn run_compile(opts: CompileOptions) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprint!("{e}");
+            if e.ends_with('\n') {
+                eprint!("{e}");
+            } else {
+                eprintln!("{e}");
+            }
             ExitCode::FAILURE
         }
     }

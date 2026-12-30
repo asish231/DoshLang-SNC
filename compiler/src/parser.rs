@@ -79,6 +79,20 @@ impl Parser {
                 if self.at(TokenKind::Blueprint) || self.at(TokenKind::Resource) {
                     let mut b = self.parse_blueprint()?;
                     b.derives = attrs.17;
+                    if let Some(ref ch) = attrs.11 {
+                        for m in &mut b.methods {
+                            if m.chronicle.is_none() {
+                                m.chronicle = Some(ch.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref w) = attrs.3 {
+                        for m in &mut b.methods {
+                            if m.warrant.is_none() {
+                                m.warrant = Some(w.clone());
+                            }
+                        }
+                    }
                     synthesize_blueprint_derives(&mut b)?;
                     return Ok(Item::Blueprint(b));
                 }
@@ -1175,7 +1189,22 @@ impl Parser {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            if self.at(TokenKind::Static) {
+            if self.at(TokenKind::At) {
+                let attrs = self.parse_fn_attrs()?;
+                let is_static = self.eat_if(TokenKind::Static);
+                let mut m = self.parse_fn()?;
+                m.is_static = is_static;
+                if attrs.3.is_some() {
+                    m.warrant = attrs.3;
+                }
+                if attrs.11.is_some() {
+                    m.chronicle = attrs.11;
+                }
+                if attrs.18.is_some() {
+                    m.prop_cases = attrs.18;
+                }
+                methods.push(m);
+            } else if self.at(TokenKind::Static) {
                 self.bump();
                 let mut m = self.parse_fn()?;
                 m.is_static = true;
@@ -1394,7 +1423,22 @@ impl Parser {
         self.eat(TokenKind::LBrace)?;
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            if self.at(TokenKind::Static) {
+            if self.at(TokenKind::At) {
+                let attrs = self.parse_fn_attrs()?;
+                let is_static = self.eat_if(TokenKind::Static);
+                let mut m = self.parse_fn()?;
+                m.is_static = is_static;
+                if attrs.3.is_some() {
+                    m.warrant = attrs.3;
+                }
+                if attrs.11.is_some() {
+                    m.chronicle = attrs.11;
+                }
+                if attrs.18.is_some() {
+                    m.prop_cases = attrs.18;
+                }
+                methods.push(m);
+            } else if self.at(TokenKind::Static) {
                 self.bump(); // consume "static"
                 let mut m = self.parse_fn()?;
                 m.is_static = true;
@@ -3586,28 +3630,49 @@ fn build_eq_body(fields: &[Field], sp: Span) -> Vec<Stmt> {
     let eq_expr = if fields.is_empty() {
         Expr { kind: ExprKind::Bool(true), span: sp }
     } else {
-        let mut iter = fields.iter().map(|f| Expr {
-            kind: ExprKind::Binary {
-                op: BinOp::Eq,
-                lhs: Box::new(Expr {
-                    kind: ExprKind::Member {
-                        base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
-                        name: f.name.clone(),
-                    },
-                    span: sp,
-                }),
-                rhs: Box::new(Expr {
-                    kind: ExprKind::Member {
-                        base: Box::new(Expr {
-                            kind: ExprKind::Ident("other".to_string()),
+        let mut iter = fields.iter().map(|f| {
+            let lhs = Expr {
+                kind: ExprKind::Member {
+                    base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                    name: f.name.clone(),
+                },
+                span: sp,
+            };
+            let rhs = Expr {
+                kind: ExprKind::Member {
+                    base: Box::new(Expr {
+                        kind: ExprKind::Ident("other".to_string()),
+                        span: sp,
+                    }),
+                    name: f.name.clone(),
+                },
+                span: sp,
+            };
+            if matches!(&f.ty, TypeAst::Named(n) if n != "json") {
+                Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Member {
+                                base: Box::new(lhs),
+                                name: "equals".to_string(),
+                            },
                             span: sp,
                         }),
-                        name: f.name.clone(),
+                        type_args: Vec::new(),
+                        args: vec![Arg::Pos(rhs)],
                     },
                     span: sp,
-                }),
-            },
-            span: sp,
+                }
+            } else {
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Eq,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    span: sp,
+                }
+            }
         });
         let first = iter.next().unwrap();
         iter.fold(first, |acc, next| Expr {
@@ -3631,13 +3696,39 @@ fn build_debug_expr(type_name: &str, fields: &[Field], sp: Span) -> Expr {
         } else {
             parts.push(InterpPart::Lit(format!("{}=", f.name)));
         }
-        parts.push(InterpPart::Expr(Expr {
+        let self_field = Expr {
             kind: ExprKind::Member {
                 base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
                 name: f.name.clone(),
             },
             span: sp,
-        }));
+        };
+        let field_expr = match &f.ty {
+            TypeAst::Named(n) if n == "json" => Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr { kind: ExprKind::Ident("json_encode".to_string()), span: sp }),
+                    type_args: Vec::new(),
+                    args: vec![Arg::Pos(self_field)],
+                },
+                span: sp,
+            },
+            TypeAst::Named(_) => Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Member {
+                            base: Box::new(self_field),
+                            name: "debug_str".to_string(),
+                        },
+                        span: sp,
+                    }),
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                },
+                span: sp,
+            },
+            _ => self_field,
+        };
+        parts.push(InterpPart::Expr(field_expr));
     }
     parts.push(InterpPart::Lit(")".to_string()));
     Expr { kind: ExprKind::Interpolate { parts }, span: sp }

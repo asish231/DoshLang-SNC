@@ -50,11 +50,7 @@ pub fn bar(u: usize) -> usize {
 /// floor_div2(-1) == -1, floor_div2(-3) == -2, floor_div2(3) == 1).
 #[inline]
 pub fn floor_div2(x: i64) -> i64 {
-    if x >= 0 {
-        x / 2
-    } else {
-        (x - 1) / 2
-    }
+    x.div_euclid(2)
 }
 
 /// Round down to the nearest even integer: 2 * floor(x / 2).
@@ -229,12 +225,18 @@ enum OctStep {
 }
 
 /// Integer Octagon over `n_vars` variables (`dim = 2 * n_vars` signed vertices).
+/// Maximum magnitude `|c|` such that `±2*c` is strictly representable
+/// inside the octagonal DBM (`|2*c| < INF`, avoiding `i64::MIN` saturation).
+const OCT_MAX_UNARY: i64 = (INF - 1) / 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Octagon {
     pub n_vars: usize,
     pub dim: usize,
     pub d: Vec<i64>,
     pub seeds: Vec<OctSeed>,
+    pub exact_lb: Vec<Option<i64>>,
+    pub exact_ub: Vec<Option<i64>>,
 }
 
 impl Octagon {
@@ -249,6 +251,8 @@ impl Octagon {
             dim,
             d,
             seeds: Vec::new(),
+            exact_lb: vec![None; n_vars],
+            exact_ub: vec![None; n_vars],
         }
     }
 
@@ -277,12 +281,28 @@ impl Octagon {
 
     /// `x_i <= c`  (encoded as `(+x_i) - (-x_i) <= 2c`).
     pub fn seed_ub(&mut self, i: usize, c: i64) {
-        self.seed_raw(pos(i), neg(i), c.saturating_mul(2));
+        if i < self.exact_ub.len() {
+            self.exact_ub[i] = Some(match self.exact_ub[i] {
+                Some(prev) => prev.min(c),
+                None => c,
+            });
+        }
+        if (-OCT_MAX_UNARY..=OCT_MAX_UNARY).contains(&c) {
+            self.seed_raw(pos(i), neg(i), c * 2);
+        }
     }
 
     /// `x_i >= c`  (encoded as `(-x_i) - (+x_i) <= -2c`).
     pub fn seed_lb(&mut self, i: usize, c: i64) {
-        self.seed_raw(neg(i), pos(i), c.saturating_neg().saturating_mul(2));
+        if i < self.exact_lb.len() {
+            self.exact_lb[i] = Some(match self.exact_lb[i] {
+                Some(prev) => prev.max(c),
+                None => c,
+            });
+        }
+        if (-OCT_MAX_UNARY..=OCT_MAX_UNARY).contains(&c) {
+            self.seed_raw(neg(i), pos(i), (-c) * 2);
+        }
     }
 
     /// `x_i - x_j <= c`.
@@ -302,6 +322,13 @@ impl Octagon {
 
     /// Miné integer tightening closure in place. Returns `true` iff non-empty.
     pub fn tight_close(&mut self) -> bool {
+        for i in 0..self.n_vars {
+            if let (Some(lo), Some(hi)) = (self.exact_lb[i], self.exact_ub[i]) {
+                if lo > hi {
+                    return false;
+                }
+            }
+        }
         let dim = self.dim;
         // 1. Floyd-Warshall shortest-path closure
         for k in 0..dim {
@@ -594,13 +621,25 @@ impl Octagon {
     /// Query implied upper bound on `x_i`.
     pub fn ub(&self, i: usize) -> Option<i64> {
         let v = self.d[self.idx(pos(i), neg(i))];
-        if v >= INF { None } else { Some(floor_div2(v)) }
+        let dbm_ub = if v >= INF { None } else { Some(floor_div2(v)) };
+        match (dbm_ub, self.exact_ub.get(i).copied().flatten()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Query implied lower bound on `x_i`.
     pub fn lb(&self, i: usize) -> Option<i64> {
         let v = self.d[self.idx(neg(i), pos(i))];
-        if v >= INF { None } else { Some(floor_div2(v).saturating_neg()) }
+        let dbm_lb = if v >= INF { None } else { Some(floor_div2(v).saturating_neg()) };
+        match (dbm_lb, self.exact_lb.get(i).copied().flatten()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Construct a concrete integer model `x ∈ ℤ^n` satisfying EVERY constraint
@@ -613,8 +652,12 @@ impl Octagon {
         }
         let mut model = vec![0i64; self.n_vars];
         for i in 0..self.n_vars {
-            let lo = work.lb(i).unwrap_or(-1_000_000);
-            let hi = work.ub(i).unwrap_or(1_000_000);
+            let (lo, hi) = match (work.lb(i), work.ub(i)) {
+                (Some(l), Some(h)) => (l, h),
+                (Some(l), None) => (l, l.saturating_add(1_000_000)),
+                (None, Some(h)) => (h.saturating_sub(1_000_000), h),
+                (None, None) => (-1_000_000, 1_000_000),
+            };
             if lo > hi {
                 return None;
             }
@@ -650,15 +693,27 @@ impl Octagon {
         if pt.len() != self.n_vars {
             return false;
         }
+        for i in 0..self.n_vars {
+            if let Some(lo) = self.exact_lb.get(i).copied().flatten() {
+                if pt[i] < lo {
+                    return false;
+                }
+            }
+            if let Some(hi) = self.exact_ub.get(i).copied().flatten() {
+                if pt[i] > hi {
+                    return false;
+                }
+            }
+        }
         let dim = self.dim;
         for u in 0..dim {
-            let vu = if u % 2 == 0 { pt[u / 2] } else { pt[u / 2].saturating_neg() };
+            let vu: i128 = if u % 2 == 0 { pt[u / 2] as i128 } else { -(pt[u / 2] as i128) };
             for v in 0..dim {
                 let bound = self.d[u * dim + v];
                 if bound < INF {
-                    let vv = if v % 2 == 0 { pt[v / 2] } else { pt[v / 2].saturating_neg() };
+                    let vv: i128 = if v % 2 == 0 { pt[v / 2] as i128 } else { -(pt[v / 2] as i128) };
                     // Edge u -> v <= c encodes (v_u - v_v <= c).
-                    if vu.saturating_sub(vv) > bound {
+                    if vu - vv > (bound as i128) {
                         return false;
                     }
                 }
@@ -700,8 +755,12 @@ impl Octagon {
             for step in 0..n {
                 let i = (step + rot) % n;
                 let clamp_lim = if strategy % 7 == 6 { 100_000i64 } else { 1024i64 };
-                let lo = work.lb(i).unwrap_or(-clamp_lim);
-                let hi = work.ub(i).unwrap_or(clamp_lim);
+                let (lo, hi) = match (work.lb(i), work.ub(i)) {
+                    (Some(l), Some(h)) => (l, h),
+                    (Some(l), None) => (l, l.saturating_add(clamp_lim)),
+                    (None, Some(h)) => (h.saturating_sub(clamp_lim), h),
+                    (None, None) => (-clamp_lim, clamp_lim),
+                };
                 if lo > hi {
                     return None;
                 }

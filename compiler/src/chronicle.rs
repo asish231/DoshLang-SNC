@@ -500,14 +500,25 @@ fn collect_calls_expr<'a>(e: &'a Expr, in_loop: bool, out: &mut Vec<CallSite<'a>
             for a in args {
                 collect_calls_expr(arg_expr(a), in_loop, out);
             }
-            if let ExprKind::Ident(name) = &callee.kind {
-                out.push(CallSite {
-                    callee: name.as_str(),
-                    span: e.span,
-                    in_loop,
-                });
-            } else {
-                collect_calls_expr(callee, in_loop, out);
+            match &callee.kind {
+                ExprKind::Ident(name) => {
+                    out.push(CallSite {
+                        callee: name.as_str(),
+                        span: e.span,
+                        in_loop,
+                    });
+                }
+                ExprKind::Member { base, .. } => {
+                    collect_calls_expr(base, in_loop, out);
+                }
+                _ => {
+                    out.push(CallSite {
+                        callee: "<indirect>",
+                        span: e.span,
+                        in_loop,
+                    });
+                    collect_calls_expr(callee, in_loop, out);
+                }
             }
         }
         ExprKind::Binary { lhs, rhs, .. } => {
@@ -602,12 +613,56 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
         }
     }
 
-    // 2. Collect call sites per function
+    fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Decl { names, .. } => {
+                    for n in names {
+                        out.insert(n.clone());
+                    }
+                }
+                Stmt::If { then_body, else_ifs, else_body, .. } => {
+                    collect_locals_stmts(then_body, out);
+                    for (_, b) in else_ifs {
+                        collect_locals_stmts(b, out);
+                    }
+                    if let Some(eb) = else_body {
+                        collect_locals_stmts(eb, out);
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::ForIn { body, .. }
+                | Stmt::Region { body, .. }
+                | Stmt::Defer { body, .. }
+                | Stmt::ErrDefer { body, .. } => collect_locals_stmts(body, out),
+                Stmt::ForCount { init, body, .. } => {
+                    collect_locals_stmts(std::slice::from_ref(init), out);
+                    collect_locals_stmts(body, out);
+                }
+                Stmt::Match { arms, default, .. } => {
+                    for (_, b) in arms {
+                        collect_locals_stmts(b, out);
+                    }
+                    if let Some(d) = default {
+                        collect_locals_stmts(d, out);
+                    }
+                }
+                Stmt::Guard { else_body, .. } => collect_locals_stmts(else_body, out),
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Collect call sites and local/parameter names per function
     let mut calls_by_fn: HashMap<String, Vec<CallSite>> = HashMap::new();
+    let mut locals_by_fn: HashMap<String, HashSet<String>> = HashMap::new();
     for (name, f) in &fns {
         let mut cs = Vec::new();
         collect_calls_stmts(&f.body, false, &mut cs);
         calls_by_fn.insert(name.clone(), cs);
+        let mut locs: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        collect_locals_stmts(&f.body, &mut locs);
+        locals_by_fn.insert(name.clone(), locs);
     }
 
     // 3. Interprocedural fixed-point computation for:
@@ -636,9 +691,14 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
             let mut obs: Option<u64> = Some(sp.observe_cost.unwrap_or(0));
 
             if let Some(cs) = calls_by_fn.get(name) {
+                let fn_locals = locals_by_fn.get(name);
                 for c in cs {
+                    let is_indirect = c.callee == "<indirect>"
+                        || fn_locals.is_some_and(|l| l.contains(c.callee));
                     // Grade propagation
-                    if let Some((_, _, eg)) = externs.get(c.callee) {
+                    if is_indirect {
+                        g = g.join(PurityGrade::Unpure);
+                    } else if let Some((_, _, eg)) = externs.get(c.callee) {
                         g = g.join(*eg);
                     } else if is_builtin_unpure_io(c.callee) {
                         g = g.join(PurityGrade::Unpure);
@@ -706,10 +766,30 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
         }
     }
 
-    // 4. Emit diagnostics E1501..E1506 per function
+    // 4. Emit diagnostics E1501..E1506 per function, blueprint method, and extension method
+    let mut all_checked_fns: Vec<(String, &FnItem)> = Vec::new();
     for p in programs {
         for item in &p.items {
-            let Item::Fn(f) = item else { continue };
+            match item {
+                Item::Fn(f) => all_checked_fns.push((f.name.clone(), f)),
+                Item::Blueprint(bp) => {
+                    for m in &bp.methods {
+                        all_checked_fns.push((format!("{}::{}", bp.name, m.name), m));
+                    }
+                }
+                Item::Extension(ext) => {
+                    let ext_name = format!("{:?}", ext.ty);
+                    for m in &ext.methods {
+                        all_checked_fns.push((format!("{}::{}", ext_name, m.name), m));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (fn_key, f) in all_checked_fns {
+        {
             let sp = f.chronicle.clone().unwrap_or_else(default_spec);
 
             // E1501: Ghost escape analysis
@@ -724,9 +804,10 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
             );
 
             let cs = calls_by_fn
-                .get(&f.name)
+                .get(&fn_key)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
+            let fn_locals = locals_by_fn.get(&fn_key);
 
             let is_sealed = sp.sealed || sealed_build;
             let declared_grade = sp.grade;
@@ -758,9 +839,13 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                     }
                 }
 
+                let is_indirect = c.callee == "<indirect>"
+                    || fn_locals.is_some_and(|l| l.contains(c.callee));
+
                 // Check undeclared unpure in sealed build/fn (E1505)
                 if is_sealed && !matches!(declared_grade, Some(PurityGrade::Unpure | PurityGrade::Opaque)) {
-                    let callee_is_unpure = is_builtin_unpure_io(c.callee)
+                    let callee_is_unpure = is_indirect
+                        || is_builtin_unpure_io(c.callee)
                         || eff_grade
                             .get(c.callee)
                             .is_some_and(|&g| g >= PurityGrade::Unpure)
@@ -780,7 +865,9 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
 
                 // Check grade downgrade (E1506)
                 if let Some(decl_g) = declared_grade {
-                    let callee_g = if let Some((_, _, eg)) = externs.get(c.callee) {
+                    let callee_g = if is_indirect {
+                        PurityGrade::Unpure
+                    } else if let Some((_, _, eg)) = externs.get(c.callee) {
                         *eg
                     } else if is_builtin_unpure_io(c.callee) {
                         PurityGrade::Unpure
@@ -805,7 +892,7 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
             }
 
             // E1502: Tick discipline
-            let fn_ticks = eff_ticks.get(&f.name).copied().unwrap_or(Some(0));
+            let fn_ticks = eff_ticks.get(&fn_key).copied().unwrap_or(Some(0));
             if sp.tick_frozen || declared_grade == Some(PurityGrade::Pure) {
                 if fn_ticks != Some(0) {
                     diag.error(
@@ -844,7 +931,7 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
 
             // E1503: Observe cost budget
             if let Some(max_obs) = sp.max_observe_cost {
-                let fn_obs = eff_observe.get(&f.name).copied().unwrap_or(Some(0));
+                let fn_obs = eff_observe.get(&fn_key).copied().unwrap_or(Some(0));
                 match fn_obs {
                     None => {
                         diag.error(

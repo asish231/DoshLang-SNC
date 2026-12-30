@@ -212,10 +212,15 @@ fn is_impure_builtin(name: &str) -> bool {
 fn collect_callees_expr(e: &Expr, out: &mut Vec<String>) {
     match &e.kind {
         ExprKind::Call { callee, args, .. } => {
-            if let ExprKind::Ident(n) = &callee.kind {
-                out.push(n.clone());
-            } else {
-                collect_callees_expr(callee, out);
+            match &callee.kind {
+                ExprKind::Ident(n) => out.push(n.clone()),
+                ExprKind::Member { base, name } => {
+                    out.push(name.clone());
+                    collect_callees_expr(base, out);
+                }
+                _ => {
+                    collect_callees_expr(callee, out);
+                }
             }
             for a in args {
                 match a {
@@ -361,8 +366,13 @@ fn collect_callees_stmt(s: &Stmt, out: &mut Vec<String>) {
 }
 
 /// Purity gate for `--fuzz-contracts`: rejects functions annotated `@unpure` /
-/// `@grade(unpure|opaque)` or calling side-effecting builtins / impure externs.
-fn purity_rejection_reason(f: &FnItem, impure_externs: &HashSet<String>) -> Option<String> {
+/// `@grade(unpure|opaque)` or calling (directly or transitively through helpers
+/// and methods) side-effecting builtins, impure externs, or impure functions.
+fn purity_rejection_reason(
+    f: &FnItem,
+    fn_map: &HashMap<String, Vec<&FnItem>>,
+    impure_externs: &HashSet<String>,
+) -> Option<String> {
     if let Some(ch) = &f.chronicle {
         if matches!(ch.grade, Some(PurityGrade::Unpure | PurityGrade::Opaque)) {
             return Some(format!(
@@ -371,16 +381,51 @@ fn purity_rejection_reason(f: &FnItem, impure_externs: &HashSet<String>) -> Opti
             ));
         }
     }
-    let mut callees = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(f.name.clone());
+    let mut queue: std::collections::VecDeque<(String, Vec<String>)> = std::collections::VecDeque::new();
+    let mut root_callees = Vec::new();
     for st in &f.body {
-        collect_callees_stmt(st, &mut callees);
+        collect_callees_stmt(st, &mut root_callees);
     }
-    for c in callees {
+    for c in root_callees {
+        queue.push_back((c, Vec::new()));
+    }
+    while let Some((c, via)) = queue.pop_front() {
+        let via_note = if via.is_empty() {
+            String::new()
+        } else {
+            format!(" (via {})", via.join(" -> "))
+        };
         if is_impure_builtin(&c) {
-            return Some(format!("purity gate: calls impure builtin '{c}'"));
+            return Some(format!("purity gate: calls impure builtin '{c}'{via_note}"));
         }
         if impure_externs.contains(&c) {
-            return Some(format!("purity gate: calls non-pure extern '{c}'"));
+            return Some(format!("purity gate: calls non-pure extern '{c}'{via_note}"));
+        }
+        if !visited.insert(c.clone()) {
+            continue;
+        }
+        if let Some(defs) = fn_map.get(&c) {
+            for def in defs {
+                if let Some(ch) = &def.chronicle {
+                    if matches!(ch.grade, Some(PurityGrade::Unpure | PurityGrade::Opaque)) {
+                        return Some(format!(
+                            "purity gate: calls @{} function '{c}'{via_note}",
+                            ch.grade.unwrap().as_str()
+                        ));
+                    }
+                }
+                let mut next_via = via.clone();
+                next_via.push(c.clone());
+                let mut sub_callees = Vec::new();
+                for st in &def.body {
+                    collect_callees_stmt(st, &mut sub_callees);
+                }
+                for sc in sub_callees {
+                    queue.push_back((sc, next_via.clone()));
+                }
+            }
         }
     }
     None
@@ -606,6 +651,24 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
         }
     }
 
+    let mut fn_map: HashMap<String, Vec<&FnItem>> = HashMap::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => fn_map.entry(f.name.clone()).or_default().push(f),
+            Item::Blueprint(bp) => {
+                for m in &bp.methods {
+                    fn_map.entry(m.name.clone()).or_default().push(m);
+                }
+            }
+            Item::Extension(ext) => {
+                for m in &ext.methods {
+                    fn_map.entry(m.name.clone()).or_default().push(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut reports: Vec<FuzzFnReport> = Vec::new();
     let mut targets: Vec<FuzzTarget> = Vec::new();
 
@@ -636,7 +699,7 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
             });
             continue;
         }
-        if let Some(reason) = purity_rejection_reason(f, &impure_externs) {
+        if let Some(reason) = purity_rejection_reason(f, &fn_map, &impure_externs) {
             reports.push(FuzzFnReport {
                 name: f.name.clone(),
                 status: "skipped".to_string(),
@@ -694,7 +757,7 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
     ));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
 
-    let result = run_forked_harness(input, &src, &targets, opts, &tmp_dir);
+    let result = run_forked_harness(input, &src, &targets, opts, &tmp_dir, true);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let mut executed_reports = result?;
     reports.append(&mut executed_reports);
@@ -711,6 +774,7 @@ fn run_forked_harness(
     targets: &[FuzzTarget],
     opts: &FuzzOptions,
     tmp_dir: &Path,
+    do_shrink: bool,
 ) -> Result<Vec<FuzzFnReport>, String> {
     // 1. Write temporary .sn file with `fn main(` renamed and `@export` wrappers
     let mut harness_sn = rename_main_for_harness(src);
@@ -938,13 +1002,17 @@ fn run_forked_harness(
                 if let Some(rep) = out_reports.get_mut(idx) {
                     let t = &targets[idx];
                     let raw_vals = t.samples.get(si).cloned().unwrap_or_default();
-                    let (vals, reason) = shrink_counterexample(
-                        &bin_path,
-                        idx,
-                        &t.octagon,
-                        raw_vals,
-                        parts[4].to_string(),
-                    );
+                    let (vals, reason) = if do_shrink {
+                        shrink_counterexample(
+                            &bin_path,
+                            idx,
+                            &t.octagon,
+                            raw_vals,
+                            parts[4].to_string(),
+                        )
+                    } else {
+                        (raw_vals, parts[4].to_string())
+                    };
                     let token = format_replay_token(&t.name, t.seed, &vals);
                     let pairs: Vec<(String, i64)> = t
                         .param_names
@@ -1019,7 +1087,9 @@ fn run_single_sample(bin_path: &Path, idx: usize, vals: &[i64]) -> Option<String
     }
 }
 
-/// Deterministic coordinate shrinking toward 0 while preserving octagon membership.
+/// Deterministic binary-search coordinate shrinking toward 0 while preserving
+/// octagon membership. Converges to a local 1-minimal counterexample in O(log |x|)
+/// probes per coordinate.
 fn shrink_counterexample(
     bin_path: &Path,
     idx: usize,
@@ -1030,32 +1100,58 @@ fn shrink_counterexample(
     if best.is_empty() {
         return (best, best_reason);
     }
-    for _round in 0..8 {
+    for _round in 0..16 {
         let mut improved = false;
         for dim in 0..best.len() {
             let cur = best[dim];
             if cur == 0 {
                 continue;
             }
-            let candidates = [
-                0,
-                cur / 2,
-                if cur > 0 { cur - 1 } else { cur + 1 },
-            ];
-            for cand_v in candidates {
-                if cand_v == cur || cand_v.unsigned_abs() >= cur.unsigned_abs() {
-                    continue;
-                }
-                let mut cand = best.clone();
-                cand[dim] = cand_v;
-                if !oct.contains_point(&cand) {
-                    continue;
-                }
-                if let Some(reason) = run_single_sample(bin_path, idx, &cand) {
-                    best = cand;
+            // First try jumping straight to 0.
+            let mut zero_cand = best.clone();
+            zero_cand[dim] = 0;
+            if oct.contains_point(&zero_cand) {
+                if let Some(reason) = run_single_sample(bin_path, idx, &zero_cand) {
+                    best = zero_cand;
                     best_reason = reason;
                     improved = true;
+                    continue;
+                }
+            }
+            // Binary-search between 0 (exclusive) and cur (inclusive) toward 0.
+            let mut lo: i128 = 0;
+            let mut hi: i128 = cur as i128;
+            while (hi - lo).abs() > 1 {
+                let mid = (lo + hi) / 2;
+                let mid_i64 = mid as i64;
+                if mid_i64 == best[dim] {
                     break;
+                }
+                let mut cand = best.clone();
+                cand[dim] = mid_i64;
+                if oct.contains_point(&cand) {
+                    if let Some(reason) = run_single_sample(bin_path, idx, &cand) {
+                        best = cand;
+                        best_reason = reason;
+                        hi = mid;
+                        improved = true;
+                        continue;
+                    }
+                }
+                lo = mid;
+            }
+            // Final +/-1 nudge toward 0 if still possible.
+            let cur2 = best[dim];
+            if cur2 != 0 {
+                let step = if cur2 > 0 { cur2 - 1 } else { cur2 + 1 };
+                let mut cand = best.clone();
+                cand[dim] = step;
+                if oct.contains_point(&cand) {
+                    if let Some(reason) = run_single_sample(bin_path, idx, &cand) {
+                        best = cand;
+                        best_reason = reason;
+                        improved = true;
+                    }
                 }
             }
         }
@@ -1110,7 +1206,7 @@ pub fn replay_file(input: &Path, token: &str, clang: &str) -> Result<FuzzReport,
         seed,
         clang: clang.to_string(),
     };
-    let result = run_forked_harness(input, &src, &targets, &opts, &tmp_dir);
+    let result = run_forked_harness(input, &src, &targets, &opts, &tmp_dir, false);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(FuzzReport {
         file: input.display().to_string(),

@@ -28,6 +28,7 @@ pub fn build_map_json(sf: &SourceFile, prog: &Program) -> serde_json::Value {
     let mut enums: Vec<serde_json::Value> = Vec::new();
     let mut contracts: Vec<serde_json::Value> = Vec::new();
     let mut externs: Vec<serde_json::Value> = Vec::new();
+    let mut extensions: Vec<serde_json::Value> = Vec::new();
 
     for item in &prog.items {
         match item {
@@ -140,7 +141,26 @@ pub fn build_map_json(sf: &SourceFile, prog: &Program) -> serde_json::Value {
                     "funcs": funcs,
                 }));
             }
-            Item::Extension(_) | Item::Stmt(_) => {}
+            Item::Extension(ext) => {
+                let (line, _) = sf.loc(ext.span.start as usize);
+                let methods: Vec<serde_json::Value> = ext
+                    .methods
+                    .iter()
+                    .map(|m| {
+                        let (ml, _) = sf.loc(m.span.start as usize);
+                        serde_json::json!({
+                            "name": m.name,
+                            "line": ml,
+                        })
+                    })
+                    .collect();
+                extensions.push(serde_json::json!({
+                    "type": canonical_schema_type(&ext.ty),
+                    "line": line,
+                    "methods": methods,
+                }));
+            }
+            Item::Stmt(_) => {}
         }
     }
 
@@ -154,6 +174,7 @@ pub fn build_map_json(sf: &SourceFile, prog: &Program) -> serde_json::Value {
         "enums": enums,
         "contracts": contracts,
         "externs": externs,
+        "extensions": extensions,
     })
 }
 
