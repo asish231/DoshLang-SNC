@@ -54,6 +54,12 @@ impl Parser {
                     r.epoch = attrs.8;
                     return Ok(Item::Record(r));
                 }
+                if self.at(TokenKind::Blueprint) || self.at(TokenKind::Resource) {
+                    let mut b = self.parse_blueprint()?;
+                    b.derives = attrs.17;
+                    synthesize_blueprint_derives(&mut b);
+                    return Ok(Item::Blueprint(b));
+                }
                 let mut f = self.parse_fn()?;
                 f.export_name = attrs.0.map(|s| if s.is_empty() { f.name.clone() } else { s });
                 if attrs.1.is_some() {
@@ -136,7 +142,7 @@ impl Parser {
     }
 
     #[allow(clippy::type_complexity)]
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>, Option<GapSpec>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>, Option<GapSpec>, Vec<String>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
@@ -154,6 +160,7 @@ impl Parser {
         let mut overlay: Option<OverlaySpec> = None;
         let mut attempt: Option<AttemptSpec> = None;
         let mut gap: Option<GapSpec> = None;
+        let mut derives: Vec<String> = Vec::new();
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -857,10 +864,26 @@ impl Parser {
                         blocking,
                     });
                 }
+                "derive" => {
+                    self.eat(TokenKind::LParen)?;
+                    while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                        let tr = self.expect_ident()?;
+                        if tr != "Eq" && tr != "Debug" {
+                            return Err(format!("unknown @derive trait '{tr}' (supported: Eq, Debug)"));
+                        }
+                        if !derives.contains(&tr) {
+                            derives.push(tr);
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt, gap))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt, gap, derives))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -1126,6 +1149,7 @@ impl Parser {
             contracts,
             fields,
             methods,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -3455,5 +3479,147 @@ fn desugar_compare_chains(e: Expr) -> Expr {
             }
         }
         _ => e,
+    }
+}
+
+/// Wave C (Track 6): synthesize real AST methods for `@derive(Eq, Debug)` on a
+/// `BlueprintItem` without overwriting user-defined methods.
+fn synthesize_blueprint_derives(b: &mut BlueprintItem) {
+    if b.derives.is_empty() {
+        return;
+    }
+    let sp = b.span;
+    let make_fn = |name: &str, params: Vec<Param>, ret: TypeAst, ret_expr: Expr| -> FnItem {
+        FnItem {
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            is_verified: false,
+            access: Access::Open,
+            name: name.to_string(),
+            type_params: Vec::new(),
+            params,
+            ret: Some(ret),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: vec![Stmt::Return {
+                value: Some(ret_expr),
+                from_fn: None,
+                span: sp,
+            }],
+            export_name: None,
+            symbol_name: None,
+            budget: None,
+            warrant: None,
+            belt: None,
+            ffi_gates: None,
+            proof_gate: None,
+            assumes: Vec::new(),
+            migration: None,
+            schema_boundaries: Vec::new(),
+            chronicle: None,
+            well: None,
+            patch: None,
+            overlay: None,
+            attempt: None,
+            gap: None,
+            span: sp,
+        }
+    };
+
+    if b.derives.iter().any(|d| d == "Eq") && !b.methods.iter().any(|m| m.name == "equals") {
+        let eq_expr = if b.fields.is_empty() {
+            Expr {
+                kind: ExprKind::Bool(true),
+                span: sp,
+            }
+        } else {
+            let mut iter = b.fields.iter().map(|f| Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Eq,
+                    lhs: Box::new(Expr {
+                        kind: ExprKind::Member {
+                            base: Box::new(Expr {
+                                kind: ExprKind::Self_,
+                                span: sp,
+                            }),
+                            name: f.name.clone(),
+                        },
+                        span: sp,
+                    }),
+                    rhs: Box::new(Expr {
+                        kind: ExprKind::Member {
+                            base: Box::new(Expr {
+                                kind: ExprKind::Ident("other".to_string()),
+                                span: sp,
+                            }),
+                            name: f.name.clone(),
+                        },
+                        span: sp,
+                    }),
+                },
+                span: sp,
+            });
+            let first = iter.next().unwrap();
+            iter.fold(first, |acc, next| Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::And,
+                    lhs: Box::new(acc),
+                    rhs: Box::new(next),
+                },
+                span: sp,
+            })
+        };
+        let other_ty = if b.type_params.is_empty() {
+            TypeAst::Named(b.name.clone())
+        } else {
+            TypeAst::Generic(
+                b.name.clone(),
+                b.type_params
+                    .iter()
+                    .map(|tp| TypeAst::Named(tp.name.clone()))
+                    .collect(),
+            )
+        };
+        let param = Param {
+            is_inout: false,
+            ty: other_ty,
+            name: "other".to_string(),
+            default: None,
+        };
+        b.methods.push(make_fn("equals", vec![param], TypeAst::Bool, eq_expr));
+    }
+
+    if b.derives.iter().any(|d| d == "Debug") {
+        let mut parts: Vec<InterpPart> = Vec::new();
+        parts.push(InterpPart::Lit(format!("{}(", b.name)));
+        for (idx, f) in b.fields.iter().enumerate() {
+            if idx > 0 {
+                parts.push(InterpPart::Lit(format!(", {}=", f.name)));
+            } else {
+                parts.push(InterpPart::Lit(format!("{}=", f.name)));
+            }
+            parts.push(InterpPart::Expr(Expr {
+                kind: ExprKind::Member {
+                    base: Box::new(Expr {
+                        kind: ExprKind::Self_,
+                        span: sp,
+                    }),
+                    name: f.name.clone(),
+                },
+                span: sp,
+            }));
+        }
+        parts.push(InterpPart::Lit(")".to_string()));
+        let dbg_expr = Expr {
+            kind: ExprKind::Interpolate { parts },
+            span: sp,
+        };
+        if !b.methods.iter().any(|m| m.name == "debug_str") {
+            b.methods.push(make_fn("debug_str", Vec::new(), TypeAst::Str, dbg_expr.clone()));
+        }
+        if !b.methods.iter().any(|m| m.name == "to_str") {
+            b.methods.push(make_fn("to_str", Vec::new(), TypeAst::Str, dbg_expr));
+        }
     }
 }

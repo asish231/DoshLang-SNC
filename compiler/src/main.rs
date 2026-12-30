@@ -167,6 +167,14 @@ enum Cmd {
         /// the kernel re-derives from the tree).
         input: PathBuf,
     },
+    /// Strict parse-only structural symbol map (no typecheck, no codegen)
+    Map {
+        /// Input .sn file to map
+        input: PathBuf,
+        /// Emit JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -357,6 +365,27 @@ fn main() -> ExitCode {
             no_catalog,
             code,
         }) => run_llm_dump(input, freestanding, json, gate.as_deref(), no_catalog, code.as_deref()),
+        Some(Cmd::Map { input, json }) => {
+            let res = if json {
+                snc::map::map_file_json(&input)
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+            } else {
+                snc::map::map_file_text(&input)
+            };
+            match res {
+                Ok(out) => {
+                    print!("{out}");
+                    if !out.ends_with('\n') {
+                        println!();
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Cmd::Verify { input }) => match snc::driver::verify(&input) {
             Ok(msg) => {
                 println!("{msg}");

@@ -36,6 +36,8 @@ pub mod driver;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fmt;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod map;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ir;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod llvm;

@@ -327,6 +327,7 @@ pub struct BlueprintItem {
     pub contracts: Vec<String>,
     pub fields: Vec<Field>,
     pub methods: Vec<FnItem>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 
