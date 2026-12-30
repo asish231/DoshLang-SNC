@@ -12,13 +12,19 @@ pub struct Parser {
 impl Parser {
     pub fn parse_file(file: u32, src: &str) -> Result<Program, String> {
         let mut lexer = Lexer::new(file, src);
-        let tokens = lexer.tokenize()?;
+        let tokens = lexer.tokenize().map_err(|e| {
+            let card = crate::intake::classify_lex_error(&e);
+            crate::intake::tag_intake_error(e, card)
+        })?;
         let mut p = Parser {
             tokens,
             pos: 0,
             file,
         };
-        p.parse_program()
+        p.parse_program().map_err(|e| {
+            let card = crate::intake::classify_parse_error(&e);
+            crate::intake::tag_intake_error(e, card)
+        })
     }
 
     fn parse_program(&mut self) -> Result<Program, String> {
@@ -92,6 +98,9 @@ impl Parser {
                 if attrs.15.is_some() {
                     f.attempt = attrs.15;
                 }
+                if attrs.16.is_some() {
+                    f.gap = attrs.16;
+                }
                 Ok(Item::Fn(f))
             }
             TokenKind::Async | TokenKind::Fn | TokenKind::Verified => Ok(Item::Fn(self.parse_fn()?)),
@@ -127,7 +136,7 @@ impl Parser {
     }
 
     #[allow(clippy::type_complexity)]
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>), String> {
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>, Option<GapSpec>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
         let mut budget: Option<TollBudget> = None;
@@ -144,6 +153,7 @@ impl Parser {
         let mut patch: Option<PatchSpec> = None;
         let mut overlay: Option<OverlaySpec> = None;
         let mut attempt: Option<AttemptSpec> = None;
+        let mut gap: Option<GapSpec> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
             match attr.as_str() {
@@ -802,10 +812,55 @@ impl Parser {
                         failures,
                     });
                 }
+                "gap" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut gid: Option<String> = None;
+                    let mut reason = String::new();
+                    let mut blocking = true;
+                    while !self.at(TokenKind::RParen) {
+                        if matches!(self.peek_kind(), TokenKind::String) && gid.is_none() {
+                            gid = Some(self.bump().text.trim_matches('"').to_string());
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            match key.as_str() {
+                                "id" => {
+                                    gid = Some(match &self.peek().kind {
+                                        TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                        _ => self.expect_ident()?,
+                                    });
+                                }
+                                "reason" | "msg" => {
+                                    reason = match &self.peek().kind {
+                                        TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                        _ => self.expect_ident()?,
+                                    };
+                                }
+                                "blocking" => {
+                                    blocking = match self.peek_kind() {
+                                        TokenKind::True => { self.bump(); true }
+                                        TokenKind::False => { self.bump(); false }
+                                        _ => return Err("@gap(blocking = ...) expects 'true' or 'false'".to_string()),
+                                    };
+                                }
+                                _ => return Err(format!("unknown @gap key '{key}'; expected 'id', 'reason', or 'blocking'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    gap = Some(GapSpec {
+                        id: gid.ok_or_else(|| "@gap requires \'id = \"S...\"|\"H...\"\'".to_string())?,
+                        reason,
+                        blocking,
+                    });
+                }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt, gap))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -861,6 +916,7 @@ impl Parser {
             patch: None,
             overlay: None,
             attempt: None,
+            gap: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -971,6 +1027,7 @@ impl Parser {
             patch: None,
             overlay: None,
             attempt: None,
+            gap: None,
             span: start_span.merge(self.prev_span()),
         })
     }

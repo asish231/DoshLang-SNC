@@ -1188,6 +1188,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     crate::chronicle::verify_programs_default(programs, diag);
     crate::wells_overlays::verify_programs_default(programs, diag);
     crate::merge_gate::verify_merge_gate_default(programs, diag);
+    crate::intake::verify_gap_cards_default(programs, diag);
     crate::check_codes::tag_uncoded_diagnostics(diag);
     // P2 (CERT-KERNEL, ARCH v3 ruling B2): the emitter's post-pass
     // sync point — every Discharged/Refuted verdict must have

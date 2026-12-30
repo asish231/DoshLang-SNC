@@ -181,7 +181,7 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
     let mut programs = Vec::new();
     let mut loaded = std::collections::HashSet::new();
     let mut ignored_stamps = Vec::new();
-    load_recursive(
+    if let Err(err) = load_recursive(
         input,
         &mut files,
         &mut programs,
@@ -189,7 +189,18 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
         input.parent().unwrap_or(Path::new(".")),
         Vec::new(),
         &mut ignored_stamps,
-    )?;
+    ) {
+        let mut diag = Diagnostics::default();
+        if files.is_empty() {
+            files.push(SourceFile::new(0, input.display().to_string(), String::new()));
+        }
+        diag.error(crate::span::Span::dummy(), err);
+        return Ok(crate::ecodes::CheckDump {
+            files,
+            diag,
+            goals: Vec::new(),
+        });
+    }
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, freestanding);
     // Z0.1/GOALBOARD: the goal board rides the check-only pass — every
@@ -478,6 +489,8 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         .is_some_and(|v| !v.is_empty());
     let test_receipt_active = std::env::var_os("SN_TEST_RECEIPT")
         .is_some_and(|v| !v.is_empty());
+    let intake_strict_active = std::env::var_os("SN_INTAKE_STRICT")
+        .is_some_and(|v| !v.is_empty());
     let pre = if opts.coverage
         || opts.certify
         || opts.ratchet
@@ -487,6 +500,7 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         || sealed_build_active
         || wells_lock_active
         || test_receipt_active
+        || intake_strict_active
     {
         None
     } else {
@@ -1914,7 +1928,11 @@ fn load_recursive(
     if let Some(s) = stat_stamp(path) {
         stamps.push(s);
     }
-    let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let src = fs::read_to_string(path).map_err(|e| {
+        let msg = format!("cannot read {}: {e}", path.display());
+        let card = crate::intake::classify_seam_error(&msg);
+        crate::intake::tag_intake_error(msg, card)
+    })?;
     let id = files.len() as u32;
     let file = SourceFile::new(id, path.display().to_string(), src.clone());
     let mut program = Parser::parse_file(id, &src).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1934,11 +1952,13 @@ fn load_recursive(
             let parent = found.parent().unwrap_or(from_dir).to_path_buf();
             load_recursive(&found, files, programs, loaded, &parent, p, stamps)?;
         } else {
-            return Err(format!(
+            let msg = format!(
                 "cannot find module '{}' imported from {}",
                 p.join("."),
                 path.display()
-            ));
+            );
+            let card = crate::intake::classify_seam_error(&msg);
+            return Err(crate::intake::tag_intake_error(msg, card));
         }
     }
     Ok(())

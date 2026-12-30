@@ -19,6 +19,7 @@ pub mod chronicle;
 pub mod wells_overlays;
 pub mod check_codes;
 pub mod merge_gate;
+pub mod intake;
 pub mod diag;
 pub mod ecodes;
 pub mod lexer;

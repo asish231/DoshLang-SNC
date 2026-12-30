@@ -95,6 +95,7 @@ const fn emitted(
     }
 }
 
+#[allow(dead_code)]
 const fn allocated(code: &'static str, band: &'static str, summary: &'static str) -> ECode {
     ECode {
         code,
@@ -583,8 +584,69 @@ static REGISTRY: &[ECode] = &[
         "Merge gate failed (green-tests-required): zero tests found, one or more tests failed, or `SN_TEST_RECEIPT` is missing, tampered, or stale against the live source.",
         "Run `snc test --merge-gate` (and re-mint the test receipt if using `SN_TEST_RECEIPT`) until all tests pass.",
     ),
-    // ---- allocated by the ruling, NOT emitted by this compiler ------------
-    allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
+    emitted(
+        "E0001",
+        CodeKind::Error,
+        "E00xx — SN-RP lexical & source intake",
+        "Unexpected or invalid character encountered during lexing (gap card: H-LEX-CHAR).",
+        "Remove or replace the invalid source character.",
+    ),
+    emitted(
+        "E0002",
+        CodeKind::Error,
+        "E00xx — SN-RP lexical & source intake",
+        "Unterminated string literal or malformed string/Unicode escape sequence (gap card: H-LEX-STR).",
+        "Close the string literal or repair the escape sequence (e.g. valid \\u{XXXX} hex digits).",
+    ),
+    emitted(
+        "E0003",
+        CodeKind::Error,
+        "E00xx — SN-RP lexical & source intake",
+        "Invalid numeric or hexadecimal literal during lexing (gap card: H-LEX-NUM).",
+        "Provide valid digits for the integer or hexadecimal literal.",
+    ),
+    emitted(
+        "E0101",
+        CodeKind::Error,
+        "E01xx — SN-RP syntactic parse & attribute intake",
+        "Unexpected token or missing delimiter/keyword during parsing (gap card: H-PARSE-TOKEN).",
+        "Insert or correct the expected token, delimiter, or keyword at the reported location.",
+    ),
+    emitted(
+        "E0102",
+        CodeKind::Error,
+        "E01xx — SN-RP syntactic parse & attribute intake",
+        "Unknown or malformed `@attribute`, attribute key, or attribute value (gap card: H-PARSE-ATTR).",
+        "Use a valid SNlang attribute name, supported key, and expected literal type.",
+    ),
+    emitted(
+        "E0103",
+        CodeKind::Error,
+        "E01xx — SN-RP syntactic parse & attribute intake",
+        "Malformed declaration, reserved keyword in identifier position, or non-literal array dimension (gap card: H-PARSE-DECL).",
+        "Choose a non-reserved identifier or supply a constant integer array dimension.",
+    ),
+    emitted(
+        "E0201",
+        CodeKind::Error,
+        "E02xx — SN-RP module seam & gap cards",
+        "Source file could not be read from disk during intake (gap card: S-MOD-READ).",
+        "Verify that the source file exists and has read permissions.",
+    ),
+    emitted(
+        "E0202",
+        CodeKind::Error,
+        "E02xx — SN-RP module seam & gap cards",
+        "Unresolved `use` module import during intake (gap card: S-MOD-MISSING).",
+        "Create the referenced module file or register the dependency in `sn.toml`.",
+    ),
+    emitted(
+        "E0203",
+        CodeKind::Error,
+        "E02xx — SN-RP module seam & gap cards",
+        "Unhealed blocking `@gap(id = \"S...\"|\"H...\", ...)` seam/gap card or invalid gap card ID (gap card: S-GAP-UNHEALED).",
+        "Resolve the underlying seam/healing gap and remove `@gap(...)`, or use a valid `S*`/`H*` gap ID.",
+    ),
 
 
 

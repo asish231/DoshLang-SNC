@@ -105,6 +105,7 @@ pub struct FnItem {
     pub overlay: Option<OverlaySpec>,
     /// Speculative fork attempt with kill-3 demotion (`@attempt(...)` / `@fork(...)`, `E1303`).
     pub attempt: Option<AttemptSpec>,
+    pub gap: Option<GapSpec>,
     pub span: Span,
 }
 
@@ -158,6 +159,14 @@ pub struct OverlaySpec {
 pub struct AttemptSpec {
     pub fork_id: String,
     pub failures: u32,
+}
+
+/// SN-RP intake seam/gap card attached via `@gap(id = "S..."|"H...", reason = "...", blocking = true|false)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GapSpec {
+    pub id: String,
+    pub reason: String,
+    pub blocking: bool,
 }
 
 /// Proof gate specification attached to a function via `@proof_gate(...)`.
