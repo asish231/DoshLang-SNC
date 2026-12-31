@@ -151,4 +151,58 @@ fn main() {
     assert_true(ds.connected(0, 2))
     assert_false(ds.connected(0, 3))
     assert_eq_int(ds.component_count(), 3)
+
+    // === SNlang-Native Parallel (wave + wave_stream + nursery) & Contracts ===
+    list<int> big = []
+    int bi = 1
+    while (bi <= 4096) {
+        big.push(bi)
+        bi = bi + 1
+    }
+    // 1..4096 sum = 4096 * 4097 / 2 = 8390656
+    assert_eq_int(par_sum_ints(big), 8390656)
+    assert_eq_int(par_sum_ints_tiles([10, 20, 30, 40, 50, 60, 70, 80], 4), 360)
+
+    assert_eq_int(par_min_int(big, -1), 1)
+    assert_eq_int(par_max_int(big, -1), 4096)
+    assert_eq_int(par_min_int([], -99), -99)
+    assert_eq_int(par_max_int([], -99), -99)
+
+    assert_eq_int(par_count_int(big, 2048), 1)
+    assert_eq_int(par_count_gt_int(big, 4000), 96)
+
+    // Dot product of [1,2,3,4,5,6,7,8] with itself = 204
+    list<int> dvec = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert_eq_int(par_dot_ints_tiles(dvec, dvec, 4), 204)
+
+    // Deterministic ordered wave_stream affine map
+    list<int> mapped = par_map_affine_ints_tiles([1, 2, 3, 4, 5, 6, 7, 8], 3, 1, 4)
+    assert_eq_int(mapped.length(), 8)
+    assert_eq_int(mapped[0], 4)
+    assert_eq_int(mapped[7], 25)
+
+    // Nursery parallel chunked sort + deterministic merge
+    list<int> rev = []
+    int ri = 5000
+    while (ri >= 1) {
+        rev.push(ri)
+        ri = ri - 1
+    }
+    list<int> psorted = par_sort_ints(rev)
+    assert_eq_int(psorted.length(), 5000)
+    assert_true(is_sorted_ints(psorted))
+    assert_eq_int(psorted[0], 1)
+    assert_eq_int(psorted[4999], 5000)
+
+    // Compile-time discharged contracts
+    list<int> cxs = [11, 22, 33, 44]
+    assert_eq_int(at_checked(cxs, 0), 11)
+    assert_eq_int(at_checked(cxs, 3), 44)
+    assert_eq_int(clamp_checked(50, 0, 100), 50)
+    assert_eq_int(clamp_checked(-5, 0, 100), 0)
+    assert_eq_int(clamp_checked(250, 0, 100), 100)
+    list<int> csl = slice_checked(cxs, 1, 3)
+    assert_eq_int(csl.length(), 2)
+    assert_eq_int(csl[0], 22)
+    assert_eq_int(csl[1], 33)
 }

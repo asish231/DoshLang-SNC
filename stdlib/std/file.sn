@@ -257,3 +257,202 @@ fn walk_files(str root) -> (list<str>, error) {
     }
     return (out, none)
 }
+
+// =========================================================================
+// SNlang-Native Structured Concurrent File I/O (`nursery` work-stealing pool)
+// =========================================================================
+
+// Read multiple files concurrently using chunked `nursery { spawn { ... } }`.
+// Returns file contents in exact input order (empty string for unreadable files).
+fn read_files_parallel(list<str> paths) -> list<str> {
+    int n = paths.length()
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            str data = ""
+            error err = none
+            data, err = read(paths[i])
+            if (err != none) { seq.push("") } else { seq.push(data) }
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    str data = ""
+            error err = none
+            data, err = read(paths[i])
+                    if (err != none) { local.push("") } else { local.push(data) }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Write multiple files concurrently using chunked `nursery { spawn { ... } }`.
+// Returns per-file success booleans in exact input order.
+fn write_files_parallel(list<str> paths, list<str> contents) -> list<bool> {
+    int n = paths.length()
+    if (contents.length() < n) { n = contents.length() }
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<bool> seq = []
+        int i = 0
+        while (i < n) {
+            error err = write(paths[i], contents[i])
+            seq.push(err == none)
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<bool>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<bool> local = []
+                int i = lo
+                while (i < hi) {
+                    error err = write(paths[i], contents[i])
+                    local.push(err == none)
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<bool> out = []
+    int b = 0
+    while (b < workers) {
+        list<bool> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Walk `root` concurrently by spawning a `nursery` task per top-level subdirectory.
+fn walk_files_parallel(str root) -> (list<str>, error) {
+    list<str> entries = []
+    error err = none
+    entries, err = list_dir(root)
+    if (err != none) {
+        return ([], err)
+    }
+    list<str> direct_files = []
+    list<str> subdirs = []
+    int i = 0
+    while (i < entries.length()) {
+        str full = path_join(root, entries[i])
+        if (is_dir(full)) {
+            subdirs.push(full)
+        } else {
+            direct_files.push(full)
+        }
+        i = i + 1
+    }
+
+    int ndirs = subdirs.length()
+    if (ndirs == 0) {
+        return (direct_files, none)
+    }
+
+    list<list<str>> sub_results = []
+    int si = 0
+    while (si < ndirs) {
+        sub_results.push([])
+        si = si + 1
+    }
+
+    lock mu
+    nursery {
+        int d = 0
+        while (d < ndirs) {
+            int idx = d
+            str sub_root = subdirs[idx]
+            spawn {
+                list<str> sub_files = []
+                error sub_err = none
+                sub_files, sub_err = walk_files(sub_root)
+                if (sub_err == none) {
+                    lock(mu) {
+                        sub_results[idx] = sub_files
+                    }
+                }
+            }
+            d = d + 1
+        }
+    }
+
+    int k = 0
+    while (k < ndirs) {
+        list<str> part = sub_results[k]
+        int j = 0
+        while (j < part.length()) {
+            direct_files.push(part[j])
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return (direct_files, none)
+}

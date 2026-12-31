@@ -1,0 +1,163 @@
+// Comprehensive test suite for SNlang-native features wired into stdlib & packages:
+//   - `wave (tid in 0..ntiles)` + `wave_stream_*` (deterministic data-parallelism)
+//   - `nursery { spawn { ... } }` (lock-free work-stealing structured concurrency)
+//   - `region { lane_alloc(...) }` (O(1) zero-GC Elastic Lane scratchpads)
+//   - `requires(...)` / `ensures(...)` (compile-time DBM contract discharge)
+
+use std.test
+use std.algo
+use std.crypto
+use std.encoding
+use std.math
+use std.file
+use uuid.uuid
+use glob.glob
+use toml.toml
+use dotenv.dotenv
+
+fn main() {
+    // 1. std.crypto: nursery batch SHA-256, SHA-512, HMAC-SHA256, CRC32 + region eq
+    list<str> msgs = []
+    int i = 0
+    while (i < 24) {
+        msgs.push("payload-" + cast(i, str))
+        i = i + 1
+    }
+    list<str> h256 = sha256_batch_hex(msgs)
+    assert_eq_int(h256.length(), 24)
+    assert_eq_str(h256[0], sha256_hex("payload-0"))
+    assert_eq_str(h256[11], sha256_hex("payload-11"))
+    assert_eq_str(h256[23], sha256_hex("payload-23"))
+
+    list<str> h512 = sha512_batch_hex(msgs)
+    assert_eq_int(h512.length(), 24)
+    assert_eq_str(h512[0], sha512_hex("payload-0"))
+    assert_eq_str(h512[23], sha512_hex("payload-23"))
+
+    list<str> hmacs = hmac_sha256_batch_hex("secret-key", msgs)
+    assert_eq_int(hmacs.length(), 24)
+    assert_eq_str(hmacs[5], hmac_sha256_hex("secret-key", "payload-5"))
+    assert_eq_str(hmacs[23], hmac_sha256_hex("secret-key", "payload-23"))
+
+    list<int> crcs = crc32_batch(msgs)
+    assert_eq_int(crcs.length(), 24)
+    assert_eq_int(crcs[0], crc32("payload-0"))
+    assert_eq_int(crcs[23], crc32("payload-23"))
+
+    assert_true(eq_region("hello-snlang", "hello-snlang"))
+    assert_false(eq_region("hello-snlang", "hello-SNlang"))
+    assert_false(eq_region("short", "longer"))
+
+    // 2. std.encoding: nursery batch Base64 & Hex
+    list<str> b64 = base64_encode_batch(msgs)
+    assert_eq_int(b64.length(), 24)
+    assert_eq_str(b64[0], base64_encode("payload-0"))
+    assert_eq_str(b64[23], base64_encode("payload-23"))
+
+    list<str> dec_b64 = base64_decode_batch(b64)
+    assert_eq_int(dec_b64.length(), 24)
+    assert_eq_str(dec_b64[0], "payload-0")
+    assert_eq_str(dec_b64[23], "payload-23")
+
+    list<str> hexes = hex_encode_batch(msgs)
+    assert_eq_int(hexes.length(), 24)
+    assert_eq_str(hexes[0], hex_encode("payload-0"))
+    assert_eq_str(hexes[23], hex_encode("payload-23"))
+
+    // 3. std.math: compile-time verified contracts (requires / ensures)
+    assert_eq_int(mod_pow_checked(2, 10, 1000), 24)
+    assert_eq_int(isqrt_checked(144), 12)
+    assert_eq_int(factorial_checked(6), 720)
+    assert_eq_int(binomial_checked(10, 3), 120)
+    assert_eq_int(rem_checked(29, 7), 1)
+    assert_eq_int(clamp_int_checked(42, 0, 100), 42)
+    assert_eq_int(clamp_int_checked(-10, 0, 100), 0)
+
+    // 4. std.file: nursery parallel write, read, and directory walk
+    str tmp_root = "/tmp/sn_native_file_test"
+    ensure_dir(tmp_root + "/subA")
+    ensure_dir(tmp_root + "/subB")
+    list<str> fpaths = [
+        tmp_root + "/subA/f0.txt",
+        tmp_root + "/subA/f1.txt",
+        tmp_root + "/subB/f2.txt",
+        tmp_root + "/subB/f3.txt",
+        tmp_root + "/root.sn"
+    ]
+    list<str> fvals = ["alpha", "beta", "gamma", "delta", "snlang"]
+    list<bool> wok = write_files_parallel(fpaths, fvals)
+    assert_eq_int(wok.length(), 5)
+    assert_true(wok[0] and wok[4])
+
+    list<str> rvals = read_files_parallel(fpaths)
+    assert_eq_int(rvals.length(), 5)
+    assert_eq_str(rvals[0], "alpha")
+    assert_eq_str(rvals[2], "gamma")
+    assert_eq_str(rvals[4], "snlang")
+
+    list<str> walked = []
+    error werr = none
+    walked, werr = walk_files_parallel(tmp_root)
+    assert_true(werr == none)
+    assert_eq_int(walked.length(), 5)
+
+    // 5. packages/glob: nursery parallel walk & filter
+    list<str> gmatched = []
+    error gerr = none
+    gmatched, gerr = glob_walk_parallel(tmp_root, "**/*.txt")
+    assert_true(gerr == none)
+    assert_eq_int(gmatched.length(), 4)
+
+    list<str> many_paths = []
+    int pi = 0
+    while (pi < 64) {
+        if (pi % 2 == 0) {
+            many_paths.push("src/mod_" + cast(pi, str) + ".sn")
+        } else {
+            many_paths.push("docs/doc_" + cast(pi, str) + ".md")
+        }
+        pi = pi + 1
+    }
+    list<str> filtered = glob_filter_parallel("src/*.sn", many_paths)
+    assert_eq_int(filtered.length(), 32)
+    assert_eq_str(filtered[0], "src/mod_0.sn")
+    assert_eq_str(filtered[31], "src/mod_62.sn")
+
+    // 6. packages/uuid: nursery batch v4 & v5
+    list<str> u4s = uuid_v4_batch(32)
+    assert_eq_int(u4s.length(), 32)
+    assert_true(uuid_is_valid(u4s[0]))
+    assert_true(uuid_is_valid(u4s[31]))
+    assert_eq_int(uuid_version(u4s[0]), 4)
+
+    str ns_dns = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+    list<str> u5s = uuid_v5_batch(ns_dns, msgs)
+    assert_eq_int(u5s.length(), 24)
+    assert_eq_str(u5s[0], uuid_v5(ns_dns, "payload-0"))
+    assert_eq_str(u5s[23], uuid_v5(ns_dns, "payload-23"))
+
+    // 7. packages/toml: nursery batch parse
+    list<str> toml_srcs = []
+    int ti = 0
+    while (ti < 12) {
+        toml_srcs.push("[pkg]\nname = \"p" + cast(ti, str) + "\"\ncount = " + cast(ti * 10, str) + "\n")
+        ti = ti + 1
+    }
+    list<TomlDoc> tdocs = toml_parse_batch(toml_srcs)
+    assert_eq_int(tdocs.length(), 12)
+    assert_eq_str(tdocs[0].get_str("pkg.name", ""), "p0")
+    assert_eq_int(tdocs[11].get_int("pkg.count", -1), 110)
+
+    // 8. packages/dotenv: nursery batch parse
+    list<str> env_srcs = []
+    int ei = 0
+    while (ei < 12) {
+        env_srcs.push("APP_ID=" + cast(ei, str) + "\nMODE=prod\n")
+        ei = ei + 1
+    }
+    list<DotEnv> edocs = parse_dotenv_batch(env_srcs)
+    assert_eq_int(edocs.length(), 12)
+    assert_eq_str(edocs[0].get("APP_ID", ""), "0")
+    assert_eq_str(edocs[11].get("APP_ID", ""), "11")
+    assert_eq_str(edocs[11].get("MODE", ""), "prod")
+}

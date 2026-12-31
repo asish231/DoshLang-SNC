@@ -1038,3 +1038,417 @@ fn disjoint_set(int n) -> DisjointSet {
     new DisjointSet ds(n)
     return ds
 }
+
+// =========================================================================
+// SNlang-Native Parallel Algorithms (`wave` + `wave_stream` + `nursery`)
+// and Compile-Time Verified Contracts (`requires` / `ensures`)
+// =========================================================================
+
+// Parallel sum using deterministic multi-tile `wave` + `wave_stream` reduction.
+fn par_sum_ints_tiles(list<int> xs, int ntiles) -> int {
+    int n = xs.length()
+    if (n == 0) { return 0 }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) { return sum_ints(xs) }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int acc = 0
+        int i = lo
+        while (i < hi) {
+            acc = acc + xs[i]
+            i = i + 1
+        }
+        wave_emit(st, tid, 0, acc, 0)
+    }
+    list<int> partials = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    int total = 0
+    int j = 0
+    while (j < partials.length()) {
+        total = total + partials[j]
+        j = j + 1
+    }
+    return total
+}
+
+fn par_sum_ints(list<int> xs) -> int {
+    if (xs.length() < 2048) {
+        return sum_ints(xs)
+    }
+    return par_sum_ints_tiles(xs, 8)
+}
+
+// Parallel minimum using deterministic multi-tile `wave` + `wave_stream`.
+fn par_min_int_tiles(list<int> xs, int fallback, int ntiles) -> int {
+    int n = xs.length()
+    if (n == 0) { return fallback }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) { return min_int(xs, fallback) }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        if (lo < hi) {
+            int best = xs[lo]
+            int i = lo + 1
+            while (i < hi) {
+                int v = xs[i]
+                if (v < best) { best = v }
+                i = i + 1
+            }
+            wave_emit(st, tid, 0, best, 1)
+        }
+    }
+    list<int> partials = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    if (partials.length() == 0) { return fallback }
+    return min_int(partials, fallback)
+}
+
+fn par_min_int(list<int> xs, int fallback) -> int {
+    if (xs.length() < 2048) {
+        return min_int(xs, fallback)
+    }
+    return par_min_int_tiles(xs, fallback, 8)
+}
+
+// Parallel maximum using deterministic multi-tile `wave` + `wave_stream`.
+fn par_max_int_tiles(list<int> xs, int fallback, int ntiles) -> int {
+    int n = xs.length()
+    if (n == 0) { return fallback }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) { return max_int(xs, fallback) }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        if (lo < hi) {
+            int best = xs[lo]
+            int i = lo + 1
+            while (i < hi) {
+                int v = xs[i]
+                if (v > best) { best = v }
+                i = i + 1
+            }
+            wave_emit(st, tid, 0, best, 1)
+        }
+    }
+    list<int> partials = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    if (partials.length() == 0) { return fallback }
+    return max_int(partials, fallback)
+}
+
+fn par_max_int(list<int> xs, int fallback) -> int {
+    if (xs.length() < 2048) {
+        return max_int(xs, fallback)
+    }
+    return par_max_int_tiles(xs, fallback, 8)
+}
+
+// Parallel count of occurrences of `target`.
+fn par_count_int_tiles(list<int> xs, int target, int ntiles) -> int {
+    int n = xs.length()
+    if (n == 0) { return 0 }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) { return count_int(xs, target) }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int c = 0
+        int i = lo
+        while (i < hi) {
+            if (xs[i] == target) { c = c + 1 }
+            i = i + 1
+        }
+        wave_emit(st, tid, 0, c, 0)
+    }
+    list<int> partials = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    int total = 0
+    int j = 0
+    while (j < partials.length()) {
+        total = total + partials[j]
+        j = j + 1
+    }
+    return total
+}
+
+fn par_count_int(list<int> xs, int target) -> int {
+    if (xs.length() < 2048) {
+        return count_int(xs, target)
+    }
+    return par_count_int_tiles(xs, target, 8)
+}
+
+// Parallel count of elements strictly greater than `threshold`.
+fn par_count_gt_int_tiles(list<int> xs, int threshold, int ntiles) -> int {
+    int n = xs.length()
+    if (n == 0) { return 0 }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) {
+        int c = 0
+        int i = 0
+        while (i < n) {
+            if (xs[i] > threshold) { c = c + 1 }
+            i = i + 1
+        }
+        return c
+    }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int c = 0
+        int i = lo
+        while (i < hi) {
+            if (xs[i] > threshold) { c = c + 1 }
+            i = i + 1
+        }
+        wave_emit(st, tid, 0, c, 0)
+    }
+    list<int> partials = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    int total = 0
+    int j = 0
+    while (j < partials.length()) {
+        total = total + partials[j]
+        j = j + 1
+    }
+    return total
+}
+
+fn par_count_gt_int(list<int> xs, int threshold) -> int {
+    if (xs.length() < 2048) {
+        return par_count_gt_int_tiles(xs, threshold, 1)
+    }
+    return par_count_gt_int_tiles(xs, threshold, 8)
+}
+
+// Parallel integer dot product using multi-tile `wave` + `wave_stream`.
+fn par_dot_ints_tiles(list<int> a, list<int> b, int ntiles) -> int {
+    int n = a.length()
+    if (b.length() < n) { n = b.length() }
+    if (n == 0) { return 0 }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) {
+        int acc = 0
+        int i = 0
+        while (i < n) {
+            acc = acc + a[i] * b[i]
+            i = i + 1
+        }
+        return acc
+    }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int acc = 0
+        int i = lo
+        while (i < hi) {
+            acc = acc + a[i] * b[i]
+            i = i + 1
+        }
+        wave_emit(st, tid, 0, acc, 0)
+    }
+    list<int> partials = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    int total = 0
+    int j = 0
+    while (j < partials.length()) {
+        total = total + partials[j]
+        j = j + 1
+    }
+    return total
+}
+
+fn par_dot_ints(list<int> a, list<int> b) -> int {
+    int n = a.length()
+    if (b.length() < n) { n = b.length() }
+    if (n < 2048) {
+        return par_dot_ints_tiles(a, b, 1)
+    }
+    return par_dot_ints_tiles(a, b, 8)
+}
+
+// Parallel deterministic affine map: out[i] = xs[i] * mul + add.
+// `wave_stream_drain_a` merges tiles in canonical (tid, seq) order.
+fn par_map_affine_ints_tiles(list<int> xs, int mul, int add, int ntiles) -> list<int> {
+    int n = xs.length()
+    if (n == 0) { return [] }
+    int t = ntiles
+    if (t < 1) { t = 1 }
+    if (t > n) { t = n }
+    if (t == 1) {
+        list<int> out = []
+        int i = 0
+        while (i < n) {
+            out.push(xs[i] * mul + add)
+            i = i + 1
+        }
+        return out
+    }
+
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int i = lo
+        int seq = 0
+        while (i < hi) {
+            wave_emit(st, tid, seq, xs[i] * mul + add, 0)
+            i = i + 1
+            seq = seq + 1
+        }
+    }
+    list<int> out = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    return out
+}
+
+fn par_map_affine_ints(list<int> xs, int mul, int add) -> list<int> {
+    if (xs.length() < 2048) {
+        return par_map_affine_ints_tiles(xs, mul, add, 1)
+    }
+    return par_map_affine_ints_tiles(xs, mul, add, 8)
+}
+
+// Merge two sorted integer lists deterministically.
+fn _merge_sorted_ints(list<int> a, list<int> b) -> list<int> {
+    int na = a.length()
+    int nb = b.length()
+    list<int> out = []
+    int i = 0
+    int j = 0
+    while (i < na and j < nb) {
+        if (a[i] <= b[j]) {
+            out.push(a[i])
+            i = i + 1
+        } else {
+            out.push(b[j])
+            j = j + 1
+        }
+    }
+    while (i < na) {
+        out.push(a[i])
+        i = i + 1
+    }
+    while (j < nb) {
+        out.push(b[j])
+        j = j + 1
+    }
+    return out
+}
+
+// Parallel sort using structured concurrency `nursery { spawn { ... } }`
+// to sort disjoint chunks concurrently on SNlang's work-stealing pool,
+// then merging deterministically.
+fn par_sort_ints_workers(list<int> xs, int workers) -> list<int> {
+    int n = xs.length()
+    if (n <= 1) { return sort_ints(xs) }
+    int w = workers
+    if (w < 1) { w = 1 }
+    if (w > n) { w = n }
+    if (w == 1) { return sort_ints(xs) }
+
+    list<list<int>> chunks = []
+    int ci = 0
+    while (ci < w) {
+        chunks.push([])
+        ci = ci + 1
+    }
+
+    lock mu
+    nursery {
+        int tid = 0
+        while (tid < w) {
+            int idx = tid
+            int lo = (idx * n) / w
+            int hi = ((idx + 1) * n) / w
+            spawn {
+                list<int> sub = slice_ints(xs, lo, hi)
+                list<int> sorted = sort_ints(sub)
+                lock(mu) {
+                    chunks[idx] = sorted
+                }
+            }
+            tid = tid + 1
+        }
+    }
+
+    // Pairwise balanced merge of sorted chunks
+    while (chunks.length() > 1) {
+        list<list<int>> next_level = []
+        int k = 0
+        while (k < chunks.length()) {
+            if (k + 1 < chunks.length()) {
+                next_level.push(_merge_sorted_ints(chunks[k], chunks[k + 1]))
+            } else {
+                next_level.push(chunks[k])
+            }
+            k = k + 2
+        }
+        chunks = next_level
+    }
+    return chunks[0]
+}
+
+fn par_sort_ints(list<int> xs) -> list<int> {
+    if (xs.length() < 4096) {
+        return sort_ints(xs)
+    }
+    return par_sort_ints_workers(xs, 4)
+}
+
+// =========================================================================
+// Compile-Time Verified Contracted Primitives (`requires` / `ensures`)
+// =========================================================================
+
+@pure
+fn at_checked(list<int> xs, int i) -> int requires(0 <= i < xs.length()) {
+    return xs[i]
+}
+
+@pure
+fn clamp_checked(int x, int lo, int hi) -> int requires(lo <= hi) {
+    int out = x
+    if (out < lo) {
+        out = lo
+    } else if (out > hi) {
+        out = hi
+    }
+    return out
+}
+
+@pure
+fn slice_checked(list<int> xs, int lo, int hi) -> list<int> requires(0 <= lo <= hi and hi <= xs.length()) {
+    list<int> out = []
+    int i = lo
+    while (i < hi) {
+        out.push(xs[i])
+        i = i + 1
+    }
+    return out
+}

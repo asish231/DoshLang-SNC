@@ -211,3 +211,92 @@ fn glob_files(str root_dir, str pattern) -> (list<str>, error) {
     }
     return (out, none)
 }
+
+// =========================================================================
+// SNlang-Native Parallel Glob Filtering & Walk (`nursery` work-stealing pool)
+// =========================================================================
+
+// Filter a list of paths against `pattern` concurrently via chunked `nursery`.
+// Preserves exact input order.
+fn glob_filter_parallel(str pattern, list<str> paths) -> list<str> {
+    int n = paths.length()
+    if (n == 0) { return [] }
+    if (n < 32) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            if (glob_match(pattern, paths[i])) {
+                seq.push(paths[i])
+            }
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    if (glob_match(pattern, paths[i])) {
+                        local.push(paths[i])
+                    }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Parallel filesystem walk + parallel glob match using `std.file.walk_files_parallel`
+// and `glob_filter_parallel`.
+fn glob_walk_parallel(str root_dir, str pattern) -> (list<str>, error) {
+    list<str> walked = []
+    error err = none
+    walked, err = walk_files_parallel(root_dir)
+    if (err != none) {
+        list<str> empty = []
+        return (empty, err)
+    }
+    str norm_root = normalize_root(root_dir)
+    list<str> rels = []
+    int i = 0
+    int n = walked.length()
+    while (i < n) {
+        rels.push(relative_to_root(norm_root, walked[i]))
+        i = i + 1
+    }
+    return (glob_filter_parallel(pattern, rels), none)
+}

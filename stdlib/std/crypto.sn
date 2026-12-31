@@ -197,3 +197,271 @@ fn pbkdf2_hmac_sha256(str password, str salt, int iterations, int dk_len) -> ptr
 fn pbkdf2_hmac_sha256_hex(str password, str salt, int iterations, int dk_len) -> str {
     return digest_to_hex(pbkdf2_hmac_sha256(password, salt, iterations, dk_len))
 }
+
+// =========================================================================
+// SNlang-Native Parallel Batch Crypto (`nursery` work-stealing pool)
+// and Zero-GC Elastic Lane Scratchpad (`region`)
+// =========================================================================
+
+// Parallel batch SHA-256 hex digest using chunked `nursery { spawn { ... } }`.
+// Preserves exact input order with zero per-item lock contention.
+fn sha256_batch_hex(list<str> inputs) -> list<str> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(sha256_hex(inputs[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(sha256_hex(inputs[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Parallel batch SHA-512 hex digest using chunked `nursery { spawn { ... } }`.
+fn sha512_batch_hex(list<str> inputs) -> list<str> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(sha512_hex(inputs[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(sha512_hex(inputs[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Parallel batch HMAC-SHA256 hex digest using chunked `nursery { spawn { ... } }`.
+fn hmac_sha256_batch_hex(str key, list<str> inputs) -> list<str> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(hmac_sha256_hex(key, inputs[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(hmac_sha256_hex(key, inputs[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Parallel batch CRC32 checksums using chunked `nursery { spawn { ... } }`.
+fn crc32_batch(list<str> inputs) -> list<int> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<int> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(crc32(inputs[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<int>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<int> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(crc32(inputs[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<int> out = []
+    int b = 0
+    while (b < workers) {
+        list<int> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Constant-time byte comparison using a zero-GC `region` Elastic Lane scratchpad.
+// The scratch accumulator is automatically rewound in O(1) on region exit.
+fn eq_region(str a, str b) -> bool {
+    ptr ba = bytearray_new(a.length())
+    bytearray_append_str(ba, a)
+    ptr bb = bytearray_new(b.length())
+    bytearray_append_str(bb, b)
+    int na = bytearray_len(ba)
+    int nb = bytearray_len(bb)
+    int diff = na ^ nb
+    int lim = na
+    if (nb < lim) { lim = nb }
+    region {
+        ptr acc = lane_alloc(0, 8)
+        ptr_store(acc, 0, diff)
+        int i = 0
+        while (i < lim) {
+            int cur = ptr_load(acc, 0)
+            ptr_store(acc, 0, cur | (bytearray_get(ba, i) ^ bytearray_get(bb, i)))
+            i = i + 1
+        }
+        diff = ptr_load(acc, 0)
+    }
+    return diff == 0
+}

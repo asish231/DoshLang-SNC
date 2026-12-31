@@ -430,3 +430,73 @@ fn encode_dotenv(DotEnv env) -> str {
     }
     return sb_to_str(sb)
 }
+
+// =========================================================================
+// SNlang-Native Parallel Batch Dotenv Parsing (`nursery` work-stealing pool)
+// =========================================================================
+
+// Parse multiple `.env` payloads concurrently via chunked `nursery`.
+// Preserves exact input order.
+fn parse_dotenv_batch(list<str> sources) -> list<DotEnv> {
+    int n = sources.length()
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<DotEnv> seq = []
+        int i = 0
+        while (i < n) {
+            DotEnv env = new_dotenv()
+            error err = none
+            env, err = parse_dotenv(sources[i])
+            seq.push(env)
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<DotEnv>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<DotEnv> local = []
+                int i = lo
+                while (i < hi) {
+                    DotEnv env = new_dotenv()
+                    error err = none
+                    env, err = parse_dotenv(sources[i])
+                    local.push(env)
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<DotEnv> out = []
+    int b = 0
+    while (b < workers) {
+        list<DotEnv> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

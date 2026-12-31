@@ -631,3 +631,39 @@ fn atanh(float x) -> float {
     if (x <= -1.0 or x >= 1.0) { return 0.0 }
     return 0.5 * ln((1.0 + x) / (1.0 - x))
 }
+
+// =========================================================================
+// SNlang-Native Compile-Time Verified Contracted Math (`requires`/`ensures`)
+// =========================================================================
+
+@pure
+fn mod_pow_checked(int base, int exp, int m) -> int requires(exp >= 0 and m > 0) {
+    return mod_pow(base, exp, m)
+}
+
+@pure
+fn isqrt_checked(int n) -> int requires(n >= 0) {
+    return isqrt(n)
+}
+
+@pure
+fn factorial_checked(int n) -> int requires(0 <= n <= 20) {
+    return factorial(n)
+}
+
+@pure
+fn binomial_checked(int n, int k) -> int requires(0 <= k <= n) {
+    return binomial(n, k)
+}
+
+@pure
+fn rem_checked(int a, int m) -> int requires(m > 0) ensures(result < m) {
+    return a % m
+}
+
+@pure
+fn clamp_int_checked(int x, int lo, int hi) -> int requires(lo <= hi) {
+    if (x < lo) { return lo }
+    if (x > hi) { return hi }
+    return x
+}

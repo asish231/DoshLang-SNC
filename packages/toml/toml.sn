@@ -682,3 +682,73 @@ fn encode_toml(TomlDoc doc) -> str {
 
     return sb_to_str(sb)
 }
+
+// =========================================================================
+// SNlang-Native Parallel Batch TOML Parsing (`nursery` work-stealing pool)
+// =========================================================================
+
+// Parse multiple TOML documents concurrently via chunked `nursery`.
+// Preserves exact input order.
+fn toml_parse_batch(list<str> sources) -> list<TomlDoc> {
+    int n = sources.length()
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<TomlDoc> seq = []
+        int i = 0
+        while (i < n) {
+            new TomlDoc doc()
+            error err = none
+            doc, err = parse_toml(sources[i])
+            seq.push(doc)
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<TomlDoc>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<TomlDoc> local = []
+                int i = lo
+                while (i < hi) {
+                    new TomlDoc pdoc()
+                    error perr = none
+                    pdoc, perr = parse_toml(sources[i])
+                    local.push(pdoc)
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<TomlDoc> out = []
+    int b = 0
+    while (b < workers) {
+        list<TomlDoc> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

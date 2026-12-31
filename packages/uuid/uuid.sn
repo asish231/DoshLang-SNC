@@ -172,3 +172,124 @@ fn uuid_normalize(str s) -> (str, error) {
     }
     return (sb_to_str(sb), none)
 }
+
+// =========================================================================
+// SNlang-Native Parallel Batch UUID Generation (`nursery` work-stealing pool)
+// =========================================================================
+
+// Generate `n` random UUIDv4 strings concurrently via chunked `nursery`.
+fn uuid_v4_batch(int n) -> list<str> {
+    if (n <= 0) { return [] }
+    if (n < 16) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(uuid_v4())
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(uuid_v4())
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Generate deterministic UUIDv5 strings for a batch of names concurrently.
+fn uuid_v5_batch(str ns_uuid, list<str> names) -> list<str> {
+    int n = names.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(uuid_v5(ns_uuid, names[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(uuid_v5(ns_uuid, names[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
