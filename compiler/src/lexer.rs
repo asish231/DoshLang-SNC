@@ -328,6 +328,33 @@ impl<'a> Lexer<'a> {
             tok.scale = scale;
             return Ok(tok);
         }
+        // Scientific notation with integer mantissa: e.g. 1e6, 1e-4, 2E+3
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
+            let mut p = self.pos + 1;
+            if p < self.bytes.len() && (self.bytes[p] == b'+' || self.bytes[p] == b'-') {
+                p += 1;
+            }
+            if p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
+                while p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+                let text = &self.src[start..p];
+                let val: f64 = text
+                    .parse()
+                    .map_err(|_| self.err(start, "float literal out of range"))?;
+                self.pos = p;
+                if self.pos < self.bytes.len()
+                    && (self.bytes[self.pos] == b'f' || self.bytes[self.pos] == b'F')
+                {
+                    self.pos += 1;
+                }
+                let mut tok = self.mk(TokenKind::FloatLit, start, self.pos, text);
+                tok.float_val = val;
+                return Ok(tok);
+            }
+        }
         let text = &self.src[start..self.pos];
         let val: i64 = text
             .parse()

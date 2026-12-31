@@ -1207,6 +1207,7 @@ fn ll_field_ty(t: &Type) -> (&'static str, bool) {
         Type::U8 | Type::Byte | Type::Bool | Type::I8 => ("i8", matches!(t, Type::I8)),
         Type::U16 | Type::I16 => ("i16", matches!(t, Type::I16)),
         Type::U32 | Type::I32 => ("i32", matches!(t, Type::I32)),
+        _ if llty(t) == "ptr" => ("ptr", false),
         _ => ("i64", false),
     }
 }

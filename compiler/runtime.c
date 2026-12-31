@@ -579,7 +579,13 @@ typedef struct SnPool {
 /*  scan never races with a mutator.                                       */
 /* --------------------------------------------------------------------- */
 
-typedef struct Clos Clos; /* defined with the closure runtime below */
+typedef struct Clos {
+    int64_t rc;
+    int64_t kind;
+    void *fn;
+    void *env;
+    int64_t env_slots;
+} Clos;
 
 /* Every GC-managed allocation, as {ptr, size, marked}. */
 typedef struct GcObj {
@@ -807,7 +813,12 @@ static void gc_mark(void *p) {
     }
     case KIND_CLOS: {
         Clos *c = (Clos *)p;
-        /* fn and env are raw code/raw env, not traced. */
+        if (c->env && c->env_slots > 0) {
+            int64_t *slots = (int64_t *)c->env;
+            for (int64_t i = 0; i < c->env_slots; i++) {
+                gc_mark((void *)(intptr_t)slots[i]);
+            }
+        }
         break;
     }
     case KIND_BYTEARRAY:
@@ -8372,21 +8383,19 @@ void sn_rt_shutdown(int64_t exit_code) {
     cov_dump();
 }
 
-typedef struct Clos {
-    int64_t rc;
-    int64_t kind;
-    void *fn;
-    void *env;
-} Clos;
-
-void *sn_clos_new(void *fn, void *env) {
+void *sn_clos_new_env(void *fn, void *env, int64_t env_slots) {
     Clos *c = (Clos *)xmalloc(sizeof(Clos));
     c->rc = 1;
     c->kind = KIND_CLOS;
     gc_track(c, (int64_t)sizeof(Clos));
     c->fn = fn;
     c->env = env;
+    c->env_slots = env_slots;
     return c;
+}
+
+void *sn_clos_new(void *fn, void *env) {
+    return sn_clos_new_env(fn, env, 0);
 }
 
 void *sn_clos_fn(void *p) { return p ? ((Clos *)p)->fn : NULL; }

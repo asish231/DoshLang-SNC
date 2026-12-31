@@ -473,6 +473,10 @@ impl Cx<'_> {
                                                 let v = self.t();
                                                 self.line(&format!("{v} = load double, ptr {fp}"));
                                                 v
+                                            } else if ft == "ptr" {
+                                                let v = self.t();
+                                                self.line(&format!("{v} = load ptr, ptr {fp}"));
+                                                v
                                             } else {
                                                 let raw = self.t();
                                                 self.line(&format!("{raw} = load {ft}, ptr {fp}"));
@@ -490,6 +494,8 @@ impl Cx<'_> {
                                             self.line(&format!("store i64 {src}, ptr {fp}"));
                                         } else if ft == "double" {
                                             self.line(&format!("store double {src}, ptr {fp}"));
+                                        } else if ft == "ptr" {
+                                            self.line(&format!("store ptr {src}, ptr {fp}"));
                                         } else {
                                             let tr = self.t();
                                             self.line(&format!("{tr} = trunc i64 {src} to {ft}"));

@@ -209,77 +209,136 @@ fn is_impure_builtin(name: &str) -> bool {
     crate::caps::builtin_is_unpure_io(name) || name.starts_with("sys_")
 }
 
-fn collect_callees_expr(e: &Expr, out: &mut Vec<String>) {
+#[derive(Default)]
+struct CalleeInfo {
+    calls: Vec<String>,
+    value_refs: Vec<String>,
+    indirect_calls: Vec<String>,
+}
+
+fn collect_fn_locals(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Decl { names, .. } => {
+                for n in names {
+                    out.insert(n.clone());
+                }
+            }
+            Stmt::If { then_body, else_ifs, else_body, .. } => {
+                collect_fn_locals(then_body, out);
+                for (_, b) in else_ifs {
+                    collect_fn_locals(b, out);
+                }
+                if let Some(eb) = else_body {
+                    collect_fn_locals(eb, out);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::Region { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::ErrDefer { body, .. } => collect_fn_locals(body, out),
+            Stmt::ForCount { init, body, .. } => {
+                collect_fn_locals(std::slice::from_ref(init), out);
+                collect_fn_locals(body, out);
+            }
+            Stmt::Match { arms, default, .. } => {
+                for (_, b) in arms {
+                    collect_fn_locals(b, out);
+                }
+                if let Some(d) = default {
+                    collect_fn_locals(d, out);
+                }
+            }
+            Stmt::Guard { else_body, .. } => collect_fn_locals(else_body, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_callees_expr(e: &Expr, locals: &HashSet<String>, out: &mut CalleeInfo) {
     match &e.kind {
+        ExprKind::Ident(n) => {
+            if !locals.contains(n) {
+                out.value_refs.push(n.clone());
+            }
+        }
         ExprKind::Call { callee, args, .. } => {
             match &callee.kind {
-                ExprKind::Ident(n) => out.push(n.clone()),
+                ExprKind::Ident(n) => {
+                    if locals.contains(n) {
+                        out.indirect_calls.push(n.clone());
+                    } else {
+                        out.calls.push(n.clone());
+                    }
+                }
                 ExprKind::Member { base, name } => {
-                    out.push(name.clone());
-                    collect_callees_expr(base, out);
+                    out.calls.push(name.clone());
+                    collect_callees_expr(base, locals, out);
                 }
                 _ => {
-                    collect_callees_expr(callee, out);
+                    out.indirect_calls.push("<indirect>".to_string());
+                    collect_callees_expr(callee, locals, out);
                 }
             }
             for a in args {
                 match a {
                     Arg::Pos(x) | Arg::Inout(x) | Arg::Named { value: x, .. } => {
-                        collect_callees_expr(x, out)
+                        collect_callees_expr(x, locals, out)
                     }
                 }
             }
         }
         ExprKind::Binary { lhs, rhs, .. } => {
-            collect_callees_expr(lhs, out);
-            collect_callees_expr(rhs, out);
+            collect_callees_expr(lhs, locals, out);
+            collect_callees_expr(rhs, locals, out);
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Await(expr)
         | ExprKind::Try(expr)
         | ExprKind::OptionalChain(expr)
-        | ExprKind::ForceUnwrap(expr) => collect_callees_expr(expr, out),
+        | ExprKind::ForceUnwrap(expr) => collect_callees_expr(expr, locals, out),
         ExprKind::Index { base, index } => {
-            collect_callees_expr(base, out);
-            collect_callees_expr(index, out);
+            collect_callees_expr(base, locals, out);
+            collect_callees_expr(index, locals, out);
         }
-        ExprKind::Member { base, .. } => collect_callees_expr(base, out),
+        ExprKind::Member { base, .. } => collect_callees_expr(base, locals, out),
         ExprKind::List(xs) | ExprKind::Tuple(xs) => {
             for x in xs {
-                collect_callees_expr(x, out);
+                collect_callees_expr(x, locals, out);
             }
         }
         ExprKind::Map(ps) => {
             for (k, v) in ps {
-                collect_callees_expr(k, out);
-                collect_callees_expr(v, out);
+                collect_callees_expr(k, locals, out);
+                collect_callees_expr(v, locals, out);
             }
         }
         ExprKind::Interpolate { parts } => {
             for p in parts {
                 if let crate::ast::InterpPart::Expr(ex) = p {
-                    collect_callees_expr(ex, out);
+                    collect_callees_expr(ex, locals, out);
                 }
             }
         }
         ExprKind::Lambda { body, .. } => {
             for s in body {
-                collect_callees_stmt(s, out);
+                collect_callees_stmt(s, locals, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_callees_stmt(s: &Stmt, out: &mut Vec<String>) {
+fn collect_callees_stmt(s: &Stmt, locals: &HashSet<String>, out: &mut CalleeInfo) {
     match s {
-        Stmt::Decl { value: Some(e), .. } | Stmt::Expr(e) => collect_callees_expr(e, out),
+        Stmt::Decl { value: Some(e), .. } | Stmt::Expr(e) => collect_callees_expr(e, locals, out),
         Stmt::Assign { target, value, .. } => {
-            collect_callees_expr(target, out);
-            collect_callees_expr(value, out);
+            collect_callees_expr(target, locals, out);
+            collect_callees_expr(value, locals, out);
         }
-        Stmt::Return { value: Some(e), .. } => collect_callees_expr(e, out),
+        Stmt::Return { value: Some(e), .. } => collect_callees_expr(e, locals, out),
         Stmt::If {
             cond,
             then_body,
@@ -287,26 +346,26 @@ fn collect_callees_stmt(s: &Stmt, out: &mut Vec<String>) {
             else_body,
             ..
         } => {
-            collect_callees_expr(cond, out);
+            collect_callees_expr(cond, locals, out);
             for st in then_body {
-                collect_callees_stmt(st, out);
+                collect_callees_stmt(st, locals, out);
             }
             for (c, b) in else_ifs {
-                collect_callees_expr(c, out);
+                collect_callees_expr(c, locals, out);
                 for st in b {
-                    collect_callees_stmt(st, out);
+                    collect_callees_stmt(st, locals, out);
                 }
             }
             if let Some(eb) = else_body {
                 for st in eb {
-                    collect_callees_stmt(st, out);
+                    collect_callees_stmt(st, locals, out);
                 }
             }
         }
         Stmt::While { cond, body, .. } => {
-            collect_callees_expr(cond, out);
+            collect_callees_expr(cond, locals, out);
             for st in body {
-                collect_callees_stmt(st, out);
+                collect_callees_stmt(st, locals, out);
             }
         }
         Stmt::ForCount {
@@ -316,17 +375,17 @@ fn collect_callees_stmt(s: &Stmt, out: &mut Vec<String>) {
             body,
             ..
         } => {
-            collect_callees_stmt(init, out);
-            collect_callees_expr(cond, out);
-            collect_callees_stmt(step, out);
+            collect_callees_stmt(init, locals, out);
+            collect_callees_expr(cond, locals, out);
+            collect_callees_stmt(step, locals, out);
             for st in body {
-                collect_callees_stmt(st, out);
+                collect_callees_stmt(st, locals, out);
             }
         }
         Stmt::ForIn { iter, body, .. } => {
-            collect_callees_expr(iter, out);
+            collect_callees_expr(iter, locals, out);
             for st in body {
-                collect_callees_stmt(st, out);
+                collect_callees_stmt(st, locals, out);
             }
         }
         Stmt::Match {
@@ -335,30 +394,30 @@ fn collect_callees_stmt(s: &Stmt, out: &mut Vec<String>) {
             default,
             ..
         } => {
-            collect_callees_expr(expr, out);
+            collect_callees_expr(expr, locals, out);
             for (pat, body) in arms {
-                collect_callees_expr(pat, out);
+                collect_callees_expr(pat, locals, out);
                 for st in body {
-                    collect_callees_stmt(st, out);
+                    collect_callees_stmt(st, locals, out);
                 }
             }
             if let Some(def) = default {
                 for st in def {
-                    collect_callees_stmt(st, out);
+                    collect_callees_stmt(st, locals, out);
                 }
             }
         }
         Stmt::Guard {
             cond, else_body, ..
         } => {
-            collect_callees_expr(cond, out);
+            collect_callees_expr(cond, locals, out);
             for st in else_body {
-                collect_callees_stmt(st, out);
+                collect_callees_stmt(st, locals, out);
             }
         }
         Stmt::Region { body, .. } | Stmt::Defer { body, .. } | Stmt::ErrDefer { body, .. } => {
             for st in body {
-                collect_callees_stmt(st, out);
+                collect_callees_stmt(st, locals, out);
             }
         }
         _ => {}
@@ -381,17 +440,33 @@ fn purity_rejection_reason(
             ));
         }
     }
+    let collect_fn_info = |func: &FnItem| -> CalleeInfo {
+        let mut locals: HashSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
+        collect_fn_locals(&func.body, &mut locals);
+        let mut info = CalleeInfo::default();
+        for st in &func.body {
+            collect_callees_stmt(st, &locals, &mut info);
+        }
+        info
+    };
+
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(f.name.clone());
-    let mut queue: std::collections::VecDeque<(String, Vec<String>)> = std::collections::VecDeque::new();
-    let mut root_callees = Vec::new();
-    for st in &f.body {
-        collect_callees_stmt(st, &mut root_callees);
+    let mut queue: std::collections::VecDeque<(String, Vec<String>, bool)> =
+        std::collections::VecDeque::new();
+    let root_info = collect_fn_info(f);
+    if let Some(ind) = root_info.indirect_calls.first() {
+        return Some(format!(
+            "purity gate: indirect call through '{ind}'"
+        ));
     }
-    for c in root_callees {
-        queue.push_back((c, Vec::new()));
+    for c in root_info.calls {
+        queue.push_back((c, Vec::new(), true));
     }
-    while let Some((c, via)) = queue.pop_front() {
+    for r in root_info.value_refs {
+        queue.push_back((r, Vec::new(), false));
+    }
+    while let Some((c, via, is_call)) = queue.pop_front() {
         let via_note = if via.is_empty() {
             String::new()
         } else {
@@ -402,6 +477,9 @@ fn purity_rejection_reason(
         }
         if impure_externs.contains(&c) {
             return Some(format!("purity gate: calls non-pure extern '{c}'{via_note}"));
+        }
+        if !is_call && !fn_map.contains_key(&c) {
+            continue;
         }
         if !visited.insert(c.clone()) {
             continue;
@@ -418,12 +496,18 @@ fn purity_rejection_reason(
                 }
                 let mut next_via = via.clone();
                 next_via.push(c.clone());
-                let mut sub_callees = Vec::new();
-                for st in &def.body {
-                    collect_callees_stmt(st, &mut sub_callees);
+                let sub_info = collect_fn_info(def);
+                if let Some(ind) = sub_info.indirect_calls.first() {
+                    return Some(format!(
+                        "purity gate: indirect call through '{ind}' (via {})",
+                        next_via.join(" -> ")
+                    ));
                 }
-                for sc in sub_callees {
-                    queue.push_back((sc, next_via.clone()));
+                for sc in sub_info.calls {
+                    queue.push_back((sc, next_via.clone(), true));
+                }
+                for sr in sub_info.value_refs {
+                    queue.push_back((sr, next_via.clone(), false));
                 }
             }
         }
@@ -635,37 +719,79 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
     let src_sha = crate::pkg::sha256_hex(src.as_bytes());
     let prog: Program = Parser::parse_file(0, &src)?;
 
-    let mut impure_externs: HashSet<String> = HashSet::new();
-    for item in &prog.items {
-        if let Item::Extern(x) = item {
-            for ef in &x.funcs {
-                let is_pure = ef
-                    .chronicle
-                    .as_ref()
-                    .and_then(|c| c.grade)
-                    == Some(PurityGrade::Pure);
-                if !is_pure {
-                    impure_externs.insert(ef.name.clone());
+    // Also parse local sibling modules imported via `use` so purity checking sees
+    // impure functions/externs defined in imported modules.
+    let mut sibling_progs: Vec<Program> = Vec::new();
+    if let Some(parent_dir) = input.parent() {
+        let mut seen_paths: HashSet<std::path::PathBuf> = HashSet::new();
+        let mut pending_uses: Vec<Vec<String>> = prog
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Use(u) => Some(u.path.clone()),
+                _ => None,
+            })
+            .collect();
+        while let Some(mod_path) = pending_uses.pop() {
+            if mod_path.is_empty() {
+                continue;
+            }
+            let rel_sn = parent_dir.join(format!("{}.sn", mod_path.join("/")));
+            let rel_mod = parent_dir.join(mod_path.join("/")).join("mod.sn");
+            let candidate = if rel_sn.is_file() {
+                Some(rel_sn)
+            } else if rel_mod.is_file() {
+                Some(rel_mod)
+            } else {
+                None
+            };
+            if let Some(path) = candidate {
+                if seen_paths.insert(path.clone()) {
+                    if let Ok(msrc) = std::fs::read_to_string(&path) {
+                        if let Ok(mprog) = Parser::parse_file(0, &msrc) {
+                            for it in &mprog.items {
+                                if let Item::Use(u) = it {
+                                    pending_uses.push(u.path.clone());
+                                }
+                            }
+                            sibling_progs.push(mprog);
+                        }
+                    }
                 }
             }
         }
     }
 
+    let mut impure_externs: HashSet<String> = HashSet::new();
     let mut fn_map: HashMap<String, Vec<&FnItem>> = HashMap::new();
-    for item in &prog.items {
-        match item {
-            Item::Fn(f) => fn_map.entry(f.name.clone()).or_default().push(f),
-            Item::Blueprint(bp) => {
-                for m in &bp.methods {
-                    fn_map.entry(m.name.clone()).or_default().push(m);
+    for p in std::iter::once(&prog).chain(sibling_progs.iter()) {
+        for item in &p.items {
+            match item {
+                Item::Extern(x) => {
+                    for ef in &x.funcs {
+                        let is_pure = ef
+                            .chronicle
+                            .as_ref()
+                            .and_then(|c| c.grade)
+                            == Some(PurityGrade::Pure);
+                        if !is_pure {
+                            impure_externs.insert(ef.name.clone());
+                        }
+                    }
                 }
-            }
-            Item::Extension(ext) => {
-                for m in &ext.methods {
-                    fn_map.entry(m.name.clone()).or_default().push(m);
+                Item::Fn(f) => fn_map.entry(f.name.clone()).or_default().push(f),
+                Item::Blueprint(bp) => {
+                    for m in &bp.methods {
+                        fn_map.entry(m.name.clone()).or_default().push(m);
+                    }
                 }
+                Item::Extension(ext) => {
+                    for m in &ext.methods {
+                        fn_map.entry(m.name.clone()).or_default().push(m);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -809,6 +935,35 @@ fn run_forked_harness(
     }
 
     // Keep sibling imports working if input lives in a directory with local modules
+    fn copy_sibling_sn(src_dir: &Path, dst_dir: &Path, skip_name: Option<&std::ffi::OsStr>, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(src_dir) else { return };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if depth == 0 && skip_name == Some(name.as_os_str()) {
+                continue;
+            }
+            if let Some(s) = name.to_str() {
+                if s.starts_with('.') || s == "target" || s == "node_modules" {
+                    continue;
+                }
+            }
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("sn") {
+                let _ = std::fs::copy(&p, dst_dir.join(&name));
+            } else if p.is_dir() {
+                let sub_dst = dst_dir.join(&name);
+                if std::fs::create_dir_all(&sub_dst).is_ok() {
+                    copy_sibling_sn(&p, &sub_dst, None, depth + 1);
+                }
+            }
+        }
+    }
+    if let Some(parent_dir) = orig_input.parent() {
+        copy_sibling_sn(parent_dir, tmp_dir, orig_input.file_name(), 0);
+    }
     let sn_path = tmp_dir.join(
         orig_input
             .file_name()

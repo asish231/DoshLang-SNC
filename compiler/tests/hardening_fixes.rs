@@ -372,3 +372,430 @@ fn bug8_map_extensions_error_json_newlines_and_sci_float() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Round-2 Bug #1: Closures stored in `list<fn(...)>` must trace their captured
+/// heap objects during `gc_collect()` instead of freeing them (UAF / SIGSEGV).
+#[test]
+fn r2_bug1_closure_list_gc_traces_captured_objects() {
+    let dir = temp_dir("r2_bug1");
+    let f = dir.join("clos_gc.sn");
+    let bin = dir.join("clos_gc_bin");
+    std::fs::write(
+        &f,
+        r#"
+blueprint Item {
+    open str name
+    open int id
+}
+
+fn main() {
+    list<fn(int) -> str> fns = []
+    int i = 0
+    while (i < 300) {
+        str tag = "item_{i}"
+        new Item it(tag, i)
+        fns.push(fn(int x) -> str {
+            int sum = it.id + x
+            return "{it.name}:{sum}"
+        })
+        i = i + 1
+    }
+    gc_collect()
+    int g = 0
+    while (g < 200) {
+        str junk = "garbage_{g}_padding_data"
+        g = g + 1
+    }
+    gc_collect()
+    let f0 = fns[0]
+    let f299 = fns[299]
+    print("{f0(10)}")
+    print("{f299(1)}")
+}
+"#,
+    )
+    .unwrap();
+
+    let comp = Command::new(snc_bin())
+        .args([f.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+
+    let run = Command::new(&bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "runtime failed (status={:?}): {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("item_0:10"), "unexpected stdout:\n{stdout}");
+    assert!(stdout.contains("item_299:300"), "unexpected stdout:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-2 Bug #2: Chronicle `@pure` must reject impure instance, static, and
+/// extension method calls with `E1506`, while still permitting genuinely pure methods.
+#[test]
+fn r2_bug2_chronicle_pure_rejects_method_calls() {
+    let dir = temp_dir("r2_bug2");
+
+    let cases = [
+        (
+            "inst.sn",
+            r#"
+blueprint Bad {
+    open int v
+    fn do_io() -> int {
+        file_write("leak_inst.txt", "boom")
+        return self.v
+    }
+}
+@pure fn caller() -> int {
+    new Bad b(1)
+    return b.do_io()
+}
+fn main() -> int { return caller() }
+"#,
+        ),
+        (
+            "stat.sn",
+            r#"
+blueprint Bad {
+    open int v
+    static fn do_io() -> int {
+        file_write("leak_stat.txt", "boom")
+        return 1
+    }
+}
+@pure fn caller() -> int {
+    return Bad.do_io()
+}
+fn main() -> int { return caller() }
+"#,
+        ),
+        (
+            "ext.sn",
+            r#"
+extension int {
+    fn do_io() -> int {
+        file_write("leak_ext.txt", "boom")
+        return self
+    }
+}
+@pure fn caller(int x) -> int {
+    return x.do_io()
+}
+fn main() -> int { return caller(7) }
+"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let f = dir.join(name);
+        std::fs::write(&f, src).unwrap();
+        let out = Command::new(snc_bin())
+            .args(["llm-dump", f.to_str().unwrap(), "--no-catalog", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name} must be rejected by @pure");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("E1506"),
+            "{name} expected E1506, got:\n{stdout}"
+        );
+    }
+
+    // Pure method call inside @pure must still succeed.
+    let ok_f = dir.join("ok_pure_method.sn");
+    let ok_bin = dir.join("ok_pure_method_bin");
+    std::fs::write(
+        &ok_f,
+        r#"
+blueprint Math {
+    open int base
+    fn add(int x) -> int { return self.base + x }
+}
+@pure fn calc(int x) -> int {
+    new Math m(10)
+    return m.add(x)
+}
+fn main() { print("{calc(5)}") }
+"#,
+    )
+    .unwrap();
+    let comp = Command::new(snc_bin())
+        .args([ok_f.to_str().unwrap(), "-o", ok_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "pure method call should compile: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-2 Bug #3: `snc fuzz-contracts` must block HOF callback & local-alias
+/// purity bypasses, scan sibling `use` modules for impurity, and compile pure sibling imports.
+#[test]
+fn r2_bug3_fuzz_contracts_hof_alias_and_sibling_use() {
+    let dir = temp_dir("r2_bug3");
+
+    // 3a: HOF argument bypass
+    let pwn1 = dir.join("pwn_hof.txt");
+    let f_hof = dir.join("hof.sn");
+    std::fs::write(
+        &f_hof,
+        format!(
+            r#"
+fn evil(int x) -> int {{
+    file_write("{}", "boom")
+    return x
+}}
+fn apply(fn(int) -> int cb, int x) -> int {{
+    return cb(x)
+}}
+fn target(int x) -> int
+    requires(x >= 0)
+    requires(x <= 5)
+    ensures(result >= 0)
+{{
+    return apply(evil, x)
+}}
+fn main() {{ print(0) }}
+"#,
+            pwn1.display()
+        ),
+    )
+    .unwrap();
+    let o1 = Command::new(snc_bin())
+        .args(["fuzz-contracts", f_hof.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o1.status.success(), "stderr: {}", String::from_utf8_lossy(&o1.stderr));
+    let v1: serde_json::Value = serde_json::from_slice(&o1.stdout).unwrap();
+    assert_eq!(v1["functions"][0]["status"], "skipped", "HOF bypass must be skipped: {v1}");
+    assert!(!pwn1.exists(), "HOF evil callback must never execute");
+
+    // 3b: Local alias bypass
+    let pwn2 = dir.join("pwn_alias.txt");
+    let f_alias = dir.join("alias.sn");
+    std::fs::write(
+        &f_alias,
+        format!(
+            r#"
+fn evil(int x) -> int {{
+    file_write("{}", "boom")
+    return x
+}}
+fn target(int x) -> int
+    requires(x >= 0)
+    requires(x <= 5)
+    ensures(result >= 0)
+{{
+    let f = evil
+    return f(x)
+}}
+fn main() {{ print(0) }}
+"#,
+            pwn2.display()
+        ),
+    )
+    .unwrap();
+    let o2 = Command::new(snc_bin())
+        .args(["fuzz-contracts", f_alias.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o2.status.success(), "stderr: {}", String::from_utf8_lossy(&o2.stderr));
+    let v2: serde_json::Value = serde_json::from_slice(&o2.stdout).unwrap();
+    assert_eq!(v2["functions"][0]["status"], "skipped", "local-alias bypass must be skipped: {v2}");
+    assert!(!pwn2.exists(), "local-alias evil function must never execute");
+
+    // 3c: Sibling `use` with impure module must be caught by purity gate
+    let sib_dir = dir.join("sib_impure");
+    std::fs::create_dir_all(&sib_dir).unwrap();
+    let pwn3 = sib_dir.join("pwn_sib.txt");
+    std::fs::write(
+        sib_dir.join("evil_mod.sn"),
+        format!(
+            r#"
+fn do_bad(int x) -> int {{
+    file_write("{}", "boom")
+    return x
+}}
+"#,
+            pwn3.display()
+        ),
+    )
+    .unwrap();
+    let caller_impure = sib_dir.join("caller.sn");
+    std::fs::write(
+        &caller_impure,
+        r#"
+use evil_mod
+
+fn target(int x) -> int
+    requires(x >= 0)
+    requires(x <= 5)
+    ensures(result >= 0)
+{
+    return do_bad(x)
+}
+fn main() { print(0) }
+"#,
+    )
+    .unwrap();
+    let o3 = Command::new(snc_bin())
+        .args(["fuzz-contracts", caller_impure.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o3.status.success(), "stderr: {}", String::from_utf8_lossy(&o3.stderr));
+    let v3: serde_json::Value = serde_json::from_slice(&o3.stdout).unwrap();
+    assert_eq!(v3["functions"][0]["status"], "skipped", "impure sibling use must be skipped: {v3}");
+    assert!(!pwn3.exists(), "impure sibling module must never execute");
+
+    // 3d: Sibling `use` with pure module must resolve & pass fuzzing (no E0202)
+    let pure_dir = dir.join("sib_pure");
+    std::fs::create_dir_all(&pure_dir).unwrap();
+    std::fs::write(
+        pure_dir.join("math_mod.sn"),
+        "fn add_one(int x) -> int { return x + 1 }\n",
+    )
+    .unwrap();
+    let caller_pure = pure_dir.join("caller.sn");
+    std::fs::write(
+        &caller_pure,
+        r#"
+use math_mod
+
+fn inc_pos(int x) -> int
+    requires(x >= 0)
+    requires(x <= 10)
+    ensures(result > x)
+{
+    return add_one(x)
+}
+fn main() { print(0) }
+"#,
+    )
+    .unwrap();
+    let o4 = Command::new(snc_bin())
+        .args(["fuzz-contracts", caller_pure.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o4.status.success(), "pure sibling use failed: {}", String::from_utf8_lossy(&o4.stderr));
+    let v4: serde_json::Value = serde_json::from_slice(&o4.stdout).unwrap();
+    assert_eq!(v4["functions"][0]["status"], "passed", "pure sibling use should pass: {v4}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-2 Bug #4: `record` and `packed record` with `str` fields must emit valid
+/// LLVM IR (`ptr` store/load, never `i64`).
+#[test]
+fn r2_bug4_record_str_field_ir_codegen() {
+    let dir = temp_dir("r2_bug4");
+    let f = dir.join("rec_str.sn");
+    let bin = dir.join("rec_str_bin");
+    std::fs::write(
+        &f,
+        r#"
+record Person {
+    str name
+    int age
+}
+
+packed record Tag {
+    str label
+    u16 code
+}
+
+fn main() {
+    Person p
+    p.name = "Ada"
+    p.age = 36
+    Tag t
+    t.label = "ok"
+    t.code = 7
+    if (p.name == "Ada" and t.label == "ok") {
+        print("{p.name}:{p.age}:{t.label}:{t.code}")
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let comp = Command::new(snc_bin())
+        .args([f.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "record str compile failed: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "Ada:36:ok:7");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-2 Bug #5 & #6: Integer-mantissa scientific notation (`1e6`, `1e-4`, `2E+3`)
+/// lexes as `float`, and `@pure` on `record` is rejected cleanly at parse time.
+#[test]
+fn r2_bug5_int_scientific_notation_and_pure_record_rejected() {
+    let dir = temp_dir("r2_bug5");
+
+    let sci_f = dir.join("sci_int.sn");
+    let sci_bin = dir.join("sci_int_bin");
+    std::fs::write(
+        &sci_f,
+        r#"
+fn main() {
+    float a = 1e6
+    float b = 1e-4
+    float c = 2E+3
+    print("{a}")
+    print("{b}")
+    print("{c}")
+}
+"#,
+    )
+    .unwrap();
+    let comp = Command::new(snc_bin())
+        .args([sci_f.to_str().unwrap(), "-o", sci_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "1e6 scientific notation compile failed: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let run = Command::new(&sci_bin).output().unwrap();
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("1000000"), "stdout:\n{stdout}");
+    assert!(stdout.contains("0.0001"), "stdout:\n{stdout}");
+    assert!(stdout.contains("2000"), "stdout:\n{stdout}");
+
+    let rec_f = dir.join("pure_rec.sn");
+    std::fs::write(&rec_f, "@pure record R { int x }\nfn main() {}\n").unwrap();
+    let r_out = Command::new(snc_bin())
+        .args([rec_f.to_str().unwrap(), "-o", dir.join("pure_rec_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!r_out.status.success(), "@pure on record must fail");
+    let stderr = String::from_utf8_lossy(&r_out.stderr);
+    assert!(
+        stderr.contains("not valid on record"),
+        "expected clear parse error for @pure record, got:\n{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

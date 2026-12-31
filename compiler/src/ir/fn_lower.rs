@@ -453,7 +453,8 @@ impl Cx<'_> {
         let id = format!("{}_{}", self.sym_key, seq);
         let fname = format!("sn_lambda_{id}");
         let env = self.t();
-        let nbytes = (caps.len() * 8) as i64;
+        let ncaps = caps.len() as i64;
+        let nbytes = ncaps * 8;
         self.line(&format!("{env} = call ptr @sn_alloc(i64 {nbytes})"));
         for (i, n) in caps.iter().enumerate() {
             let (an, t) = self.locals.get(n).cloned().unwrap();
@@ -548,7 +549,7 @@ impl Cx<'_> {
             }
             if let Some(sn) = self_name {
                 let c = child.t();
-                child.line(&format!("{c} = call ptr @sn_clos_new(ptr @{fname}, ptr %env)"));
+                child.line(&format!("{c} = call ptr @sn_clos_new_env(ptr @{fname}, ptr %env, i64 {ncaps})"));
                 let an = format!("%v_{sn}");
                 child.emit_alloca(&format!("{an} = alloca ptr"));
                 child.line(&format!("store ptr {c}, ptr {an}"));
@@ -591,7 +592,7 @@ impl Cx<'_> {
         self.extra_fns.extend(nested);
         let c = self.t();
         self.line(&format!(
-            "{c} = call ptr @sn_clos_new(ptr @{fname}, ptr {env})"
+            "{c} = call ptr @sn_clos_new_env(ptr @{fname}, ptr {env}, i64 {ncaps})"
         ));
         c
     }

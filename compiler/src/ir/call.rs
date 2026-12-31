@@ -3479,6 +3479,10 @@ impl Cx<'_> {
                             let v = self.t();
                             self.line(&format!("{v} = load double, ptr {fp}"));
                             return (v, f.ty.clone());
+                        } else if ft == "ptr" {
+                            let v = self.t();
+                            self.line(&format!("{v} = load ptr, ptr {fp}"));
+                            return (v, f.ty.clone());
                         } else {
                             let raw = self.t();
                             self.line(&format!("{raw} = load {ft}, ptr {fp}"));

@@ -55,6 +55,12 @@ impl Parser {
                 let attrs = self.parse_fn_attrs()?;
                 if self.at(TokenKind::Record) {
                     let mut r = self.parse_record()?;
+                    if attrs.11.is_some() {
+                        return Err(format!(
+                            "@pure / chronicle grade attribute is not valid on record '{}'",
+                            r.name
+                        ));
+                    }
                     r.epoch = attrs.8;
                     r.derives = attrs.17;
                     return Ok(Item::Record(r));
@@ -67,6 +73,12 @@ impl Parser {
                         return Ok(Item::Enum(e));
                     }
                     let mut r = self.parse_packed_record()?;
+                    if attrs.11.is_some() {
+                        return Err(format!(
+                            "@pure / chronicle grade attribute is not valid on packed record '{}'",
+                            r.name
+                        ));
+                    }
                     r.epoch = attrs.8;
                     r.derives = attrs.17;
                     return Ok(Item::Record(r));

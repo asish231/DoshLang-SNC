@@ -416,6 +416,8 @@ struct CallSite<'a> {
     callee: &'a str,
     span: Span,
     in_loop: bool,
+    is_method: bool,
+    member_base: Option<&'a str>,
 }
 
 fn collect_calls_stmts<'a>(stmts: &'a [Stmt], in_loop: bool, out: &mut Vec<CallSite<'a>>) {
@@ -506,16 +508,31 @@ fn collect_calls_expr<'a>(e: &'a Expr, in_loop: bool, out: &mut Vec<CallSite<'a>
                         callee: name.as_str(),
                         span: e.span,
                         in_loop,
+                        is_method: false,
+                        member_base: None,
                     });
                 }
-                ExprKind::Member { base, .. } => {
+                ExprKind::Member { base, name } => {
                     collect_calls_expr(base, in_loop, out);
+                    let member_base = match &base.kind {
+                        ExprKind::Ident(b) => Some(b.as_str()),
+                        _ => None,
+                    };
+                    out.push(CallSite {
+                        callee: name.as_str(),
+                        span: e.span,
+                        in_loop,
+                        is_method: true,
+                        member_base,
+                    });
                 }
                 _ => {
                     out.push(CallSite {
                         callee: "<indirect>",
                         span: e.span,
                         in_loop,
+                        is_method: false,
+                        member_base: None,
                     });
                     collect_calls_expr(callee, in_loop, out);
                 }
@@ -680,10 +697,46 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
         eff_observe.insert(name.clone(), Some(sp.observe_cost.unwrap_or(0)));
     }
 
+    // Helper: aggregate bare method-name summaries across all Blueprint/Extension methods
+    let build_method_maps = |eff_grade: &HashMap<String, PurityGrade>,
+                             eff_ticks: &HashMap<String, Option<u64>>,
+                             eff_observe: &HashMap<String, Option<u64>>| {
+        let mut m_grade: HashMap<String, PurityGrade> = HashMap::new();
+        let mut m_ticks: HashMap<String, Option<u64>> = HashMap::new();
+        let mut m_obs: HashMap<String, Option<u64>> = HashMap::new();
+        for (k, &g) in eff_grade {
+            if let Some((_, bare)) = k.rsplit_once("::") {
+                let entry = m_grade.entry(bare.to_string()).or_insert(PurityGrade::Pure);
+                *entry = entry.join(g);
+            }
+        }
+        for (k, &t) in eff_ticks {
+            if let Some((_, bare)) = k.rsplit_once("::") {
+                let entry = m_ticks.entry(bare.to_string()).or_insert(Some(0));
+                *entry = match (*entry, t) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+            }
+        }
+        for (k, &o) in eff_observe {
+            if let Some((_, bare)) = k.rsplit_once("::") {
+                let entry = m_obs.entry(bare.to_string()).or_insert(Some(0));
+                *entry = match (*entry, o) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+            }
+        }
+        (m_grade, m_ticks, m_obs)
+    };
+
     // Fixed-point iteration (bounded to |fns| + 4 passes to guarantee termination on recursion)
     let max_iters = fns.len() + 4;
     for _ in 0..max_iters {
         let mut changed = false;
+        let (method_grade, method_ticks, method_obs) =
+            build_method_maps(&eff_grade, &eff_ticks, &eff_observe);
         for (name, f) in &fns {
             let sp = fn_spec(f);
             let mut g = sp.grade.unwrap_or(PurityGrade::Pure);
@@ -694,10 +747,21 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                 let fn_locals = locals_by_fn.get(name);
                 for c in cs {
                     let is_indirect = c.callee == "<indirect>"
-                        || fn_locals.is_some_and(|l| l.contains(c.callee));
+                        || (!c.is_method && fn_locals.is_some_and(|l| l.contains(c.callee)));
                     // Grade propagation
                     if is_indirect {
                         g = g.join(PurityGrade::Unpure);
+                    } else if c.is_method {
+                        if let Some(mb) = c.member_base {
+                            let qual = format!("{mb}::{}", c.callee);
+                            if let Some(&cg) = eff_grade.get(&qual) {
+                                g = g.join(cg);
+                            } else if let Some(&mg) = method_grade.get(c.callee) {
+                                g = g.join(mg);
+                            }
+                        } else if let Some(&mg) = method_grade.get(c.callee) {
+                            g = g.join(mg);
+                        }
                     } else if let Some((_, _, eg)) = externs.get(c.callee) {
                         g = g.join(*eg);
                     } else if is_builtin_unpure_io(c.callee) {
@@ -707,7 +771,18 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                     }
 
                     // Tick propagation
-                    let call_ticks: Option<u64> = if is_builtin_tick_advance(c.callee) {
+                    let call_ticks: Option<u64> = if c.is_method {
+                        if let Some(mb) = c.member_base {
+                            let qual = format!("{mb}::{}", c.callee);
+                            if let Some(&ct) = eff_ticks.get(&qual) {
+                                ct
+                            } else {
+                                method_ticks.get(c.callee).copied().unwrap_or(Some(0))
+                            }
+                        } else {
+                            method_ticks.get(c.callee).copied().unwrap_or(Some(0))
+                        }
+                    } else if is_builtin_tick_advance(c.callee) {
                         Some(1)
                     } else if let Some(&ct) = eff_ticks.get(c.callee) {
                         ct
@@ -727,7 +802,18 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                     }
 
                     // Observe cost propagation
-                    let call_obs: Option<u64> = if let Some(bc) = builtin_observe_cost(c.callee) {
+                    let call_obs: Option<u64> = if c.is_method {
+                        if let Some(mb) = c.member_base {
+                            let qual = format!("{mb}::{}", c.callee);
+                            if let Some(&co) = eff_observe.get(&qual) {
+                                co
+                            } else {
+                                method_obs.get(c.callee).copied().unwrap_or(Some(0))
+                            }
+                        } else {
+                            method_obs.get(c.callee).copied().unwrap_or(Some(0))
+                        }
+                    } else if let Some(bc) = builtin_observe_cost(c.callee) {
                         Some(bc)
                     } else if let Some(&co) = eff_observe.get(c.callee) {
                         co
@@ -765,6 +851,7 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
             break;
         }
     }
+    let (method_grade, _, _) = build_method_maps(&eff_grade, &eff_ticks, &eff_observe);
 
     // 4. Emit diagnostics E1501..E1506 per function, blueprint method, and extension method
     let mut all_checked_fns: Vec<(String, &FnItem)> = Vec::new();
@@ -840,18 +927,35 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                 }
 
                 let is_indirect = c.callee == "<indirect>"
-                    || fn_locals.is_some_and(|l| l.contains(c.callee));
+                    || (!c.is_method && fn_locals.is_some_and(|l| l.contains(c.callee)));
+
+                let resolved_method_grade = if c.is_method {
+                    if let Some(mb) = c.member_base {
+                        let qual = format!("{mb}::{}", c.callee);
+                        eff_grade
+                            .get(&qual)
+                            .copied()
+                            .or_else(|| method_grade.get(c.callee).copied())
+                    } else {
+                        method_grade.get(c.callee).copied()
+                    }
+                } else {
+                    None
+                };
 
                 // Check undeclared unpure in sealed build/fn (E1505)
                 if is_sealed && !matches!(declared_grade, Some(PurityGrade::Unpure | PurityGrade::Opaque)) {
                     let callee_is_unpure = is_indirect
-                        || is_builtin_unpure_io(c.callee)
-                        || eff_grade
-                            .get(c.callee)
-                            .is_some_and(|&g| g >= PurityGrade::Unpure)
-                        || externs
-                            .get(c.callee)
-                            .is_some_and(|(_, _, g)| *g == PurityGrade::Unpure);
+                        || resolved_method_grade.is_some_and(|g| g >= PurityGrade::Unpure)
+                        || (!c.is_method && is_builtin_unpure_io(c.callee))
+                        || (!c.is_method
+                            && eff_grade
+                                .get(c.callee)
+                                .is_some_and(|&g| g >= PurityGrade::Unpure))
+                        || (!c.is_method
+                            && externs
+                                .get(c.callee)
+                                .is_some_and(|(_, _, g)| *g == PurityGrade::Unpure));
                     if callee_is_unpure && declared_grade.is_none() {
                         diag.error(
                             c.span,
@@ -867,6 +971,8 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                 if let Some(decl_g) = declared_grade {
                     let callee_g = if is_indirect {
                         PurityGrade::Unpure
+                    } else if c.is_method {
+                        resolved_method_grade.unwrap_or(PurityGrade::Pure)
                     } else if let Some((_, _, eg)) = externs.get(c.callee) {
                         *eg
                     } else if is_builtin_unpure_io(c.callee) {
