@@ -1,0 +1,89 @@
+use std.test
+use std.math
+
+@pure
+fn pure_hypotenuse(float a, float b) -> float {
+    return sqrt(a * a + b * b)
+}
+
+fn main() {
+    // Constants
+    assert_approx(pi(), 3.141592653589793, 1e-12)
+    assert_approx(tau(), 2.0 * pi(), 1e-12)
+    assert_approx(e(), 2.718281828459045, 1e-12)
+
+    // Integer basics
+    assert_eq_int(abs(-42), 42)
+    assert_eq_int(abs(0), 0)
+    assert_eq_int(abs(7), 7)
+    assert_eq_int(max(3, 9), 9)
+    assert_eq_int(min(3, 9), 3)
+    assert_eq_int(clamp(15, 0, 10), 10)
+    assert_eq_int(clamp(-5, 0, 10), 0)
+    assert_eq_int(clamp(5, 0, 10), 5)
+    assert_eq_int(sign(-99), -1)
+    assert_eq_int(sign(0), 0)
+    assert_eq_int(sign(99), 1)
+
+    // Iterative pow
+    assert_eq_int(pow(2, 0), 1)
+    assert_eq_int(pow(2, 10), 1024)
+    assert_eq_int(pow(3, 5), 243)
+    assert_eq_int(pow(5, -2), 1)
+
+    // Number theory
+    assert_eq_int(gcd(48, 18), 6)
+    assert_eq_int(gcd(-48, 18), 6)
+    assert_eq_int(gcd(0, 7), 7)
+    assert_eq_int(lcm(12, 18), 36)
+    assert_eq_int(lcm(0, 5), 0)
+    assert_true(is_even(0))
+    assert_true(is_even(-4))
+    assert_false(is_even(3))
+    assert_true(is_odd(7))
+    assert_false(is_odd(8))
+    assert_eq_int(isqrt(0), 0)
+    assert_eq_int(isqrt(1), 1)
+    assert_eq_int(isqrt(15), 3)
+    assert_eq_int(isqrt(16), 4)
+    assert_eq_int(isqrt(10000), 100)
+    assert_false(is_prime(1))
+    assert_true(is_prime(2))
+    assert_true(is_prime(3))
+    assert_false(is_prime(4))
+    assert_true(is_prime(97))
+    assert_false(is_prime(99))
+    assert_eq_int(factorial(0), 1)
+    assert_eq_int(factorial(1), 1)
+    assert_eq_int(factorial(6), 720)
+
+    // Floating-point
+    assert_approx(fabs(-3.5), 3.5, 1e-12)
+    assert_approx(fmin(1.5, 2.5), 1.5, 1e-12)
+    assert_approx(fmax(1.5, 2.5), 2.5, 1e-12)
+    assert_approx(fclamp(5.5, 0.0, 4.0), 4.0, 1e-12)
+    assert_approx(fsign(-0.1), -1.0, 1e-12)
+    assert_approx(fsign(0.0), 0.0, 1e-12)
+    assert_approx(fsign(0.1), 1.0, 1e-12)
+    assert_true(approx_eq(0.1 + 0.2, 0.3, 1e-9))
+
+    assert_eq_int(floor(3.9), 3)
+    assert_eq_int(floor(-3.1), -4)
+    assert_eq_int(floor(-3.0), -3)
+    assert_eq_int(ceil(3.1), 4)
+    assert_eq_int(ceil(-3.9), -3)
+    assert_eq_int(ceil(3.0), 3)
+    assert_eq_int(round(2.5), 3)
+    assert_eq_int(round(2.4), 2)
+    assert_eq_int(round(-2.5), -3)
+    assert_eq_int(round(-2.4), -2)
+
+    assert_approx(sqrt(0.0), 0.0, 1e-12)
+    assert_approx(sqrt(2.0), 1.4142135623730951, 1e-12)
+    assert_approx(sqrt(0.25), 0.5, 1e-12)
+    assert_approx(pure_hypotenuse(3.0, 4.0), 5.0, 1e-12)
+
+    assert_approx(pow_int(2.0, 0), 1.0, 1e-12)
+    assert_approx(pow_int(2.0, 4), 16.0, 1e-12)
+    assert_approx(pow_int(2.0, -2), 0.25, 1e-12)
+}

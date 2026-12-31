@@ -1,3 +1,21 @@
+// Pure integer and floating-point mathematics utilities.
+
+@pure
+fn pi() -> float {
+    return 3.141592653589793
+}
+
+@pure
+fn tau() -> float {
+    return 6.283185307179586
+}
+
+@pure
+fn e() -> float {
+    return 2.718281828459045
+}
+
+@pure
 fn abs(int x) -> int {
     if (x < 0) {
         return 0 - x
@@ -5,6 +23,7 @@ fn abs(int x) -> int {
     return x
 }
 
+@pure
 fn max(int a, int b) -> int {
     if (a > b) {
         return a
@@ -12,6 +31,7 @@ fn max(int a, int b) -> int {
     return b
 }
 
+@pure
 fn min(int a, int b) -> int {
     if (a < b) {
         return a
@@ -19,13 +39,7 @@ fn min(int a, int b) -> int {
     return b
 }
 
-fn pow(int base, int exp) -> int {
-    if (exp <= 0) {
-        return 1
-    }
-    return base * pow(base, exp - 1)
-}
-
+@pure
 fn clamp(int n, int lo, int hi) -> int {
     if (n < lo) {
         return lo
@@ -36,6 +50,7 @@ fn clamp(int n, int lo, int hi) -> int {
     return n
 }
 
+@pure
 fn sign(int x) -> int {
     if (x < 0) {
         return -1
@@ -44,4 +59,234 @@ fn sign(int x) -> int {
         return 1
     }
     return 0
+}
+
+// Fast iterative binary exponentiation: O(log exp).
+@pure
+fn pow(int base, int exp) -> int {
+    if (exp <= 0) {
+        return 1
+    }
+    int result = 1
+    int b = base
+    int e_rem = exp
+    while (e_rem > 0) {
+        if (e_rem % 2 == 1) {
+            result = result * b
+        }
+        e_rem = e_rem / 2
+        if (e_rem > 0) {
+            b = b * b
+        }
+    }
+    return result
+}
+
+@pure
+fn gcd(int a, int b) -> int {
+    int x = abs(a)
+    int y = abs(b)
+    while (y != 0) {
+        int t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+@pure
+fn lcm(int a, int b) -> int {
+    if (a == 0 or b == 0) {
+        return 0
+    }
+    int g = gcd(a, b)
+    return abs((a / g) * b)
+}
+
+@pure
+fn is_even(int n) -> bool {
+    return (n % 2) == 0
+}
+
+@pure
+fn is_odd(int n) -> bool {
+    return (n % 2) != 0
+}
+
+// Integer floor square root for non-negative integers.
+@pure
+fn isqrt(int n) -> int {
+    if (n <= 0) {
+        return 0
+    }
+    if (n == 1) {
+        return 1
+    }
+    int x = n
+    int y = (x + 1) / 2
+    while (y < x) {
+        x = y
+        y = (x + n / x) / 2
+    }
+    return x
+}
+
+@pure
+fn is_prime(int n) -> bool {
+    if (n < 2) {
+        return false
+    }
+    if (n == 2 or n == 3) {
+        return true
+    }
+    if (n % 2 == 0 or n % 3 == 0) {
+        return false
+    }
+    int i = 5
+    while (i * i <= n) {
+        if (n % i == 0 or n % (i + 2) == 0) {
+            return false
+        }
+        i += 6
+    }
+    return true
+}
+
+@pure
+fn factorial(int n) -> int {
+    if (n <= 1) {
+        return 1
+    }
+    int acc = 1
+    int i = 2
+    while (i <= n) {
+        acc = acc * i
+        i += 1
+    }
+    return acc
+}
+
+// ---- Floating-point helpers ----
+
+@pure
+fn fabs(float x) -> float {
+    if (x < 0.0) {
+        return 0.0 - x
+    }
+    return x
+}
+
+@pure
+fn fmin(float a, float b) -> float {
+    if (a < b) {
+        return a
+    }
+    return b
+}
+
+@pure
+fn fmax(float a, float b) -> float {
+    if (a > b) {
+        return a
+    }
+    return b
+}
+
+@pure
+fn fclamp(float x, float lo, float hi) -> float {
+    if (x < lo) {
+        return lo
+    }
+    if (x > hi) {
+        return hi
+    }
+    return x
+}
+
+@pure
+fn fsign(float x) -> float {
+    if (x < 0.0) {
+        return -1.0
+    }
+    if (x > 0.0) {
+        return 1.0
+    }
+    return 0.0
+}
+
+@pure
+fn approx_eq(float a, float b, float eps) -> bool {
+    return fabs(a - b) <= eps
+}
+
+@pure
+fn floor(float x) -> int {
+    int i = cast(x, int)
+    if (cast(i, float) > x) {
+        return i - 1
+    }
+    return i
+}
+
+@pure
+fn ceil(float x) -> int {
+    int i = cast(x, int)
+    if (cast(i, float) < x) {
+        return i + 1
+    }
+    return i
+}
+
+@pure
+fn round(float x) -> int {
+    if (x >= 0.0) {
+        return floor(x + 0.5)
+    }
+    return ceil(x - 0.5)
+}
+
+// Newton-Raphson square root for non-negative floats.
+@pure
+fn sqrt(float x) -> float {
+    if (x <= 0.0) {
+        return 0.0
+    }
+    float guess = x
+    if (guess < 1.0) {
+        guess = 1.0
+    }
+    int i = 0
+    while (i < 64) {
+        float next = 0.5 * (guess + x / guess)
+        if (fabs(next - guess) <= 1e-15 * fabs(next)) {
+            return next
+        }
+        guess = next
+        i += 1
+    }
+    return guess
+}
+
+@pure
+fn pow_int(float base, int exp) -> float {
+    if (exp == 0) {
+        return 1.0
+    }
+    bool neg = exp < 0
+    int e_rem = abs(exp)
+    float result = 1.0
+    float b = base
+    while (e_rem > 0) {
+        if (e_rem % 2 == 1) {
+            result = result * b
+        }
+        e_rem = e_rem / 2
+        if (e_rem > 0) {
+            b = b * b
+        }
+    }
+    if (neg) {
+        return 1.0 / result
+    }
+    return result
 }

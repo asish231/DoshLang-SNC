@@ -1,0 +1,22 @@
+use std.test
+use std.time
+
+fn main() {
+    assert_eq_int(seconds_ms(5), 5000)
+    assert_eq_int(minutes_ms(2), 120000)
+    assert_eq_int(hours_ms(1), 3600000)
+
+    int t0 = now_ms()
+    assert_true(t0 > 0)
+
+    Stopwatch sw = stopwatch()
+    sleep_ms(5)
+    int elapsed = sw.elapsed_ms()
+    assert_true(elapsed >= 0)
+
+    sw.reset()
+    assert_true(sw.elapsed_ms() >= 0)
+
+    str formatted = format(t0)
+    assert_true(formatted.length() > 0)
+}

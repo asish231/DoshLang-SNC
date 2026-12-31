@@ -1,0 +1,29 @@
+use std.test
+use std.path
+
+fn main() {
+    assert_eq_str(join("a/b", "c.sn"), "a/b/c.sn")
+    assert_eq_str(base("/usr/local/bin/snc"), "snc")
+    assert_eq_str(dir("/usr/local/bin/snc"), "/usr/local/bin")
+    assert_eq_str(ext("/tmp/main.sn"), ".sn")
+
+    assert_true(is_abs("/usr/bin"))
+    assert_true(is_abs("C:/Windows"))
+    assert_false(is_abs("relative/path.sn"))
+    assert_false(is_abs(""))
+
+    assert_eq_str(stem("/tmp/main.sn"), "main")
+    assert_eq_str(stem("/tmp/archive.tar.gz"), "archive.tar")
+    assert_eq_str(stem("/tmp/README"), "README")
+
+    assert_eq_str(with_ext("/tmp/main.sn", "ll"), "/tmp/main.ll")
+    assert_eq_str(with_ext("/tmp/main.sn", ".o"), "/tmp/main.o")
+    assert_eq_str(with_ext("main.sn", "out"), "main.out")
+
+    assert_eq_str(normalize("/a/b/../c/./d//e"), "/a/c/d/e")
+    assert_eq_str(normalize("a/./b/../c"), "a/c")
+    assert_eq_str(normalize("../a/b/.."), "../a")
+    assert_eq_str(normalize("/../../a"), "/a")
+    assert_eq_str(normalize(""), ".")
+    assert_eq_str(normalize("/"), "/")
+}

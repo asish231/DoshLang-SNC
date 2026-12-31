@@ -1,0 +1,56 @@
+use std.test
+use std.encoding
+
+fn main() {
+    // Hex roundtrip & RFC vectors
+    assert_eq_str(hex_encode("SNlang"), "534e6c616e67")
+    str hd = ""
+    error herr = none
+    hd, herr = hex_decode("534e6c616e67")
+    assert_ok(herr)
+    assert_eq_str(hd, "SNlang")
+
+    str bad_h = ""
+    error bad_herr = none
+    bad_h, bad_herr = hex_decode("abc")
+    assert_err(bad_herr)
+
+    // Base64 RFC 4648 test vectors
+    assert_eq_str(base64_encode(""), "")
+    assert_eq_str(base64_encode("f"), "Zg==")
+    assert_eq_str(base64_encode("fo"), "Zm8=")
+    assert_eq_str(base64_encode("foo"), "Zm9v")
+    assert_eq_str(base64_encode("foobar"), "Zm9vYmFy")
+
+    str b64 = ""
+    error b64e = none
+    b64, b64e = base64_decode("Zm9vYmFy")
+    assert_ok(b64e)
+    assert_eq_str(b64, "foobar")
+
+    b64, b64e = base64_decode("Zg==")
+    assert_ok(b64e)
+    assert_eq_str(b64, "f")
+
+    b64, b64e = base64_decode("Zm8=")
+    assert_ok(b64e)
+    assert_eq_str(b64, "fo")
+
+    b64, b64e = base64_decode("bad")
+    assert_err(b64e)
+
+    // URL percent-encoding
+    assert_eq_str(url_encode("hello world&a=1"), "hello%20world%26a%3D1")
+    str ud = ""
+    error ue = none
+    ud, ue = url_decode("hello%20world%26a%3D1")
+    assert_ok(ue)
+    assert_eq_str(ud, "hello world&a=1")
+
+    ud, ue = url_decode("a+b%21")
+    assert_ok(ue)
+    assert_eq_str(ud, "a b!")
+
+    ud, ue = url_decode("broken%2")
+    assert_err(ue)
+}

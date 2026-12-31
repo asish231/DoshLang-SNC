@@ -1,0 +1,112 @@
+// Command-line argument and flag parser.
+// Supports `--key=value`, `--key value`, `-k value`, `--flag`, and `--` stop-parsing.
+
+blueprint CliArgs {
+    list<str> opt_keys = []
+    list<str> opt_vals = []
+    list<str> flags = []
+    list<str> positionals = []
+
+    fn has_flag(str name) -> bool {
+        int i = 0
+        int n = self.flags.length()
+        while (i < n) {
+            if (self.flags[i] == name) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn has_opt(str name) -> bool {
+        int i = 0
+        int n = self.opt_keys.length()
+        while (i < n) {
+            if (self.opt_keys[i] == name) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn get_opt(str name, str fallback) -> str {
+        int i = self.opt_keys.length() - 1
+        while (i >= 0) {
+            if (self.opt_keys[i] == name) {
+                return self.opt_vals[i]
+            }
+            i -= 1
+        }
+        return fallback
+    }
+
+    fn positional_count() -> int {
+        return self.positionals.length()
+    }
+
+    fn positional(int idx, str fallback) -> str {
+        if (idx < 0 or idx >= self.positionals.length()) {
+            return fallback
+        }
+        return self.positionals[idx]
+    }
+}
+
+fn parse_args(list<str> argv) -> CliArgs {
+    new CliArgs out()
+    bool rest_positional = false
+    int n = argv.length()
+    int i = 0
+    while (i < n) {
+        str arg = argv[i]
+        if (rest_positional) {
+            out.positionals.push(arg)
+            i += 1
+            skip
+        }
+        if (arg == "--") {
+            rest_positional = true
+            i += 1
+            skip
+        }
+        if (arg.length() > 2 and arg.slice(0, 2) == "--") {
+            str body = arg.slice(2, arg.length())
+            int eq = body.find("=")
+            if (eq >= 0) {
+                str k = body.slice(0, eq)
+                str v = body.slice(eq + 1, body.length())
+                out.opt_keys.push(k)
+                out.opt_vals.push(v)
+                out.flags.push(k)
+                i += 1
+            } else if (i + 1 < n and not (argv[i + 1].length() > 0 and argv[i + 1].slice(0, 1) == "-")) {
+                out.opt_keys.push(body)
+                out.opt_vals.push(argv[i + 1])
+                out.flags.push(body)
+                i += 2
+            } else {
+                out.flags.push(body)
+                i += 1
+            }
+            skip
+        }
+        if (arg.length() >= 2 and arg.slice(0, 1) == "-") {
+            str key = arg.slice(1, arg.length())
+            if (i + 1 < n and not (argv[i + 1].length() > 0 and argv[i + 1].slice(0, 1) == "-")) {
+                out.opt_keys.push(key)
+                out.opt_vals.push(argv[i + 1])
+                out.flags.push(key)
+                i += 2
+            } else {
+                out.flags.push(key)
+                i += 1
+            }
+            skip
+        }
+        out.positionals.push(arg)
+        i += 1
+    }
+    return out
+}

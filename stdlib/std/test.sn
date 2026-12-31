@@ -1,31 +1,78 @@
-// Minimal test helpers. Fail with panic on assertion errors.
+// Assertion helpers for SNlang unit and integration tests.
+// Every failure prints expected vs. actual values before panicking.
 
 fn assert_true(bool cond) {
     if (not cond) {
-        panic("assert_true failed")
+        panic("assert_true failed: expected true, got false")
     }
 }
 
 fn assert_false(bool cond) {
     if (cond) {
-        panic("assert_false failed")
+        panic("assert_false failed: expected false, got true")
     }
 }
 
-fn assert_eq_int(int a, int b) {
-    if (a != b) {
-        panic("assert_eq_int failed")
+fn assert_msg(bool cond, str msg) {
+    if (not cond) {
+        panic("assertion failed: {msg}")
     }
 }
 
-fn assert_eq_str(str a, str b) {
-    if (a != b) {
-        panic("assert_eq_str failed")
+fn assert_eq_int(int actual, int expected) {
+    if (actual != expected) {
+        panic("assert_eq_int failed: actual={actual}, expected={expected}")
     }
 }
 
-fn assert_neq_int(int a, int b) {
-    if (a == b) {
-        panic("assert_neq_int failed")
+fn assert_neq_int(int actual, int expected) {
+    if (actual == expected) {
+        panic("assert_neq_int failed: both values were {actual}")
+    }
+}
+
+fn assert_eq_str(str actual, str expected) {
+    if (actual != expected) {
+        panic("assert_eq_str failed: actual='{actual}', expected='{expected}'")
+    }
+}
+
+fn assert_neq_str(str actual, str expected) {
+    if (actual == expected) {
+        panic("assert_neq_str failed: both values were '{actual}'")
+    }
+}
+
+fn assert_eq_bool(bool actual, bool expected) {
+    if (actual != expected) {
+        panic("assert_eq_bool failed: actual={actual}, expected={expected}")
+    }
+}
+
+fn assert_approx(float actual, float expected, float eps) {
+    float diff = actual - expected
+    if (diff < 0.0) {
+        diff = 0.0 - diff
+    }
+    if (diff > eps) {
+        panic("assert_approx failed: actual={actual}, expected={expected}, diff={diff}, eps={eps}")
+    }
+}
+
+fn assert_contains(str haystack, str needle) {
+    if (not haystack.contains(needle)) {
+        panic("assert_contains failed: '{haystack}' does not contain '{needle}'")
+    }
+}
+
+fn assert_ok(error err) {
+    if (err != none) {
+        panic("assert_ok failed: unexpected error: {err.message()}")
+    }
+}
+
+fn assert_err(error err) {
+    if (err == none) {
+        panic("assert_err failed: expected an error, got none")
     }
 }

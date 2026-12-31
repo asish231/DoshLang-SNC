@@ -1,0 +1,79 @@
+use std.test
+use std.algo
+
+fn main() {
+    list<int> raw = [9, -3, 4, 1, 9, 0, 2]
+    assert_false(is_sorted_ints(raw))
+
+    list<int> sorted = sort_ints(raw)
+    assert_true(is_sorted_ints(sorted))
+    assert_eq_int(sorted[0], -3)
+    assert_eq_int(sorted[1], 0)
+    assert_eq_int(sorted[6], 9)
+    // Original list untouched
+    assert_eq_int(raw[0], 9)
+
+    assert_eq_int(binary_search_int(sorted, 4), 4)
+    assert_eq_int(binary_search_int(sorted, -3), 0)
+    assert_eq_int(binary_search_int(sorted, 99), -1)
+
+    assert_eq_int(sum_ints(raw), 22)
+    assert_eq_int(min_int(raw, 0), -3)
+    assert_eq_int(max_int(raw, 0), 9)
+    assert_true(contains_int(raw, 4))
+    assert_false(contains_int(raw, 42))
+
+    list<int> uniq = unique_ints(raw)
+    assert_eq_int(uniq.length(), 6)
+
+    list<int> rev = reverse_ints([1, 2, 3])
+    assert_eq_int(rev[0], 3)
+    assert_eq_int(rev[2], 1)
+
+    list<int> rng_xs = range_ints(2, 6)
+    assert_eq_int(rng_xs.length(), 4)
+    assert_eq_int(rng_xs[0], 2)
+    assert_eq_int(rng_xs[3], 5)
+
+    // IntStack
+    IntStack st = int_stack()
+    assert_true(st.is_empty())
+    st.push(10)
+    st.push(20)
+    st.push(30)
+    assert_eq_int(st.len(), 3)
+    assert_eq_int(st.peek(-1), 30)
+    assert_eq_int(st.pop(-1), 30)
+    assert_eq_int(st.pop(-1), 20)
+    assert_eq_int(st.pop(-1), 10)
+    assert_eq_int(st.pop(-1), -1)
+
+    // IntQueue
+    IntQueue q = int_queue()
+    q.enqueue(100)
+    q.enqueue(200)
+    q.enqueue(300)
+    assert_eq_int(q.len(), 3)
+    assert_eq_int(q.peek(-1), 100)
+    assert_eq_int(q.dequeue(-1), 100)
+    assert_eq_int(q.dequeue(-1), 200)
+    assert_eq_int(q.dequeue(-1), 300)
+    assert_true(q.is_empty())
+    assert_eq_int(q.dequeue(-1), -1)
+
+    // IntMinHeap
+    IntMinHeap h = int_min_heap()
+    h.push(40)
+    h.push(10)
+    h.push(30)
+    h.push(5)
+    h.push(20)
+    assert_eq_int(h.len(), 5)
+    assert_eq_int(h.peek(-1), 5)
+    assert_eq_int(h.pop(-1), 5)
+    assert_eq_int(h.pop(-1), 10)
+    assert_eq_int(h.pop(-1), 20)
+    assert_eq_int(h.pop(-1), 30)
+    assert_eq_int(h.pop(-1), 40)
+    assert_true(h.is_empty())
+}

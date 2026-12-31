@@ -1,3 +1,5 @@
+// Native JSON parse, encode, construction, and typed lookup helpers.
+
 fn parse(str s) -> (json, error) {
     return json_parse(s)
 }
@@ -11,7 +13,71 @@ fn object() -> json { return json_object_new() }
 fn array() -> json { return json_array_new() }
 fn from_str(str s) -> json { return json_string_new(s) }
 fn from_int(int v) -> json { return json_int_new(v) }
+fn from_float(float v) -> json { return json_float_new(v) }
 fn from_bool(bool v) -> json { return json_bool_new(v) }
 fn null_value() -> json { return json_null_new() }
 fn set(json obj, str key, json val) { json_set(obj, key, val) }
 fn push(json arr, json val) { json_push(arr, val) }
+
+fn has_key(json obj, str key) -> bool {
+    if (not obj.is_object()) {
+        return false
+    }
+    list<str> ks = obj.keys()
+    int i = 0
+    int n = ks.length()
+    while (i < n) {
+        if (ks[i] == key) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn get_str_or(json obj, str key, str fallback) -> str {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (v.is_null()) {
+        return fallback
+    }
+    return v.as_str()
+}
+
+fn get_int_or(json obj, str key, int fallback) -> int {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (not v.is_int()) {
+        return fallback
+    }
+    return v.as_int()
+}
+
+fn get_float_or(json obj, str key, float fallback) -> float {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (v.is_float()) {
+        return v.as_float()
+    }
+    if (v.is_int()) {
+        return cast(v.as_int(), float)
+    }
+    return fallback
+}
+
+fn get_bool_or(json obj, str key, bool fallback) -> bool {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (v.is_null()) {
+        return fallback
+    }
+    return v.as_bool()
+}

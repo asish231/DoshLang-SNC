@@ -1,0 +1,362 @@
+// Core algorithms (sorting, searching, aggregations) and data structures
+// (IntStack, IntQueue, IntMinHeap).
+
+@pure
+fn is_sorted_ints(list<int> xs) -> bool {
+    int n = xs.length()
+    int i = 1
+    while (i < n) {
+        if (xs[i] < xs[i - 1]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn sort_ints_range(list<int> a, int lo, int hi) {
+    if (lo >= hi) {
+        return
+    }
+    int mid = lo + (hi - lo) / 2
+    int pivot = a[mid]
+    int i = lo
+    int j = hi
+    while (i <= j) {
+        while (a[i] < pivot) {
+            i += 1
+        }
+        while (a[j] > pivot) {
+            j -= 1
+        }
+        if (i <= j) {
+            int tmp = a[i]
+            a[i] = a[j]
+            a[j] = tmp
+            i += 1
+            j -= 1
+        }
+    }
+    if (lo < j) {
+        sort_ints_range(a, lo, j)
+    }
+    if (i < hi) {
+        sort_ints_range(a, i, hi)
+    }
+}
+
+// Returns a new sorted copy of `xs` in ascending order.
+fn sort_ints(list<int> xs) -> list<int> {
+    list<int> out = []
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        out.push(xs[i])
+        i += 1
+    }
+    if (n > 1) {
+        sort_ints_range(out, 0, n - 1)
+    }
+    return out
+}
+
+// Binary search on a sorted list<int>. Returns index or -1 if not found.
+@pure
+fn binary_search_int(list<int> xs, int target) -> int {
+    int lo = 0
+    int hi = xs.length() - 1
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2
+        int v = xs[mid]
+        if (v == target) {
+            return mid
+        }
+        if (v < target) {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+@pure
+fn index_of_int(list<int> xs, int target) -> int {
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        if (xs[i] == target) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+@pure
+fn index_of_str(list<str> xs, str target) -> int {
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        if (xs[i] == target) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+@pure
+fn contains_int(list<int> xs, int target) -> bool {
+    return index_of_int(xs, target) >= 0
+}
+
+@pure
+fn contains_str(list<str> xs, str target) -> bool {
+    return index_of_str(xs, target) >= 0
+}
+
+@pure
+fn sum_ints(list<int> xs) -> int {
+    int acc = 0
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        acc += xs[i]
+        i += 1
+    }
+    return acc
+}
+
+@pure
+fn min_int(list<int> xs, int fallback) -> int {
+    int n = xs.length()
+    if (n == 0) {
+        return fallback
+    }
+    int best = xs[0]
+    int i = 1
+    while (i < n) {
+        if (xs[i] < best) {
+            best = xs[i]
+        }
+        i += 1
+    }
+    return best
+}
+
+@pure
+fn max_int(list<int> xs, int fallback) -> int {
+    int n = xs.length()
+    if (n == 0) {
+        return fallback
+    }
+    int best = xs[0]
+    int i = 1
+    while (i < n) {
+        if (xs[i] > best) {
+            best = xs[i]
+        }
+        i += 1
+    }
+    return best
+}
+
+fn reverse_ints(list<int> xs) -> list<int> {
+    list<int> out = []
+    int i = xs.length() - 1
+    while (i >= 0) {
+        out.push(xs[i])
+        i -= 1
+    }
+    return out
+}
+
+fn unique_ints(list<int> xs) -> list<int> {
+    list<int> out = []
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        int v = xs[i]
+        if (not contains_int(out, v)) {
+            out.push(v)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn range_ints(int start, int end) -> list<int> {
+    list<int> out = []
+    int i = start
+    while (i < end) {
+        out.push(i)
+        i += 1
+    }
+    return out
+}
+
+// ---- Data Structures ----
+
+blueprint IntStack {
+    list<int> data = []
+
+    fn push(int v) {
+        self.data.push(v)
+    }
+
+    fn pop(int fallback) -> int {
+        int n = self.data.length()
+        if (n == 0) {
+            return fallback
+        }
+        int top = self.data[n - 1]
+        self.data.pop()
+        return top
+    }
+
+    fn peek(int fallback) -> int {
+        int n = self.data.length()
+        if (n == 0) {
+            return fallback
+        }
+        return self.data[n - 1]
+    }
+
+    fn len() -> int {
+        return self.data.length()
+    }
+
+    fn is_empty() -> bool {
+        return self.data.length() == 0
+    }
+}
+
+blueprint IntQueue {
+    list<int> data = []
+    int head = 0
+
+    fn enqueue(int v) {
+        self.data.push(v)
+    }
+
+    fn dequeue(int fallback) -> int {
+        if (self.head >= self.data.length()) {
+            return fallback
+        }
+        int v = self.data[self.head]
+        self.head += 1
+        if (self.head > 64 and self.head * 2 >= self.data.length()) {
+            list<int> compacted = []
+            int i = self.head
+            int n = self.data.length()
+            while (i < n) {
+                compacted.push(self.data[i])
+                i += 1
+            }
+            self.data = compacted
+            self.head = 0
+        }
+        return v
+    }
+
+    fn peek(int fallback) -> int {
+        if (self.head >= self.data.length()) {
+            return fallback
+        }
+        return self.data[self.head]
+    }
+
+    fn len() -> int {
+        return self.data.length() - self.head
+    }
+
+    fn is_empty() -> bool {
+        return self.len() == 0
+    }
+}
+
+blueprint IntMinHeap {
+    list<int> data = []
+
+    fn push(int v) {
+        self.data.push(v)
+        int i = self.data.length() - 1
+        while (i > 0) {
+            int p = (i - 1) / 2
+            if (self.data[i] < self.data[p]) {
+                int tmp = self.data[i]
+                self.data[i] = self.data[p]
+                self.data[p] = tmp
+                i = p
+            } else {
+                stop
+            }
+        }
+    }
+
+    fn pop(int fallback) -> int {
+        int n = self.data.length()
+        if (n == 0) {
+            return fallback
+        }
+        int min_val = self.data[0]
+        int last = self.data[n - 1]
+        self.data.pop()
+        int new_n = n - 1
+        if (new_n > 0) {
+            self.data[0] = last
+            int i = 0
+            while (true) {
+                int left = 2 * i + 1
+                int right = 2 * i + 2
+                int smallest = i
+                if (left < new_n and self.data[left] < self.data[smallest]) {
+                    smallest = left
+                }
+                if (right < new_n and self.data[right] < self.data[smallest]) {
+                    smallest = right
+                }
+                if (smallest != i) {
+                    int tmp = self.data[i]
+                    self.data[i] = self.data[smallest]
+                    self.data[smallest] = tmp
+                    i = smallest
+                } else {
+                    stop
+                }
+            }
+        }
+        return min_val
+    }
+
+    fn peek(int fallback) -> int {
+        if (self.data.length() == 0) {
+            return fallback
+        }
+        return self.data[0]
+    }
+
+    fn len() -> int {
+        return self.data.length()
+    }
+
+    fn is_empty() -> bool {
+        return self.data.length() == 0
+    }
+}
+
+fn int_stack() -> IntStack {
+    new IntStack s()
+    return s
+}
+
+fn int_queue() -> IntQueue {
+    new IntQueue q()
+    return q
+}
+
+fn int_min_heap() -> IntMinHeap {
+    new IntMinHeap h()
+    return h
+}

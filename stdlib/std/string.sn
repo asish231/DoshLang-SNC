@@ -1,16 +1,229 @@
+// String utilities and StringBuilder.
+
+@pure
 fn isEmpty(str s) -> bool {
-    if (s.length() == 0) {
+    return s.length() == 0
+}
+
+@pure
+fn is_empty(str s) -> bool {
+    return s.length() == 0
+}
+
+@pure
+fn starts_with(str s, str prefix) -> bool {
+    int plen = prefix.length()
+    if (plen == 0) {
         return true
     }
-    return false
+    if (s.length() < plen) {
+        return false
+    }
+    return s.slice(0, plen) == prefix
+}
+
+@pure
+fn ends_with(str s, str suffix) -> bool {
+    int slen = s.length()
+    int suflen = suffix.length()
+    if (suflen == 0) {
+        return true
+    }
+    if (slen < suflen) {
+        return false
+    }
+    return s.slice(slen - suflen, slen) == suffix
+}
+
+@pure
+fn is_ascii_space(str ch) -> bool {
+    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+}
+
+@pure
+fn trim_left(str s) -> str {
+    int n = s.length()
+    int i = 0
+    while (i < n and is_ascii_space(s.slice(i, i + 1))) {
+        i += 1
+    }
+    if (i == 0) {
+        return s
+    }
+    return s.slice(i, n)
+}
+
+@pure
+fn trim_right(str s) -> str {
+    int end = s.length()
+    while (end > 0 and is_ascii_space(s.slice(end - 1, end))) {
+        end -= 1
+    }
+    if (end == s.length()) {
+        return s
+    }
+    return s.slice(0, end)
+}
+
+@pure
+fn trim(str s) -> str {
+    return trim_right(trim_left(s))
+}
+
+@pure
+fn trim_prefix(str s, str prefix) -> str {
+    if (starts_with(s, prefix)) {
+        return s.slice(prefix.length(), s.length())
+    }
+    return s
+}
+
+@pure
+fn trim_suffix(str s, str suffix) -> str {
+    if (ends_with(s, suffix)) {
+        return s.slice(0, s.length() - suffix.length())
+    }
+    return s
 }
 
 fn repeat(str s, int n) -> str {
-    str out = ""
+    if (n <= 0 or s.length() == 0) {
+        return ""
+    }
+    ptr sb = sb_new(s.length() * n)
     int i = 0
     while (i < n) {
-        out = out + s
+        sb_append(sb, s)
         i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn join(list<str> parts, str sep) -> str {
+    int n = parts.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr sb = sb_new(64)
+    int i = 0
+    while (i < n) {
+        if (i > 0 and sep.length() > 0) {
+            sb_append(sb, sep)
+        }
+        sb_append(sb, parts[i])
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn pad_left(str s, int width, str fill) -> str {
+    int cur = s.length()
+    if (cur >= width or fill.length() == 0) {
+        return s
+    }
+    int need = width - cur
+    ptr sb = sb_new(width)
+    int added = 0
+    while (added < need) {
+        sb_append(sb, fill)
+        added += fill.length()
+    }
+    str pad = sb_to_str(sb)
+    if (pad.length() > need) {
+        pad = pad.slice(0, need)
+    }
+    return pad + s
+}
+
+fn pad_right(str s, int width, str fill) -> str {
+    int cur = s.length()
+    if (cur >= width or fill.length() == 0) {
+        return s
+    }
+    int need = width - cur
+    ptr sb = sb_new(width)
+    sb_append(sb, s)
+    int added = 0
+    while (added < need) {
+        sb_append(sb, fill)
+        added += fill.length()
+    }
+    str out = sb_to_str(sb)
+    if (out.length() > width) {
+        out = out.slice(0, width)
+    }
+    return out
+}
+
+fn reverse(str s) -> str {
+    int n = s.length()
+    if (n <= 1) {
+        return s
+    }
+    ptr sb = sb_new(n)
+    int i = n - 1
+    while (i >= 0) {
+        sb_append(sb, s.slice(i, i + 1))
+        i -= 1
+    }
+    return sb_to_str(sb)
+}
+
+@pure
+fn count(str s, str sub) -> int {
+    int sub_len = sub.length()
+    int n = s.length()
+    if (sub_len == 0 or sub_len > n) {
+        return 0
+    }
+    int hits = 0
+    int i = 0
+    while (i <= n - sub_len) {
+        if (s.slice(i, i + sub_len) == sub) {
+            hits += 1
+            i += sub_len
+        } else {
+            i += 1
+        }
+    }
+    return hits
+}
+
+fn lines(str s) -> list<str> {
+    if (s.length() == 0) {
+        list<str> empty = []
+        return empty
+    }
+    list<str> raw = s.split("\n")
+    list<str> out = []
+    int i = 0
+    int n = raw.length()
+    while (i < n) {
+        str line = raw[i]
+        if (ends_with(line, "\r")) {
+            line = line.slice(0, line.length() - 1)
+        }
+        out.push(line)
+        i += 1
+    }
+    return out
+}
+
+fn words(str s) -> list<str> {
+    list<str> out = []
+    int n = s.length()
+    int i = 0
+    while (i < n) {
+        while (i < n and is_ascii_space(s.slice(i, i + 1))) {
+            i += 1
+        }
+        int start = i
+        while (i < n and not is_ascii_space(s.slice(i, i + 1))) {
+            i += 1
+        }
+        if (i > start) {
+            out.push(s.slice(start, i))
+        }
     }
     return out
 }
@@ -60,5 +273,3 @@ fn string_builder(int cap) -> StringBuilder {
 fn new_string_builder() -> StringBuilder {
     return StringBuilder.create(64)
 }
-
-

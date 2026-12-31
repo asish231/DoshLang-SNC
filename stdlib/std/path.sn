@@ -1,3 +1,5 @@
+// Path manipulation helpers.
+
 fn join(str a, str b) -> str {
     return path_join(a, b)
 }
@@ -12,4 +14,100 @@ fn dir(str p) -> str {
 
 fn ext(str p) -> str {
     return path_ext(p)
+}
+
+@pure
+fn is_abs(str p) -> bool {
+    if (p.length() == 0) {
+        return false
+    }
+    str first = p.slice(0, 1)
+    if (first == "/" or first == "\\") {
+        return true
+    }
+    if (p.length() >= 3 and p.slice(1, 2) == ":") {
+        str third = p.slice(2, 3)
+        if (third == "/" or third == "\\") {
+            return true
+        }
+    }
+    return false
+}
+
+// Filename without its final extension (e.g. "/a/b/foo.tar.gz" -> "foo.tar").
+fn stem(str p) -> str {
+    str b = path_base(p)
+    str e = path_ext(b)
+    if (e.length() == 0) {
+        return b
+    }
+    if (b.length() > e.length()) {
+        return b.slice(0, b.length() - e.length())
+    }
+    return b
+}
+
+// Replace or append an extension (accepts "sn" or ".sn").
+fn with_ext(str p, str new_ext) -> str {
+    str d = path_dir(p)
+    str s = stem(p)
+    str suffix = new_ext
+    if (suffix.length() > 0 and suffix.slice(0, 1) != ".") {
+        suffix = "." + suffix
+    }
+    str filename = s + suffix
+    if (d == "." or d == "") {
+        return filename
+    }
+    return path_join(d, filename)
+}
+
+// Collapse duplicate slashes, "." segments, and resolvable ".." segments.
+fn normalize(str p) -> str {
+    if (p.length() == 0) {
+        return "."
+    }
+    bool abs_path = p.slice(0, 1) == "/"
+    list<str> raw = p.split("/")
+    list<str> stack = []
+    int i = 0
+    int n = raw.length()
+    while (i < n) {
+        str seg = raw[i]
+        if (seg == "" or seg == ".") {
+            i += 1
+            skip
+        }
+        if (seg == "..") {
+            int slen = stack.length()
+            if (slen > 0 and stack[slen - 1] != "..") {
+                stack.pop()
+            } else if (not abs_path) {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg)
+        }
+        i += 1
+    }
+    int out_len = stack.length()
+    if (out_len == 0) {
+        if (abs_path) {
+            return "/"
+        }
+        return "."
+    }
+    ptr sb = sb_new(p.length() + 1)
+    if (abs_path) {
+        sb_append(sb, "/")
+    }
+    int j = 0
+    while (j < out_len) {
+        if (j > 0) {
+            sb_append(sb, "/")
+        }
+        sb_append(sb, stack[j])
+        j += 1
+    }
+    return sb_to_str(sb)
 }

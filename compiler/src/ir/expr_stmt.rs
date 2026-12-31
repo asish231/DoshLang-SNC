@@ -1872,7 +1872,7 @@ entry:
         match &e.kind {
             ExprKind::Int(n) => (format!("{n}"), Type::Int),
             ExprKind::Float(f) => {
-                let lit = if f.is_finite() { format!("{f:?}") } else if *f == f64::INFINITY { "0x7FF0000000000000".to_string() } else { "0xFFF0000000000000".to_string() };
+                let lit = format!("0x{:016X}", f.to_bits());
                 (lit, Type::Float)
             }
             ExprKind::Dec { scaled, scale } => (format!("{scaled}"), Type::Dec(*scale)),

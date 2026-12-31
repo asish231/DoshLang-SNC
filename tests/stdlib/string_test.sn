@@ -1,0 +1,74 @@
+use std.test
+use std.string
+
+@pure
+fn clean_tag(str raw) -> str {
+    return trim_prefix(trim(raw), "#")
+}
+
+fn main() {
+    assert_true(isEmpty(""))
+    assert_true(is_empty(""))
+    assert_false(is_empty("x"))
+
+    assert_true(starts_with("hello world", "hello"))
+    assert_true(starts_with("hello", ""))
+    assert_false(starts_with("hi", "hello"))
+    assert_true(ends_with("hello world", "world"))
+    assert_true(ends_with("hello", ""))
+    assert_false(ends_with("hi", "hello"))
+
+    assert_eq_str(trim_left("  \t\nhi "), "hi ")
+    assert_eq_str(trim_right(" hi\t\r\n "), " hi")
+    assert_eq_str(trim("  \t hello \r\n "), "hello")
+    assert_eq_str(trim("   "), "")
+    assert_eq_str(trim_prefix("pre_val", "pre_"), "val")
+    assert_eq_str(trim_prefix("val", "pre_"), "val")
+    assert_eq_str(trim_suffix("main.sn", ".sn"), "main")
+    assert_eq_str(trim_suffix("main.rs", ".sn"), "main.rs")
+    assert_eq_str(clean_tag("  #release  "), "release")
+
+    assert_eq_str(repeat("ab", 0), "")
+    assert_eq_str(repeat("ab", 3), "ababab")
+    assert_eq_str(repeat("", 5), "")
+
+    list<str> parts = ["a", "b", "c"]
+    assert_eq_str(join(parts, ", "), "a, b, c")
+    assert_eq_str(join(parts, ""), "abc")
+    list<str> empty_parts = []
+    assert_eq_str(join(empty_parts, ","), "")
+
+    assert_eq_str(pad_left("42", 5, "0"), "00042")
+    assert_eq_str(pad_left("12345", 3, "0"), "12345")
+    assert_eq_str(pad_right("hi", 5, "."), "hi...")
+    assert_eq_str(pad_right("hello", 3, "."), "hello")
+
+    assert_eq_str(reverse("abcdef"), "fedcba")
+    assert_eq_str(reverse(""), "")
+    assert_eq_str(reverse("x"), "x")
+
+    assert_eq_int(count("banana", "an"), 2)
+    assert_eq_int(count("aaaa", "aa"), 2)
+    assert_eq_int(count("hello", "z"), 0)
+    assert_eq_int(count("hello", ""), 0)
+
+    list<str> ls = lines("one\r\ntwo\nthree")
+    assert_eq_int(ls.length(), 3)
+    assert_eq_str(ls[0], "one")
+    assert_eq_str(ls[1], "two")
+    assert_eq_str(ls[2], "three")
+
+    list<str> ws = words("  alpha\t beta\n\ngamma  ")
+    assert_eq_int(ws.length(), 3)
+    assert_eq_str(ws[0], "alpha")
+    assert_eq_str(ws[1], "beta")
+    assert_eq_str(ws[2], "gamma")
+
+    StringBuilder sb = new_string_builder()
+    sb.append("id=")
+    sb.append_int(99)
+    assert_eq_str(sb.to_str(), "id=99")
+    assert_eq_int(sb.len(), 5)
+    sb.clear()
+    assert_eq_int(sb.len(), 0)
+}

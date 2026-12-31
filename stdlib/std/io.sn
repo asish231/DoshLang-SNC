@@ -1,3 +1,21 @@
+// Basic console I/O helpers.
+
 fn println(str s) {
     print(s)
+}
+
+fn println_int(int n) {
+    print("{n}")
+}
+
+fn println_float(float f) {
+    print("{f}")
+}
+
+fn println_bool(bool b) {
+    print("{b}")
+}
+
+fn read_line(str prompt) -> str {
+    return input(prompt)
 }

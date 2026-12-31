@@ -1,0 +1,47 @@
+use std.test
+use std.json
+
+fn main() {
+    json obj = object()
+    set(obj, "name", from_str("snc"))
+    set(obj, "version", from_int(3))
+    set(obj, "pi", from_float(3.14))
+    set(obj, "ready", from_bool(true))
+    set(obj, "empty", null_value())
+
+    json arr = array()
+    push(arr, from_int(10))
+    push(arr, from_float(2.5))
+    set(obj, "nums", arr)
+
+    str encoded = encode(obj)
+    assert_contains(encoded, "snc")
+
+    json parsed = null_value()
+    error err = none
+    parsed, err = parse(encoded)
+    assert_ok(err)
+
+    assert_true(has_key(parsed, "name"))
+    assert_false(has_key(parsed, "missing"))
+
+    assert_eq_str(get_str_or(parsed, "name", "none"), "snc")
+    assert_eq_str(get_str_or(parsed, "missing", "fallback"), "fallback")
+    assert_eq_str(get_str_or(parsed, "empty", "fallback"), "fallback")
+
+    assert_eq_int(get_int_or(parsed, "version", 0), 3)
+    assert_eq_int(get_int_or(parsed, "missing", -1), -1)
+
+    assert_approx(get_float_or(parsed, "pi", 0.0), 3.14, 1e-6)
+    assert_approx(get_float_or(parsed, "version", 0.0), 3.0, 1e-6)
+    assert_approx(get_float_or(parsed, "missing", 9.5), 9.5, 1e-6)
+
+    assert_eq_bool(get_bool_or(parsed, "ready", false), true)
+    assert_eq_bool(get_bool_or(parsed, "missing", false), false)
+
+    // Invalid JSON returns error
+    json bad = null_value()
+    error bad_err = none
+    bad, bad_err = parse("\{invalid")
+    assert_err(bad_err)
+}

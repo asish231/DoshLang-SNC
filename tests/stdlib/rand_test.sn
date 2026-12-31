@@ -1,0 +1,44 @@
+use std.test
+use std.rand
+
+fn main() {
+    // Determinism: identical seeds produce identical sequences
+    Rng r1 = rng(12345)
+    Rng r2 = rng(12345)
+    int i = 0
+    while (i < 16) {
+        assert_eq_int(r1.next_u63(), r2.next_u63())
+        i += 1
+    }
+
+    // Range bounds
+    Rng r3 = rng(999)
+    int j = 0
+    while (j < 50) {
+        int v = r3.next_range(10, 20)
+        assert_true(v >= 10 and v < 20)
+        float f = r3.next_float()
+        assert_true(f >= 0.0 and f < 1.0)
+        j += 1
+    }
+    assert_eq_int(r3.next_range(5, 5), 5)
+
+    // Shuffle preserves length and sum
+    list<int> orig = [1, 2, 3, 4, 5, 6, 7, 8]
+    list<int> shuf = r3.shuffle_ints(orig)
+    assert_eq_int(shuf.length(), 8)
+    int sum = 0
+    int k = 0
+    while (k < shuf.length()) {
+        sum += shuf[k]
+        k += 1
+    }
+    assert_eq_int(sum, 36)
+
+    // Choice
+    list<str> colors = ["red", "green", "blue"]
+    str picked = r3.choice_str(colors, "none")
+    assert_true(picked == "red" or picked == "green" or picked == "blue")
+    list<str> empty_s = []
+    assert_eq_str(r3.choice_str(empty_s, "fallback"), "fallback")
+}
