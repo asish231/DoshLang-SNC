@@ -1,3 +1,30 @@
+fn hex_ascii_lower(int nib) -> int {
+    if (nib < 10) { return 48 + nib }
+    return 87 + nib
+}
+
+fn hex_ascii_upper(int nib) -> int {
+    if (nib < 10) { return 48 + nib }
+    return 55 + nib
+}
+
+fn base64_ascii(int v, bool url_safe) -> int {
+    if (v < 26) { return 65 + v }
+    if (v < 52) { return 71 + v }
+    if (v < 62) { return v - 4 }
+    if (v == 62) {
+        if (url_safe) { return 45 }
+        return 43
+    }
+    if (url_safe) { return 95 }
+    return 47
+}
+
+fn base32_ascii(int v) -> int {
+    if (v < 26) { return 65 + v }
+    return 24 + v
+}
+
 // Complete text and wire encoding/decoding module.
 // Benchmarked against Go `encoding/{hex,base64,base32}`, `net/url`, and `html`.
 
@@ -13,18 +40,21 @@ fn hex_nibble(int b) -> int {
 fn hex_encode_bytes_case(ptr ba, bool upper) -> str {
     int n = bytearray_len(ba)
     ptr sb = sb_new(n * 2)
-    str digits = "0123456789abcdef"
-    if (upper) {
-        digits = "0123456789ABCDEF"
-    }
     int i = 0
-    while (i < n) {
-        int v = bytearray_get(ba, i)
-        int hi = (v >> 4) & 0x0F
-        int lo = v & 0x0F
-        sb_append(sb, digits.slice(hi, hi + 1))
-        sb_append(sb, digits.slice(lo, lo + 1))
-        i += 1
+    if (upper) {
+        while (i < n) {
+            int v = bytearray_get(ba, i)
+            sb_append_byte(sb, hex_ascii_upper((v >> 4) & 0x0F))
+            sb_append_byte(sb, hex_ascii_upper(v & 0x0F))
+            i += 1
+        }
+    } else {
+        while (i < n) {
+            int v = bytearray_get(ba, i)
+            sb_append_byte(sb, hex_ascii_lower((v >> 4) & 0x0F))
+            sb_append_byte(sb, hex_ascii_lower(v & 0x0F))
+            i += 1
+        }
     }
     return sb_to_str(sb)
 }
@@ -110,10 +140,6 @@ fn base64_val_url(int b) -> int {
 fn base64_encode_impl(ptr ba, bool url_safe, bool pad) -> str {
     int n = bytearray_len(ba)
     if (n == 0) { return "" }
-    str tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    if (url_safe) {
-        tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    }
     ptr sb = sb_new(((n + 2) / 3) * 4)
     int i = 0
     while (i < n) {
@@ -129,17 +155,17 @@ fn base64_encode_impl(ptr ba, bool url_safe, bool pad) -> str {
         int c2 = ((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)
         int c3 = b2 & 0x3F
 
-        sb_append(sb, tbl.slice(c0, c0 + 1))
-        sb_append(sb, tbl.slice(c1, c1 + 1))
+        sb_append_byte(sb, base64_ascii(c0, url_safe))
+        sb_append_byte(sb, base64_ascii(c1, url_safe))
         if (rem >= 2) {
-            sb_append(sb, tbl.slice(c2, c2 + 1))
+            sb_append_byte(sb, base64_ascii(c2, url_safe))
         } else if (pad) {
-            sb_append(sb, "=")
+            sb_append_byte(sb, 61)
         }
         if (rem >= 3) {
-            sb_append(sb, tbl.slice(c3, c3 + 1))
+            sb_append_byte(sb, base64_ascii(c3, url_safe))
         } else if (pad) {
-            sb_append(sb, "=")
+            sb_append_byte(sb, 61)
         }
         i += 3
     }
@@ -264,7 +290,6 @@ fn base32_encode(str s) -> str {
     bytearray_append_str(ba, s)
     int n = bytearray_len(ba)
     if (n == 0) { return "" }
-    str tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
     ptr sb = sb_new(((n + 4) / 5) * 8)
     int i = 0
     while (i < n) {
@@ -288,29 +313,31 @@ fn base32_encode(str s) -> str {
         int c6 = ((b3 & 0x03) << 3) | ((b4 >> 5) & 0x07)
         int c7 = b4 & 0x1F
 
-        sb_append(sb, tbl.slice(c0, c0 + 1))
-        sb_append(sb, tbl.slice(c1, c1 + 1))
+        sb_append_byte(sb, base32_ascii(c0))
+        sb_append_byte(sb, base32_ascii(c1))
         if (rem >= 2) {
-            sb_append(sb, tbl.slice(c2, c2 + 1))
-            sb_append(sb, tbl.slice(c3, c3 + 1))
+            sb_append_byte(sb, base32_ascii(c2))
+            sb_append_byte(sb, base32_ascii(c3))
         } else {
-            sb_append(sb, "==")
+            sb_append_byte(sb, 61)
+            sb_append_byte(sb, 61)
         }
         if (rem >= 3) {
-            sb_append(sb, tbl.slice(c4, c4 + 1))
+            sb_append_byte(sb, base32_ascii(c4))
         } else {
-            sb_append(sb, "=")
+            sb_append_byte(sb, 61)
         }
         if (rem >= 4) {
-            sb_append(sb, tbl.slice(c5, c5 + 1))
-            sb_append(sb, tbl.slice(c6, c6 + 1))
+            sb_append_byte(sb, base32_ascii(c5))
+            sb_append_byte(sb, base32_ascii(c6))
         } else {
-            sb_append(sb, "==")
+            sb_append_byte(sb, 61)
+            sb_append_byte(sb, 61)
         }
         if (rem >= 5) {
-            sb_append(sb, tbl.slice(c7, c7 + 1))
+            sb_append_byte(sb, base32_ascii(c7))
         } else {
-            sb_append(sb, "=")
+            sb_append_byte(sb, 61)
         }
         i += 5
     }
@@ -360,7 +387,6 @@ fn url_encode(str s) -> str {
     ptr ba = bytearray_new(s.length())
     bytearray_append_str(ba, s)
     int n = bytearray_len(ba)
-    str digits = "0123456789ABCDEF"
     ptr sb = sb_new(n * 2)
     int i = 0
     while (i < n) {
@@ -368,11 +394,9 @@ fn url_encode(str s) -> str {
         if (is_url_unreserved(b)) {
             sb_append_byte(sb, b)
         } else {
-            int hi = (b >> 4) & 0x0F
-            int lo = b & 0x0F
-            sb_append(sb, "%")
-            sb_append(sb, digits.slice(hi, hi + 1))
-            sb_append(sb, digits.slice(lo, lo + 1))
+            sb_append_byte(sb, 37)
+            sb_append_byte(sb, hex_ascii_upper((b >> 4) & 0x0F))
+            sb_append_byte(sb, hex_ascii_upper(b & 0x0F))
         }
         i += 1
     }

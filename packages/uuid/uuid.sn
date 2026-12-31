@@ -1,0 +1,174 @@
+// RFC 4122 UUID utilities for SNlang.
+
+use std.rand
+use std.time
+use std.crypto
+
+int _uuid_counter = 0
+
+fn _uuid_hex_nibble(int nib) -> int {
+    if (nib < 10) {
+        return 48 + nib
+    }
+    return 87 + nib
+}
+
+fn _uuid_hex_val(int b) -> int {
+    if (b >= 48 and b <= 57) {
+        return b - 48
+    }
+    if (b >= 97 and b <= 102) {
+        return b - 87
+    }
+    if (b >= 65 and b <= 70) {
+        return b - 55
+    }
+    return -1
+}
+
+fn _uuid_is_hex_byte(int b) -> bool {
+    return _uuid_hex_val(b) >= 0
+}
+
+fn _uuid_lower_byte(int b) -> int {
+    if (b >= 65 and b <= 70) {
+        return b + 32
+    }
+    return b
+}
+
+fn _uuid_format_bytes(ptr ba) -> str {
+    ptr sb = sb_new(36)
+    int i = 0
+    while (i < 16) {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            sb_append_byte(sb, 45)
+        }
+        int v = bytearray_get(ba, i)
+        sb_append_byte(sb, _uuid_hex_nibble((v >> 4) & 0x0F))
+        sb_append_byte(sb, _uuid_hex_nibble(v & 0x0F))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn uuid_nil() -> str {
+    return "00000000-0000-0000-0000-000000000000"
+}
+
+fn uuid_v4_from_seed(int seed) -> str {
+    Rng r = rng(seed)
+    ptr ba = bytearray_new(16)
+    int i = 0
+    while (i < 16) {
+        int b = r.next_u63() & 0xFF
+        bytearray_push(ba, b)
+        i += 1
+    }
+    int b6 = bytearray_get(ba, 6)
+    bytearray_set(ba, 6, (b6 & 0x0F) | 0x40)
+    int b8 = bytearray_get(ba, 8)
+    bytearray_set(ba, 8, (b8 & 0x3F) | 0x80)
+    return _uuid_format_bytes(ba)
+}
+
+fn uuid_v4() -> str {
+    _uuid_counter = _uuid_counter + 1
+    int salt = _uuid_counter * 2685821657736338717
+    int seed = now_ms() ^ salt
+    return uuid_v4_from_seed(seed)
+}
+
+fn uuid_v5(str namespace_uuid, str name) -> str {
+    str norm_ns, error ns_err = uuid_normalize(namespace_uuid)
+    str ns_key = namespace_uuid
+    if (ns_err == none) {
+        ns_key = norm_ns
+    }
+    ptr digest = sha256(ns_key + "\n" + name)
+    ptr ba = bytearray_new(16)
+    int i = 0
+    while (i < 16) {
+        bytearray_push(ba, bytearray_get(digest, i))
+        i += 1
+    }
+    int b6 = bytearray_get(ba, 6)
+    bytearray_set(ba, 6, (b6 & 0x0F) | 0x50)
+    int b8 = bytearray_get(ba, 8)
+    bytearray_set(ba, 8, (b8 & 0x3F) | 0x80)
+    return _uuid_format_bytes(ba)
+}
+
+fn uuid_is_valid(str s) -> bool {
+    if (s.length() != 36) {
+        return false
+    }
+    ptr ba = bytearray_new(36)
+    bytearray_append_str(ba, s)
+    int i = 0
+    while (i < 36) {
+        int b = bytearray_get(ba, i)
+        if (i == 8 or i == 13 or i == 18 or i == 23) {
+            if (b != 45) {
+                return false
+            }
+        } else {
+            if (not _uuid_is_hex_byte(b)) {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn uuid_version(str s) -> int {
+    if (not uuid_is_valid(s)) {
+        return -1
+    }
+    ptr ba = bytearray_new(36)
+    bytearray_append_str(ba, s)
+    return _uuid_hex_val(bytearray_get(ba, 14))
+}
+
+fn uuid_normalize(str s) -> (str, error) {
+    int n = s.length()
+    if (n != 32 and n != 36) {
+        return ("", error("uuid_normalize: expected 32 or 36 characters"))
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+    ptr sb = sb_new(36)
+    if (n == 36) {
+        int i = 0
+        while (i < 36) {
+            int b = bytearray_get(ba, i)
+            if (i == 8 or i == 13 or i == 18 or i == 23) {
+                if (b != 45) {
+                    return ("", error("uuid_normalize: invalid hyphen placement"))
+                }
+                sb_append_byte(sb, 45)
+            } else {
+                if (not _uuid_is_hex_byte(b)) {
+                    return ("", error("uuid_normalize: invalid hex character"))
+                }
+                sb_append_byte(sb, _uuid_lower_byte(b))
+            }
+            i += 1
+        }
+        return (sb_to_str(sb), none)
+    }
+    int j = 0
+    while (j < 32) {
+        int b = bytearray_get(ba, j)
+        if (not _uuid_is_hex_byte(b)) {
+            return ("", error("uuid_normalize: invalid hex character"))
+        }
+        if (j == 8 or j == 12 or j == 16 or j == 20) {
+            sb_append_byte(sb, 45)
+        }
+        sb_append_byte(sb, _uuid_lower_byte(b))
+        j += 1
+    }
+    return (sb_to_str(sb), none)
+}

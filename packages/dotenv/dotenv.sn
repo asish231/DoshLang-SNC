@@ -1,0 +1,432 @@
+// dotenv — .env parser, serializer, and file loader for SNlang.
+
+use std.file
+
+fn _is_ws(str ch) -> bool {
+    return ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+}
+
+fn _trim_left(str s) -> str {
+    int n = s.length()
+    int i = 0
+    while (i < n and _is_ws(s.slice(i, i + 1))) {
+        i += 1
+    }
+    return s.slice(i, n)
+}
+
+fn _trim_right(str s) -> str {
+    int n = s.length()
+    while (n > 0 and _is_ws(s.slice(n - 1, n))) {
+        n -= 1
+    }
+    return s.slice(0, n)
+}
+
+fn _trim(str s) -> str {
+    return _trim_right(_trim_left(s))
+}
+
+fn _starts_with(str s, str prefix) -> bool {
+    int plen = prefix.length()
+    if (s.length() < plen) {
+        return false
+    }
+    return s.slice(0, plen) == prefix
+}
+
+fn _find_char(str s, str target) -> int {
+    int n = s.length()
+    int i = 0
+    while (i < n) {
+        if (s.slice(i, i + 1) == target) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn _is_digit(str ch) -> bool {
+    return ch.length() == 1 and ch >= "0" and ch <= "9"
+}
+
+fn _digit_val(str ch) -> int {
+    if (ch == "0") { return 0 }
+    if (ch == "1") { return 1 }
+    if (ch == "2") { return 2 }
+    if (ch == "3") { return 3 }
+    if (ch == "4") { return 4 }
+    if (ch == "5") { return 5 }
+    if (ch == "6") { return 6 }
+    if (ch == "7") { return 7 }
+    if (ch == "8") { return 8 }
+    if (ch == "9") { return 9 }
+    return -1
+}
+
+fn _parse_int_or(str raw, int fallback) -> int {
+    str s = _trim(raw)
+    int n = s.length()
+    if (n == 0) {
+        return fallback
+    }
+    bool neg = false
+    int i = 0
+    str first = s.slice(0, 1)
+    if (first == "-") {
+        neg = true
+        i = 1
+    } else if (first == "+") {
+        i = 1
+    }
+    if (i >= n) {
+        return fallback
+    }
+    int acc = 0
+    while (i < n) {
+        str ch = s.slice(i, i + 1)
+        int d = _digit_val(ch)
+        if (d < 0) {
+            return fallback
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if (neg) {
+        return 0 - acc
+    }
+    return acc
+}
+
+blueprint DotEnv {
+    list<str> entry_keys = []
+    list<str> entry_vals = []
+
+    static fn create() -> DotEnv {
+        new DotEnv env()
+        env.entry_keys = []
+        env.entry_vals = []
+        return env
+    }
+
+    fn _index_of(str key) -> int {
+        int i = 0
+        int n = self.entry_keys.length()
+        while (i < n) {
+            if (self.entry_keys[i] == key) {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    fn has(str key) -> bool {
+        return self._index_of(key) >= 0
+    }
+
+    fn get(str key, str fallback) -> str {
+        int idx = self._index_of(key)
+        if (idx < 0) {
+            return fallback
+        }
+        return self.entry_vals[idx]
+    }
+
+    fn get_int(str key, int fallback) -> int {
+        int idx = self._index_of(key)
+        if (idx < 0) {
+            return fallback
+        }
+        return _parse_int_or(self.entry_vals[idx], fallback)
+    }
+
+    fn get_bool(str key, bool fallback) -> bool {
+        int idx = self._index_of(key)
+        if (idx < 0) {
+            return fallback
+        }
+        str s = _trim(self.entry_vals[idx]).lower()
+        if (s == "true" or s == "1" or s == "yes" or s == "on") {
+            return true
+        }
+        if (s == "false" or s == "0" or s == "no" or s == "off") {
+            return false
+        }
+        return fallback
+    }
+
+    fn set(str key, str val) {
+        int idx = self._index_of(key)
+        if (idx >= 0) {
+            self.entry_vals[idx] = val
+            return
+        }
+        self.entry_keys.push(key)
+        self.entry_vals.push(val)
+    }
+
+    fn keys() -> list<str> {
+        list<str> out = []
+        int i = 0
+        int n = self.entry_keys.length()
+        while (i < n) {
+            out.push(self.entry_keys[i])
+            i += 1
+        }
+        return out
+    }
+
+    fn len() -> int {
+        return self.entry_keys.length()
+    }
+}
+
+fn new_dotenv() -> DotEnv {
+    return DotEnv.create()
+}
+
+fn _parse_double_quoted(str raw, DotEnv env, int line_no) -> (str, error) {
+    int n = raw.length()
+    ptr sb = sb_new(n)
+    int i = 1
+    bool is_closed = false
+    while (i < n) {
+        str ch = raw.slice(i, i + 1)
+        if (ch == "\"") {
+            is_closed = true
+            i += 1
+            stop
+        }
+        if (ch == "\\") {
+            if (i + 1 >= n) {
+                return ("", error("dotenv line {line_no}: trailing backslash in double-quoted value"))
+            }
+            str esc = raw.slice(i + 1, i + 2)
+            if (esc == "n") {
+                sb_append(sb, "\n")
+            } else if (esc == "t") {
+                sb_append(sb, "\t")
+            } else if (esc == "r") {
+                sb_append(sb, "\r")
+            } else if (esc == "\"") {
+                sb_append(sb, "\"")
+            } else if (esc == "\\") {
+                sb_append(sb, "\\")
+            } else if (esc == "$") {
+                sb_append(sb, "$")
+            } else {
+                sb_append(sb, "\\")
+                sb_append(sb, esc)
+            }
+            i += 2
+            skip
+        }
+        if (ch == "$" and i + 1 < n and raw.slice(i + 1, i + 2) == "\{") {
+            int j = i + 2
+            int end_brace = -1
+            while (j < n) {
+                if (raw.slice(j, j + 1) == "\}") {
+                    end_brace = j
+                    stop
+                }
+                j += 1
+            }
+            if (end_brace < 0) {
+                return ("", error("dotenv line {line_no}: unclosed variable interpolation"))
+            }
+            str var_name = raw.slice(i + 2, end_brace)
+            if (env.has(var_name)) {
+                sb_append(sb, env.get(var_name, ""))
+            }
+            i = end_brace + 1
+            skip
+        }
+        sb_append(sb, ch)
+        i += 1
+    }
+    if (not is_closed) {
+        return ("", error("dotenv line {line_no}: unclosed double-quoted value"))
+    }
+    str rest = _trim(raw.slice(i, n))
+    if (rest.length() > 0 and not _starts_with(rest, "#")) {
+        return ("", error("dotenv line {line_no}: unexpected trailing text after closing quote"))
+    }
+    return (sb_to_str(sb), none)
+}
+
+fn _parse_single_quoted(str raw, int line_no) -> (str, error) {
+    int n = raw.length()
+    int close_idx = -1
+    int i = 1
+    while (i < n) {
+        if (raw.slice(i, i + 1) == "'") {
+            close_idx = i
+            stop
+        }
+        i += 1
+    }
+    if (close_idx < 0) {
+        return ("", error("dotenv line {line_no}: unclosed single-quoted value"))
+    }
+    str rest = _trim(raw.slice(close_idx + 1, n))
+    if (rest.length() > 0 and not _starts_with(rest, "#")) {
+        return ("", error("dotenv line {line_no}: unexpected trailing text after closing quote"))
+    }
+    return (raw.slice(1, close_idx), none)
+}
+
+fn _strip_inline_comment(str raw) -> str {
+    int n = raw.length()
+    if (n == 0) {
+        return ""
+    }
+    if (raw.slice(0, 1) == "#") {
+        return ""
+    }
+    int i = 1
+    while (i < n) {
+        str ch = raw.slice(i, i + 1)
+        if (ch == "#") {
+            str prev = raw.slice(i - 1, i)
+            if (prev == " " or prev == "\t") {
+                return _trim_right(raw.slice(0, i))
+            }
+        }
+        i += 1
+    }
+    return _trim_right(raw)
+}
+
+fn parse_dotenv(str src) -> (DotEnv, error) {
+    DotEnv env = new_dotenv()
+    if (src.length() == 0) {
+        return (env, none)
+    }
+    list<str> lines = src.split("\n")
+    int i = 0
+    int n = lines.length()
+    while (i < n) {
+        int line_no = i + 1
+        str line = _trim(lines[i])
+        if (line.length() == 0 or _starts_with(line, "#")) {
+            i += 1
+            skip
+        }
+        if (_starts_with(line, "export ") or _starts_with(line, "export\t")) {
+            line = _trim_left(line.slice(6, line.length()))
+        }
+        int eq_idx = _find_char(line, "=")
+        if (eq_idx < 0) {
+            return (env, error("dotenv line {line_no}: missing '=' in entry"))
+        }
+        str key = _trim(line.slice(0, eq_idx))
+        if (key.length() == 0) {
+            return (env, error("dotenv line {line_no}: empty key"))
+        }
+        str raw_val = _trim_left(line.slice(eq_idx + 1, line.length()))
+        str val = ""
+        error err = none
+        if (raw_val.length() > 0 and raw_val.slice(0, 1) == "\"") {
+            val, err = _parse_double_quoted(raw_val, env, line_no)
+            if (err != none) {
+                return (env, err)
+            }
+        } else if (raw_val.length() > 0 and raw_val.slice(0, 1) == "'") {
+            val, err = _parse_single_quoted(raw_val, line_no)
+            if (err != none) {
+                return (env, err)
+            }
+        } else {
+            val = _strip_inline_comment(raw_val)
+        }
+        env.set(key, val)
+        i += 1
+    }
+    return (env, none)
+}
+
+fn load_dotenv_file(str path) -> (DotEnv, error) {
+    str content = ""
+    error err = none
+    content, err = read(path)
+    if (err != none) {
+        return (new_dotenv(), err)
+    }
+    return parse_dotenv(content)
+}
+
+fn _needs_quoting(str val) -> bool {
+    int n = val.length()
+    if (n == 0) {
+        return false
+    }
+    int i = 0
+    while (i < n) {
+        str ch = val.slice(i, i + 1)
+        if (ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == "\"" or ch == "'" or ch == "#" or ch == "\\" or ch == "$" or ch == "=") {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn _escape_double_quoted(str val) -> str {
+    int n = val.length()
+    ptr sb = sb_new(n + 8)
+    int i = 0
+    while (i < n) {
+        str ch = val.slice(i, i + 1)
+        if (ch == "\\") {
+            sb_append(sb, "\\\\")
+        } else if (ch == "\"") {
+            sb_append(sb, "\\\"")
+        } else if (ch == "\n") {
+            sb_append(sb, "\\n")
+        } else if (ch == "\t") {
+            sb_append(sb, "\\t")
+        } else if (ch == "\r") {
+            sb_append(sb, "\\r")
+        } else if (ch == "$") {
+            sb_append(sb, "\\$")
+        } else {
+            sb_append(sb, ch)
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn encode_dotenv(DotEnv env) -> str {
+    list<str> ks = env.keys()
+    int n = ks.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr sb = sb_new(n * 32)
+    int i = 0
+    while (i < n) {
+        str k = ks[i]
+        str v = env.get(k, "")
+        sb_append(sb, k)
+        sb_append(sb, "=")
+        if (_needs_quoting(v)) {
+            if (v.contains("$") and not v.contains("'") and not v.contains("\n") and not v.contains("\r")) {
+                sb_append(sb, "'")
+                sb_append(sb, v)
+                sb_append(sb, "'")
+            } else {
+                sb_append(sb, "\"")
+                sb_append(sb, _escape_double_quoted(v))
+                sb_append(sb, "\"")
+            }
+        } else {
+            sb_append(sb, v)
+        }
+        sb_append(sb, "\n")
+        i += 1
+    }
+    return sb_to_str(sb)
+}

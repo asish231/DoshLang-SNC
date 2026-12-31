@@ -1,0 +1,213 @@
+// Glob pattern matching and filesystem filtering.
+// Supports:
+//   *        matches any sequence of characters except '/'
+//   **       matches any sequence of characters including '/'
+//            ('**/' also matches zero directory segments)
+//   ?        matches any single character except '/'
+//   [abc]    matches any single character in the set
+//   [!abc]   matches any single non-'/' character not in the set
+//   [a-z]    matches any single character in the inclusive range
+
+use std.file
+
+// Find the index of the closing ']' for a character class starting at `open_idx`.
+// Returns -1 if no closing ']' is found.
+fn find_class_end(str pattern, int open_idx) -> int {
+    int n = pattern.length()
+    int k = open_idx + 1
+    if (k < n and pattern.slice(k, k + 1) == "!") {
+        k += 1
+    }
+    // A ']' immediately after '[' or '[!' is treated as a literal character.
+    if (k < n and pattern.slice(k, k + 1) == "]") {
+        k += 1
+    }
+    while (k < n) {
+        if (pattern.slice(k, k + 1) == "]") {
+            return k
+        }
+        k += 1
+    }
+    return -1
+}
+
+// Match a single character `ch` against the character class pattern[open_idx..=close_idx].
+fn match_char_class(str pattern, int open_idx, int close_idx, str ch) -> bool {
+    if (ch == "/") {
+        return false
+    }
+    int k = open_idx + 1
+    bool negated = false
+    if (k < close_idx and pattern.slice(k, k + 1) == "!") {
+        negated = true
+        k += 1
+    }
+    bool found = false
+    while (k < close_idx) {
+        str lo = pattern.slice(k, k + 1)
+        if (k + 2 < close_idx and pattern.slice(k + 1, k + 2) == "-") {
+            str hi = pattern.slice(k + 2, k + 3)
+            if (ch >= lo and ch <= hi) {
+                found = true
+            }
+            k += 3
+        } else {
+            if (ch == lo) {
+                found = true
+            }
+            k += 1
+        }
+    }
+    if (negated) {
+        return not found
+    }
+    return found
+}
+
+fn glob_match_memo(str pattern, int pn, int pi, str text, int tn, int ti, list<int> memo) -> bool {
+    int key = pi * (tn + 1) + ti
+    int cached = memo[key]
+    if (cached != -1) {
+        return cached == 1
+    }
+
+    bool res = false
+    if (pi == pn) {
+        res = (ti == tn)
+    } else {
+        str pc = pattern.slice(pi, pi + 1)
+        if (pc == "*") {
+            if (pi + 1 < pn and pattern.slice(pi + 1, pi + 2) == "*") {
+                // Handle '**' (and '**/' matching zero directories).
+                bool is_dir_glob = (pi + 2 < pn and pattern.slice(pi + 2, pi + 3) == "/")
+                if (is_dir_glob) {
+                    if (glob_match_memo(pattern, pn, pi + 3, text, tn, ti, memo)) {
+                        res = true
+                    } else if (ti < tn) {
+                        res = glob_match_memo(pattern, pn, pi, text, tn, ti + 1, memo)
+                    }
+                } else {
+                    if (glob_match_memo(pattern, pn, pi + 2, text, tn, ti, memo)) {
+                        res = true
+                    } else if (ti < tn) {
+                        res = glob_match_memo(pattern, pn, pi, text, tn, ti + 1, memo)
+                    }
+                }
+            } else {
+                // Single '*' matches any characters except '/'.
+                if (glob_match_memo(pattern, pn, pi + 1, text, tn, ti, memo)) {
+                    res = true
+                } else if (ti < tn and text.slice(ti, ti + 1) != "/") {
+                    res = glob_match_memo(pattern, pn, pi, text, tn, ti + 1, memo)
+                }
+            }
+        } else if (pc == "?") {
+            if (ti < tn and text.slice(ti, ti + 1) != "/") {
+                res = glob_match_memo(pattern, pn, pi + 1, text, tn, ti + 1, memo)
+            }
+        } else if (pc == "[") {
+            int close_idx = find_class_end(pattern, pi)
+            if (close_idx != -1) {
+                if (ti < tn) {
+                    str tc = text.slice(ti, ti + 1)
+                    if (match_char_class(pattern, pi, close_idx, tc)) {
+                        res = glob_match_memo(pattern, pn, close_idx + 1, text, tn, ti + 1, memo)
+                    }
+                }
+            } else {
+                // Unclosed '[' is matched literally.
+                if (ti < tn and text.slice(ti, ti + 1) == "[") {
+                    res = glob_match_memo(pattern, pn, pi + 1, text, tn, ti + 1, memo)
+                }
+            }
+        } else {
+            if (ti < tn and text.slice(ti, ti + 1) == pc) {
+                res = glob_match_memo(pattern, pn, pi + 1, text, tn, ti + 1, memo)
+            }
+        }
+    }
+
+    if (res) {
+        memo[key] = 1
+    } else {
+        memo[key] = 0
+    }
+    return res
+}
+
+// Match `text` against glob `pattern`.
+fn glob_match(str pattern, str text) -> bool {
+    int pn = pattern.length()
+    int tn = text.length()
+    int total = (pn + 1) * (tn + 1)
+    list<int> memo = []
+    int i = 0
+    while (i < total) {
+        memo.push(-1)
+        i += 1
+    }
+    return glob_match_memo(pattern, pn, 0, text, tn, 0, memo)
+}
+
+// Return all strings in `paths` that match glob `pattern`.
+fn glob_filter(str pattern, list<str> paths) -> list<str> {
+    list<str> out = []
+    int i = 0
+    int n = paths.length()
+    while (i < n) {
+        str p = paths[i]
+        if (glob_match(pattern, p)) {
+            out.push(p)
+        }
+        i += 1
+    }
+    return out
+}
+
+// Strip trailing '/' characters from `root` (except when `root` is "/").
+fn normalize_root(str root) -> str {
+    int n = root.length()
+    while (n > 1 and root.slice(n - 1, n) == "/") {
+        n -= 1
+    }
+    return root.slice(0, n)
+}
+
+// Convert a walked path under `root` to a path relative to `root`.
+fn relative_to_root(str root, str full) -> str {
+    if (root == "/") {
+        if (full.length() > 0 and full.slice(0, 1) == "/") {
+            return full.slice(1, full.length())
+        }
+        return full
+    }
+    str prefix = root + "/"
+    int plen = prefix.length()
+    if (full.length() >= plen and full.slice(0, plen) == prefix) {
+        return full.slice(plen, full.length())
+    }
+    return full
+}
+
+// Walk `root_dir` via std.file.walk_files and return relative paths matching `pattern`.
+fn glob_files(str root_dir, str pattern) -> (list<str>, error) {
+    list<str> walked = []
+    error err = none
+    walked, err = walk_files(root_dir)
+    if (err != none) {
+        list<str> empty = []
+        return (empty, err)
+    }
+    str norm_root = normalize_root(root_dir)
+    list<str> out = []
+    int i = 0
+    int n = walked.length()
+    while (i < n) {
+        str rel = relative_to_root(norm_root, walked[i])
+        if (glob_match(pattern, rel)) {
+            out.push(rel)
+        }
+        i += 1
+    }
+    return (out, none)
+}

@@ -1,0 +1,126 @@
+use dotenv.dotenv
+use std.test
+use std.file
+
+fn test_basic_and_accessors() {
+    str src = "# comment line\n\nHOST=localhost\nPORT=8080 # server port\nDEBUG=true\nOFF=no\nNEG=-42\nEMPTY=\nURL=https://example.com#frag\n"
+    DotEnv env = new_dotenv()
+    error err = none
+    env, err = parse_dotenv(src)
+    assert_ok(err)
+
+    assert_eq_int(env.len(), 7)
+    assert_true(env.has("HOST"))
+    assert_false(env.has("MISSING"))
+    assert_eq_str(env.get("HOST", "none"), "localhost")
+    assert_eq_str(env.get("MISSING", "fallback"), "fallback")
+    assert_eq_int(env.get_int("PORT", 0), 8080)
+    assert_eq_int(env.get_int("NEG", 0), -42)
+    assert_eq_int(env.get_int("HOST", 99), 99)
+    assert_eq_int(env.get_int("MISSING", 123), 123)
+    assert_eq_bool(env.get_bool("DEBUG", false), true)
+    assert_eq_bool(env.get_bool("OFF", true), false)
+    assert_eq_bool(env.get_bool("HOST", true), true)
+    assert_eq_bool(env.get_bool("MISSING", false), false)
+    assert_eq_str(env.get("EMPTY", "x"), "")
+    assert_eq_str(env.get("URL", ""), "https://example.com#frag")
+
+    env.set("HOST", "127.0.0.1")
+    assert_eq_str(env.get("HOST", ""), "127.0.0.1")
+    assert_eq_int(env.len(), 7)
+
+    list<str> ks = env.keys()
+    assert_eq_int(ks.length(), 7)
+    assert_eq_str(ks[0], "HOST")
+    assert_eq_str(ks[1], "PORT")
+}
+
+fn test_export_quotes_and_interpolation() {
+    str src = "export BASE=https://api.example.com\nexport VERSION=v2\nENDPOINT=\"$\{BASE\}/$\{VERSION\}/users\"\nGREETING=\"hello\\n\\t\\\"world\\\"\\\\end\"\nLITERAL='$\{BASE\}\\nraw'\nMISSING_VAR=\"pre-$\{NOPE\}-post\"\nCOMMENTED=\"quoted # hash\" # trailing comment\n"
+    DotEnv env = new_dotenv()
+    error err = none
+    env, err = parse_dotenv(src)
+    assert_ok(err)
+
+    assert_eq_str(env.get("BASE", ""), "https://api.example.com")
+    assert_eq_str(env.get("VERSION", ""), "v2")
+    assert_eq_str(env.get("ENDPOINT", ""), "https://api.example.com/v2/users")
+    assert_eq_str(env.get("GREETING", ""), "hello\n\t\"world\"\\end")
+    assert_eq_str(env.get("LITERAL", ""), "$\{BASE\}\\nraw")
+    assert_eq_str(env.get("MISSING_VAR", ""), "pre--post")
+    assert_eq_str(env.get("COMMENTED", ""), "quoted # hash")
+}
+
+fn test_file_loader_and_cleanup() {
+    str tmp_path = "/tmp/sn_dotenv_test_sample.env"
+    str contents = "# temp env\nAPP_NAME=snlang\nWORKERS=4\nENABLE_CACHE=yes\n"
+    assert_ok(write(tmp_path, contents))
+
+    DotEnv env = new_dotenv()
+    error err = none
+    env, err = load_dotenv_file(tmp_path)
+    assert_ok(remove_if_exists(tmp_path))
+
+    assert_ok(err)
+    assert_eq_int(env.len(), 3)
+    assert_eq_str(env.get("APP_NAME", ""), "snlang")
+    assert_eq_int(env.get_int("WORKERS", 0), 4)
+    assert_eq_bool(env.get_bool("ENABLE_CACHE", false), true)
+
+    // Missing file returns an error
+    DotEnv missing = new_dotenv()
+    error merr = none
+    missing, merr = load_dotenv_file("/tmp/sn_dotenv_definitely_missing_99999.env")
+    assert_err(merr)
+}
+
+fn test_encode_roundtrip() {
+    DotEnv env = new_dotenv()
+    env.set("SIMPLE", "value")
+    env.set("SPACED", "hello world")
+    env.set("MULTILINE", "line1\nline2\tend")
+    env.set("QUOTED", "say \"hi\" \\ bye")
+    env.set("HASHY", "a # b")
+    env.set("DOLLAR", "$\{NOT_EXPANDED\}")
+    env.set("EMPTY", "")
+
+    str encoded = encode_dotenv(env)
+    DotEnv decoded = new_dotenv()
+    error err = none
+    decoded, err = parse_dotenv(encoded)
+    assert_ok(err)
+
+    assert_eq_int(decoded.len(), env.len())
+    assert_eq_str(decoded.get("SIMPLE", ""), "value")
+    assert_eq_str(decoded.get("SPACED", ""), "hello world")
+    assert_eq_str(decoded.get("MULTILINE", ""), "line1\nline2\tend")
+    assert_eq_str(decoded.get("QUOTED", ""), "say \"hi\" \\ bye")
+    assert_eq_str(decoded.get("HASHY", ""), "a # b")
+    assert_eq_str(decoded.get("DOLLAR", ""), "$\{NOT_EXPANDED\}")
+    assert_eq_str(decoded.get("EMPTY", "x"), "")
+}
+
+fn test_invalid_lines() {
+    DotEnv env = new_dotenv()
+    error err = none
+
+    env, err = parse_dotenv("GOOD=1\nINVALID_NO_EQUALS\n")
+    assert_err(err)
+
+    env, err = parse_dotenv("=missing_key\n")
+    assert_err(err)
+
+    env, err = parse_dotenv("A=\"unclosed\n")
+    assert_err(err)
+
+    env, err = parse_dotenv("A='unclosed\n")
+    assert_err(err)
+}
+
+fn main() {
+    test_basic_and_accessors()
+    test_export_quotes_and_interpolation()
+    test_file_loader_and_cleanup()
+    test_encode_roundtrip()
+    test_invalid_lines()
+}

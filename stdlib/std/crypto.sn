@@ -2,17 +2,19 @@
 // and PBKDF2-HMAC-SHA256 (RFC 2898).
 // Benchmarked against Go `crypto/{sha256,sha512,hmac,subtle,hkdf,pbkdf2}`.
 
+fn hex_nibble_byte(int nib) -> int {
+    if (nib < 10) { return 48 + nib }
+    return 87 + nib
+}
+
 fn digest_to_hex(ptr ba) -> str {
     int n = bytearray_len(ba)
-    str digits = "0123456789abcdef"
     ptr sb = sb_new(n * 2)
     int i = 0
     while (i < n) {
         int v = bytearray_get(ba, i)
-        int hi = (v >> 4) & 0x0F
-        int lo = v & 0x0F
-        sb_append(sb, digits.slice(hi, hi + 1))
-        sb_append(sb, digits.slice(lo, lo + 1))
+        sb_append_byte(sb, hex_nibble_byte((v >> 4) & 0x0F))
+        sb_append_byte(sb, hex_nibble_byte(v & 0x0F))
         i += 1
     }
     return sb_to_str(sb)
@@ -86,12 +88,10 @@ fn crc32_extend(int seed, str data) -> int {
 
 fn crc32_hex(str data) -> str {
     int v = digest_crc32(data)
-    str digits = "0123456789abcdef"
     ptr sb = sb_new(8)
     int shift = 28
     while (shift >= 0) {
-        int nib = (v >> shift) & 0x0F
-        sb_append(sb, digits.slice(nib, nib + 1))
+        sb_append_byte(sb, hex_nibble_byte((v >> shift) & 0x0F))
         shift -= 4
     }
     return sb_to_str(sb)

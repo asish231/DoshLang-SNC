@@ -315,10 +315,12 @@ fn center(str s, int width, str fill) -> str {
 fn reverse(str s) -> str {
     int n = s.length()
     if (n <= 1) { return s }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
     ptr sb = sb_new(n)
-    int i = n - 1
+    int i = bytearray_len(ba) - 1
     while (i >= 0) {
-        sb_append(sb, s.slice(i, i + 1))
+        sb_append_byte(sb, bytearray_get(ba, i))
         i -= 1
     }
     return sb_to_str(sb)
@@ -647,15 +649,25 @@ fn format_int_radix(int n, int base) -> str {
     bool neg = n < 0
     int v = n
     if (neg) { v = 0 - v }
-    str digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    ptr sb = sb_new(32)
+    ptr rev = bytearray_new(32)
     while (v > 0) {
         int rem = v % base
-        sb_append(sb, digits.slice(rem, rem + 1))
+        if (rem < 10) {
+            bytearray_push(rev, 48 + rem)
+        } else {
+            bytearray_push(rev, 87 + rem)
+        }
         v = v / base
     }
-    if (neg) { sb_append(sb, "-") }
-    return reverse(sb_to_str(sb))
+    int len = bytearray_len(rev)
+    ptr sb = sb_new(len + 1)
+    if (neg) { sb_append_byte(sb, 45) }
+    int i = len - 1
+    while (i >= 0) {
+        sb_append_byte(sb, bytearray_get(rev, i))
+        i -= 1
+    }
+    return sb_to_str(sb)
 }
 
 // ============================================================================

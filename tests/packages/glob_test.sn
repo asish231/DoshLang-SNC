@@ -1,0 +1,166 @@
+use glob.glob
+use std.test
+use std.file
+
+fn list_contains(list<str> items, str target) -> bool {
+    int i = 0
+    int n = items.length()
+    while (i < n) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn main() {
+    // 1. Exact literals and empty strings
+    assert_true(glob_match("", ""))
+    assert_false(glob_match("", "a"))
+    assert_true(glob_match("hello.sn", "hello.sn"))
+    assert_false(glob_match("hello.sn", "hello.txt"))
+
+    // 2. Single wildcard '*' (does not cross '/')
+    assert_true(glob_match("*.sn", "main.sn"))
+    assert_true(glob_match("*.sn", ".sn"))
+    assert_false(glob_match("*.sn", "src/main.sn"))
+    assert_true(glob_match("src/*.sn", "src/main.sn"))
+    assert_false(glob_match("src/*.sn", "src/sub/main.sn"))
+    assert_true(glob_match("foo*bar", "foobar"))
+    assert_true(glob_match("foo*bar", "foo123bar"))
+    assert_false(glob_match("foo*bar", "foo/bar"))
+
+    // 3. Single-character wildcard '?' (does not match '/')
+    assert_true(glob_match("a?c", "abc"))
+    assert_true(glob_match("a?c", "a1c"))
+    assert_false(glob_match("a?c", "ac"))
+    assert_false(glob_match("a?c", "abbc"))
+    assert_false(glob_match("a?c", "a/c"))
+    assert_true(glob_match("file_?.txt", "file_1.txt"))
+
+    // 4. Double wildcard '**' (crosses '/')
+    assert_true(glob_match("**", ""))
+    assert_true(glob_match("**", "a/b/c.sn"))
+    assert_true(glob_match("**/*.sn", "main.sn"))
+    assert_true(glob_match("**/*.sn", "src/main.sn"))
+    assert_true(glob_match("**/*.sn", "src/a/b/main.sn"))
+    assert_false(glob_match("**/*.sn", "src/a/b/main.txt"))
+    assert_true(glob_match("src/**/*.sn", "src/main.sn"))
+    assert_true(glob_match("src/**/*.sn", "src/a/main.sn"))
+    assert_true(glob_match("src/**/*.sn", "src/a/b/main.sn"))
+    assert_false(glob_match("src/**/*.sn", "other/a/main.sn"))
+    assert_true(glob_match("a/**/b", "a/b"))
+    assert_true(glob_match("a/**/b", "a/x/y/b"))
+    assert_true(glob_match("docs/**", "docs/guide/intro.md"))
+    assert_true(glob_match("a**b", "a/x/y/b"))
+
+    // 5. Character classes: [abc], [!abc], [a-z]
+    assert_true(glob_match("file[abc].txt", "filea.txt"))
+    assert_true(glob_match("file[abc].txt", "filec.txt"))
+    assert_false(glob_match("file[abc].txt", "filed.txt"))
+    assert_false(glob_match("file[abc].txt", "file/.txt"))
+
+    assert_true(glob_match("file[!abc].txt", "filed.txt"))
+    assert_true(glob_match("file[!abc].txt", "file9.txt"))
+    assert_false(glob_match("file[!abc].txt", "filea.txt"))
+    assert_false(glob_match("file[!abc].txt", "fileb.txt"))
+    assert_false(glob_match("file[!abc].txt", "file/.txt"))
+
+    assert_true(glob_match("item[a-z].sn", "itema.sn"))
+    assert_true(glob_match("item[a-z].sn", "itemm.sn"))
+    assert_true(glob_match("item[a-z].sn", "itemz.sn"))
+    assert_false(glob_match("item[a-z].sn", "itemA.sn"))
+    assert_false(glob_match("item[a-z].sn", "item5.sn"))
+
+    assert_true(glob_match("v[0-9].[0-9]", "v1.2"))
+    assert_false(glob_match("v[0-9].[0-9]", "v1.a"))
+    assert_true(glob_match("[!0-9]*", "alpha.txt"))
+    assert_false(glob_match("[!0-9]*", "1alpha.txt"))
+
+    // Unclosed '[' treated literally
+    assert_true(glob_match("[abc", "[abc"))
+    assert_false(glob_match("[abc", "a"))
+
+    // 6. glob_filter
+    list<str> paths = [
+        "README.md",
+        "main.sn",
+        "src/lib.sn",
+        "src/util/str.sn",
+        "src/util/str.txt",
+        "test/a1.sn",
+        "test/a2.sn",
+        "test/b1.sn"
+    ]
+    list<str> sn_all = glob_filter("**/*.sn", paths)
+    assert_eq_int(sn_all.length(), 6)
+    assert_true(list_contains(sn_all, "main.sn"))
+    assert_true(list_contains(sn_all, "src/lib.sn"))
+    assert_true(list_contains(sn_all, "src/util/str.sn"))
+    assert_false(list_contains(sn_all, "README.md"))
+    assert_false(list_contains(sn_all, "src/util/str.txt"))
+
+    list<str> top_sn = glob_filter("*.sn", paths)
+    assert_eq_int(top_sn.length(), 1)
+    assert_eq_str(top_sn[0], "main.sn")
+
+    list<str> test_a = glob_filter("test/a[0-9].sn", paths)
+    assert_eq_int(test_a.length(), 2)
+    assert_true(list_contains(test_a, "test/a1.sn"))
+    assert_true(list_contains(test_a, "test/a2.sn"))
+
+    // 7. glob_files on a real temp directory
+    str root = "/tmp/sn_glob_pkg_test_dir"
+    str dir_src = "/tmp/sn_glob_pkg_test_dir/src"
+    str dir_sub = "/tmp/sn_glob_pkg_test_dir/src/sub"
+    assert_ok(ensure_dir(dir_sub))
+
+    str f1 = "/tmp/sn_glob_pkg_test_dir/top.sn"
+    str f2 = "/tmp/sn_glob_pkg_test_dir/notes.txt"
+    str f3 = "/tmp/sn_glob_pkg_test_dir/src/a1.sn"
+    str f4 = "/tmp/sn_glob_pkg_test_dir/src/sub/b2.sn"
+    str f5 = "/tmp/sn_glob_pkg_test_dir/src/sub/data.csv"
+
+    assert_ok(write(f1, "top"))
+    assert_ok(write(f2, "notes"))
+    assert_ok(write(f3, "a1"))
+    assert_ok(write(f4, "b2"))
+    assert_ok(write(f5, "data"))
+
+    error err = none
+    list<str> matched = []
+
+    matched, err = glob_files(root, "*.sn")
+    assert_ok(err)
+    assert_eq_int(matched.length(), 1)
+    assert_eq_str(matched[0], "top.sn")
+
+    matched, err = glob_files(root, "**/*.sn")
+    assert_ok(err)
+    assert_eq_int(matched.length(), 3)
+    assert_true(list_contains(matched, "top.sn"))
+    assert_true(list_contains(matched, "src/a1.sn"))
+    assert_true(list_contains(matched, "src/sub/b2.sn"))
+
+    matched, err = glob_files(root, "src/**/[a-z][0-9].sn")
+    assert_ok(err)
+    assert_eq_int(matched.length(), 2)
+    assert_true(list_contains(matched, "src/a1.sn"))
+    assert_true(list_contains(matched, "src/sub/b2.sn"))
+
+    matched, err = glob_files(root, "**/*.csv")
+    assert_ok(err)
+    assert_eq_int(matched.length(), 1)
+    assert_eq_str(matched[0], "src/sub/data.csv")
+
+    // Cleanup temp directory
+    assert_ok(remove_if_exists(f1))
+    assert_ok(remove_if_exists(f2))
+    assert_ok(remove_if_exists(f3))
+    assert_ok(remove_if_exists(f4))
+    assert_ok(remove_if_exists(f5))
+    assert_ok(rmdir(dir_sub))
+    assert_ok(rmdir(dir_src))
+    assert_ok(rmdir(root))
+}
