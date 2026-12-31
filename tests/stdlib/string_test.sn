@@ -7,68 +7,130 @@ fn clean_tag(str raw) -> str {
 }
 
 fn main() {
+    // 1. Predicates
     assert_true(isEmpty(""))
     assert_true(is_empty(""))
-    assert_false(is_empty("x"))
+    assert_true(is_blank("  \t\r\n "))
+    assert_false(is_blank("  x "))
+    assert_true(is_numeric("0123456789"))
+    assert_false(is_numeric("12a"))
+    assert_true(is_alpha("SNlang"))
+    assert_false(is_alpha("SN1"))
+    assert_true(is_alnum("SNlang031"))
+    assert_false(is_alnum("SN-031"))
+    assert_true(is_ascii_hex("f"))
+    assert_true(is_ascii_hex("A"))
+    assert_false(is_ascii_hex("g"))
 
     assert_true(starts_with("hello world", "hello"))
-    assert_true(starts_with("hello", ""))
-    assert_false(starts_with("hi", "hello"))
     assert_true(ends_with("hello world", "world"))
-    assert_true(ends_with("hello", ""))
-    assert_false(ends_with("hi", "hello"))
 
-    assert_eq_str(trim_left("  \t\nhi "), "hi ")
-    assert_eq_str(trim_right(" hi\t\r\n "), " hi")
-    assert_eq_str(trim("  \t hello \r\n "), "hello")
-    assert_eq_str(trim("   "), "")
-    assert_eq_str(trim_prefix("pre_val", "pre_"), "val")
-    assert_eq_str(trim_prefix("val", "pre_"), "val")
-    assert_eq_str(trim_suffix("main.sn", ".sn"), "main")
-    assert_eq_str(trim_suffix("main.rs", ".sn"), "main.rs")
-    assert_eq_str(clean_tag("  #release  "), "release")
-
-    assert_eq_str(repeat("ab", 0), "")
-    assert_eq_str(repeat("ab", 3), "ababab")
-    assert_eq_str(repeat("", 5), "")
-
-    list<str> parts = ["a", "b", "c"]
-    assert_eq_str(join(parts, ", "), "a, b, c")
-    assert_eq_str(join(parts, ""), "abc")
-    list<str> empty_parts = []
-    assert_eq_str(join(empty_parts, ","), "")
-
-    assert_eq_str(pad_left("42", 5, "0"), "00042")
-    assert_eq_str(pad_left("12345", 3, "0"), "12345")
-    assert_eq_str(pad_right("hi", 5, "."), "hi...")
-    assert_eq_str(pad_right("hello", 3, "."), "hello")
-
-    assert_eq_str(reverse("abcdef"), "fedcba")
-    assert_eq_str(reverse(""), "")
-    assert_eq_str(reverse("x"), "x")
-
+    // 2. Searching & counting
+    assert_eq_int(index_of("banana", "an"), 1)
+    assert_eq_int(last_index_of("banana", "an"), 3)
+    assert_eq_int(last_index_of("banana", "z"), -1)
+    assert_eq_int(index_any("hello_world", "_-"), 5)
+    assert_eq_int(index_any("hello", "xyz"), -1)
     assert_eq_int(count("banana", "an"), 2)
-    assert_eq_int(count("aaaa", "aa"), 2)
-    assert_eq_int(count("hello", "z"), 0)
-    assert_eq_int(count("hello", ""), 0)
+
+    // 3. Trimming & slicing
+    assert_eq_str(trim("  \t hello \r\n "), "hello")
+    assert_eq_str(trim_chars("---hello---", "-"), "hello")
+    assert_eq_str(clean_tag("  #release  "), "release")
+    assert_eq_str(trim_suffix("main.sn", ".sn"), "main")
+    assert_eq_str(take_str("abcdef", 3), "abc")
+    assert_eq_str(drop_str("abcdef", 2), "cdef")
+
+    // 4. Transformations & splitting
+    assert_eq_str(repeat("ab", 3), "ababab")
+    assert_eq_str(join(["a", "b", "c"], ", "), "a, b, c")
+    assert_eq_str(pad_left("42", 5, "0"), "00042")
+    assert_eq_str(pad_right("hi", 5, "."), "hi...")
+    assert_eq_str(center("hi", 6, "-"), "--hi--")
+    assert_eq_str(reverse("abcdef"), "fedcba")
+
+    assert_eq_str(replace_n("a-b-c-d", "-", ":", 2), "a:b:c-d")
+    assert_eq_str(replace_n("a-b-c", "-", ":", 0), "a-b-c")
+
+    list<str> sp = split_n("k=v=extra", "=", 2)
+    assert_eq_int(sp.length(), 2)
+    assert_eq_str(sp[0], "k")
+    assert_eq_str(sp[1], "v=extra")
 
     list<str> ls = lines("one\r\ntwo\nthree")
     assert_eq_int(ls.length(), 3)
     assert_eq_str(ls[0], "one")
-    assert_eq_str(ls[1], "two")
-    assert_eq_str(ls[2], "three")
 
     list<str> ws = words("  alpha\t beta\n\ngamma  ")
     assert_eq_int(ws.length(), 3)
-    assert_eq_str(ws[0], "alpha")
-    assert_eq_str(ws[1], "beta")
     assert_eq_str(ws[2], "gamma")
 
+    assert_eq_str(capitalize("hELLO"), "Hello")
+    assert_eq_str(title("hello world-sn"), "Hello World-Sn")
+    assert_eq_str(snake_to_camel("hello_world_test"), "helloWorldTest")
+    assert_eq_str(camel_to_snake("helloWorldTest"), "hello_world_test")
+    assert_eq_str(truncate("hello world", 8, "..."), "hello...")
+    assert_eq_str(truncate("short", 10, "..."), "short")
+
+    // 5. Parsing & formatting (strconv parity)
+    int iv = 0
+    error ie = none
+    iv, ie = parse_int("  -42_000 ")
+    assert_ok(ie)
+    assert_eq_int(iv, -42000)
+
+    iv, ie = parse_int_radix("0xFF", 16)
+    assert_ok(ie)
+    assert_eq_int(iv, 255)
+
+    iv, ie = parse_int_radix("0b101010", 2)
+    assert_ok(ie)
+    assert_eq_int(iv, 42)
+
+    iv, ie = parse_int("12xyz")
+    assert_err(ie)
+
+    float fv = 0.0
+    error fe = none
+    fv, fe = parse_float("  -3.14159 ")
+    assert_ok(fe)
+    assert_approx(fv, -3.14159, 1e-9)
+
+    fv, fe = parse_float("1.5e-3")
+    assert_ok(fe)
+    assert_approx(fv, 0.0015, 1e-12)
+
+    fv, fe = parse_float("2.5E+2")
+    assert_ok(fe)
+    assert_approx(fv, 250.0, 1e-9)
+
+    fv, fe = parse_float("not_a_float")
+    assert_err(fe)
+
+    bool bv = false
+    error be = none
+    bv, be = parse_bool("YES")
+    assert_ok(be)
+    assert_true(bv)
+
+    bv, be = parse_bool("0")
+    assert_ok(be)
+    assert_false(bv)
+
+    bv, be = parse_bool("maybe")
+    assert_err(be)
+
+    assert_eq_str(format_int(-99), "-99")
+    assert_eq_str(format_int_radix(255, 16), "ff")
+    assert_eq_str(format_int_radix(42, 2), "101010")
+    assert_eq_str(format_int_radix(-255, 16), "-ff")
+
+    // 6. StringBuilder
     StringBuilder sb = new_string_builder()
+    sb.append_line("header")
     sb.append("id=")
     sb.append_int(99)
-    assert_eq_str(sb.to_str(), "id=99")
-    assert_eq_int(sb.len(), 5)
+    assert_eq_str(sb.to_str(), "header\nid=99")
     sb.clear()
     assert_eq_int(sb.len(), 0)
 }

@@ -1,24 +1,105 @@
-// String utilities and StringBuilder.
+// Complete string manipulation, parsing (strconv), and StringBuilder module.
+// Benchmarked against Go `strings`/`strconv` and Rust `str`.
+
+// ============================================================================
+// 1. Character & String Predicates (@pure)
+// ============================================================================
 
 @pure
-fn isEmpty(str s) -> bool {
-    return s.length() == 0
+fn isEmpty(str s) -> bool { return s.length() == 0 }
+
+@pure
+fn is_empty(str s) -> bool { return s.length() == 0 }
+
+@pure
+fn is_ascii_space(str ch) -> bool {
+    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
 }
 
 @pure
-fn is_empty(str s) -> bool {
-    return s.length() == 0
+fn is_ascii_digit(str ch) -> bool {
+    return ch.length() == 1 and ch >= "0" and ch <= "9"
+}
+
+@pure
+fn is_ascii_lower(str ch) -> bool {
+    return ch.length() == 1 and ch >= "a" and ch <= "z"
+}
+
+@pure
+fn is_ascii_upper(str ch) -> bool {
+    return ch.length() == 1 and ch >= "A" and ch <= "Z"
+}
+
+@pure
+fn is_ascii_alpha(str ch) -> bool {
+    return is_ascii_lower(ch) or is_ascii_upper(ch)
+}
+
+@pure
+fn is_ascii_alnum(str ch) -> bool {
+    return is_ascii_alpha(ch) or is_ascii_digit(ch)
+}
+
+@pure
+fn is_ascii_hex(str ch) -> bool {
+    if (is_ascii_digit(ch)) { return true }
+    if (ch.length() != 1) { return false }
+    return (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
+}
+
+@pure
+fn is_blank(str s) -> bool {
+    int i = 0
+    int n = s.length()
+    while (i < n) {
+        if (not is_ascii_space(s.slice(i, i + 1))) { return false }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn is_numeric(str s) -> bool {
+    int n = s.length()
+    if (n == 0) { return false }
+    int i = 0
+    while (i < n) {
+        if (not is_ascii_digit(s.slice(i, i + 1))) { return false }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn is_alpha(str s) -> bool {
+    int n = s.length()
+    if (n == 0) { return false }
+    int i = 0
+    while (i < n) {
+        if (not is_ascii_alpha(s.slice(i, i + 1))) { return false }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn is_alnum(str s) -> bool {
+    int n = s.length()
+    if (n == 0) { return false }
+    int i = 0
+    while (i < n) {
+        if (not is_ascii_alnum(s.slice(i, i + 1))) { return false }
+        i += 1
+    }
+    return true
 }
 
 @pure
 fn starts_with(str s, str prefix) -> bool {
     int plen = prefix.length()
-    if (plen == 0) {
-        return true
-    }
-    if (s.length() < plen) {
-        return false
-    }
+    if (plen == 0) { return true }
+    if (s.length() < plen) { return false }
     return s.slice(0, plen) == prefix
 }
 
@@ -26,19 +107,70 @@ fn starts_with(str s, str prefix) -> bool {
 fn ends_with(str s, str suffix) -> bool {
     int slen = s.length()
     int suflen = suffix.length()
-    if (suflen == 0) {
-        return true
-    }
-    if (slen < suflen) {
-        return false
-    }
+    if (suflen == 0) { return true }
+    if (slen < suflen) { return false }
     return s.slice(slen - suflen, slen) == suffix
 }
 
+// ============================================================================
+// 2. Searching & Counting (@pure)
+// ============================================================================
+
 @pure
-fn is_ascii_space(str ch) -> bool {
-    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+fn index_of(str s, str sub) -> int {
+    return s.find(sub)
 }
+
+@pure
+fn last_index_of(str s, str sub) -> int {
+    int sub_len = sub.length()
+    int n = s.length()
+    if (sub_len == 0) { return n }
+    if (sub_len > n) { return -1 }
+    int i = n - sub_len
+    while (i >= 0) {
+        if (s.slice(i, i + sub_len) == sub) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+@pure
+fn index_any(str s, str chars) -> int {
+    int n = s.length()
+    int i = 0
+    while (i < n) {
+        if (chars.contains(s.slice(i, i + 1))) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+@pure
+fn count(str s, str sub) -> int {
+    int sub_len = sub.length()
+    int n = s.length()
+    if (sub_len == 0 or sub_len > n) { return 0 }
+    int hits = 0
+    int i = 0
+    while (i <= n - sub_len) {
+        if (s.slice(i, i + sub_len) == sub) {
+            hits += 1
+            i += sub_len
+        } else {
+            i += 1
+        }
+    }
+    return hits
+}
+
+// ============================================================================
+// 3. Trimming & Slicing (@pure)
+// ============================================================================
 
 @pure
 fn trim_left(str s) -> str {
@@ -47,9 +179,7 @@ fn trim_left(str s) -> str {
     while (i < n and is_ascii_space(s.slice(i, i + 1))) {
         i += 1
     }
-    if (i == 0) {
-        return s
-    }
+    if (i == 0) { return s }
     return s.slice(i, n)
 }
 
@@ -59,15 +189,27 @@ fn trim_right(str s) -> str {
     while (end > 0 and is_ascii_space(s.slice(end - 1, end))) {
         end -= 1
     }
-    if (end == s.length()) {
-        return s
-    }
+    if (end == s.length()) { return s }
     return s.slice(0, end)
 }
 
 @pure
 fn trim(str s) -> str {
     return trim_right(trim_left(s))
+}
+
+@pure
+fn trim_chars(str s, str chars) -> str {
+    int n = s.length()
+    int start = 0
+    while (start < n and chars.contains(s.slice(start, start + 1))) {
+        start += 1
+    }
+    int end = n
+    while (end > start and chars.contains(s.slice(end - 1, end))) {
+        end -= 1
+    }
+    return s.slice(start, end)
 }
 
 @pure
@@ -86,10 +228,26 @@ fn trim_suffix(str s, str suffix) -> str {
     return s
 }
 
+@pure
+fn take_str(str s, int n) -> str {
+    if (n <= 0) { return "" }
+    if (n >= s.length()) { return s }
+    return s.slice(0, n)
+}
+
+@pure
+fn drop_str(str s, int n) -> str {
+    if (n <= 0) { return s }
+    if (n >= s.length()) { return "" }
+    return s.slice(n, s.length())
+}
+
+// ============================================================================
+// 4. Transformations, Splitting & Formatting
+// ============================================================================
+
 fn repeat(str s, int n) -> str {
-    if (n <= 0 or s.length() == 0) {
-        return ""
-    }
+    if (n <= 0 or s.length() == 0) { return "" }
     ptr sb = sb_new(s.length() * n)
     int i = 0
     while (i < n) {
@@ -101,9 +259,7 @@ fn repeat(str s, int n) -> str {
 
 fn join(list<str> parts, str sep) -> str {
     int n = parts.length()
-    if (n == 0) {
-        return ""
-    }
+    if (n == 0) { return "" }
     ptr sb = sb_new(64)
     int i = 0
     while (i < n) {
@@ -118,9 +274,7 @@ fn join(list<str> parts, str sep) -> str {
 
 fn pad_left(str s, int width, str fill) -> str {
     int cur = s.length()
-    if (cur >= width or fill.length() == 0) {
-        return s
-    }
+    if (cur >= width or fill.length() == 0) { return s }
     int need = width - cur
     ptr sb = sb_new(width)
     int added = 0
@@ -129,17 +283,13 @@ fn pad_left(str s, int width, str fill) -> str {
         added += fill.length()
     }
     str pad = sb_to_str(sb)
-    if (pad.length() > need) {
-        pad = pad.slice(0, need)
-    }
+    if (pad.length() > need) { pad = pad.slice(0, need) }
     return pad + s
 }
 
 fn pad_right(str s, int width, str fill) -> str {
     int cur = s.length()
-    if (cur >= width or fill.length() == 0) {
-        return s
-    }
+    if (cur >= width or fill.length() == 0) { return s }
     int need = width - cur
     ptr sb = sb_new(width)
     sb_append(sb, s)
@@ -149,17 +299,22 @@ fn pad_right(str s, int width, str fill) -> str {
         added += fill.length()
     }
     str out = sb_to_str(sb)
-    if (out.length() > width) {
-        out = out.slice(0, width)
-    }
+    if (out.length() > width) { out = out.slice(0, width) }
     return out
+}
+
+fn center(str s, int width, str fill) -> str {
+    int cur = s.length()
+    if (cur >= width or fill.length() == 0) { return s }
+    int total = width - cur
+    int left = total / 2
+    int right = total - left
+    return pad_right(pad_left(s, cur + left, fill), width, fill)
 }
 
 fn reverse(str s) -> str {
     int n = s.length()
-    if (n <= 1) {
-        return s
-    }
+    if (n <= 1) { return s }
     ptr sb = sb_new(n)
     int i = n - 1
     while (i >= 0) {
@@ -169,24 +324,49 @@ fn reverse(str s) -> str {
     return sb_to_str(sb)
 }
 
-@pure
-fn count(str s, str sub) -> int {
-    int sub_len = sub.length()
+fn replace_n(str s, str old_s, str new_s, int limit) -> str {
+    if (limit == 0 or old_s.length() == 0) { return s }
+    if (limit < 0) { return s.replace(old_s, new_s) }
     int n = s.length()
-    if (sub_len == 0 or sub_len > n) {
-        return 0
-    }
-    int hits = 0
+    int olen = old_s.length()
+    ptr sb = sb_new(n)
     int i = 0
-    while (i <= n - sub_len) {
-        if (s.slice(i, i + sub_len) == sub) {
-            hits += 1
-            i += sub_len
+    int replaced = 0
+    while (i < n) {
+        if (replaced < limit and i + olen <= n and s.slice(i, i + olen) == old_s) {
+            sb_append(sb, new_s)
+            i += olen
+            replaced += 1
+        } else {
+            sb_append(sb, s.slice(i, i + 1))
+            i += 1
+        }
+    }
+    return sb_to_str(sb)
+}
+
+fn split_n(str s, str sep, int max_parts) -> list<str> {
+    list<str> out = []
+    if (max_parts <= 0) { return out }
+    if (max_parts == 1 or sep.length() == 0) {
+        out.push(s)
+        return out
+    }
+    int n = s.length()
+    int slen = sep.length()
+    int start = 0
+    int i = 0
+    while (i <= n - slen and out.length() < max_parts - 1) {
+        if (s.slice(i, i + slen) == sep) {
+            out.push(s.slice(start, i))
+            i += slen
+            start = i
         } else {
             i += 1
         }
     }
-    return hits
+    out.push(s.slice(start, n))
+    return out
 }
 
 fn lines(str s) -> list<str> {
@@ -214,19 +394,273 @@ fn words(str s) -> list<str> {
     int n = s.length()
     int i = 0
     while (i < n) {
-        while (i < n and is_ascii_space(s.slice(i, i + 1))) {
-            i += 1
-        }
+        while (i < n and is_ascii_space(s.slice(i, i + 1))) { i += 1 }
         int start = i
-        while (i < n and not is_ascii_space(s.slice(i, i + 1))) {
-            i += 1
-        }
+        while (i < n and not is_ascii_space(s.slice(i, i + 1))) { i += 1 }
         if (i > start) {
             out.push(s.slice(start, i))
         }
     }
     return out
 }
+
+fn capitalize(str s) -> str {
+    if (s.length() == 0) { return s }
+    return s.slice(0, 1).upper() + s.slice(1, s.length()).lower()
+}
+
+fn title(str s) -> str {
+    int n = s.length()
+    ptr sb = sb_new(n)
+    bool new_word = true
+    int i = 0
+    while (i < n) {
+        str ch = s.slice(i, i + 1)
+        if (is_ascii_space(ch) or ch == "-" or ch == "_") {
+            sb_append(sb, ch)
+            new_word = true
+        } else if (new_word) {
+            sb_append(sb, ch.upper())
+            new_word = false
+        } else {
+            sb_append(sb, ch.lower())
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn snake_to_camel(str s) -> str {
+    int n = s.length()
+    ptr sb = sb_new(n)
+    bool up_next = false
+    int i = 0
+    while (i < n) {
+        str ch = s.slice(i, i + 1)
+        if (ch == "_") {
+            if (sb_len(sb) > 0) { up_next = true }
+        } else if (up_next) {
+            sb_append(sb, ch.upper())
+            up_next = false
+        } else {
+            sb_append(sb, ch.lower())
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn camel_to_snake(str s) -> str {
+    int n = s.length()
+    ptr sb = sb_new(n + 8)
+    int i = 0
+    while (i < n) {
+        str ch = s.slice(i, i + 1)
+        if (is_ascii_upper(ch)) {
+            if (i > 0) { sb_append(sb, "_") }
+            sb_append(sb, ch.lower())
+        } else {
+            sb_append(sb, ch)
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn truncate(str s, int max_len, str suffix) -> str {
+    if (s.length() <= max_len) { return s }
+    if (max_len <= suffix.length()) { return take_str(suffix, max_len) }
+    return s.slice(0, max_len - suffix.length()) + suffix
+}
+
+// ============================================================================
+// 5. Parsing & Formatting (Go strconv / Rust FromStr parity)
+// ============================================================================
+
+fn digit_val(int b) -> int {
+    if (b >= 48 and b <= 57) { return b - 48 }
+    if (b >= 97 and b <= 122) { return b - 87 }
+    if (b >= 65 and b <= 90) { return b - 55 }
+    return -1
+}
+
+fn parse_int_radix(str raw, int base) -> (int, error) {
+    if (base < 2 or base > 36) {
+        return (0, error("parse_int_radix: base must be in 2..36"))
+    }
+    str s = trim(raw)
+    if (s.length() == 0) {
+        return (0, error("parse_int_radix: empty input"))
+    }
+    bool neg = false
+    int start = 0
+    str first = s.slice(0, 1)
+    if (first == "-") {
+        neg = true
+        start = 1
+    } else if (first == "+") {
+        start = 1
+    }
+    str body = s.slice(start, s.length())
+    if (base == 16 and (starts_with(body, "0x") or starts_with(body, "0X"))) {
+        body = body.slice(2, body.length())
+    } else if (base == 2 and (starts_with(body, "0b") or starts_with(body, "0B"))) {
+        body = body.slice(2, body.length())
+    } else if (base == 8 and (starts_with(body, "0o") or starts_with(body, "0O"))) {
+        body = body.slice(2, body.length())
+    }
+    if (body.length() == 0) {
+        return (0, error("parse_int_radix: missing digits"))
+    }
+    ptr ba = bytearray_new(body.length())
+    bytearray_append_str(ba, body)
+    int n = bytearray_len(ba)
+    int acc = 0
+    int i = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        if (b == 95) {
+            i += 1
+            skip
+        }
+        int d = digit_val(b)
+        if (d < 0 or d >= base) {
+            return (0, error("parse_int_radix: invalid digit"))
+        }
+        acc = acc * base + d
+        i += 1
+    }
+    if (neg) { return (0 - acc, none) }
+    return (acc, none)
+}
+
+fn parse_int(str raw) -> (int, error) {
+    return parse_int_radix(raw, 10)
+}
+
+fn parse_float(str raw) -> (float, error) {
+    str s = trim(raw)
+    if (s.length() == 0) {
+        return (0.0, error("parse_float: empty input"))
+    }
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    int n = bytearray_len(ba)
+    int i = 0
+    bool neg = false
+    int b0 = bytearray_get(ba, 0)
+    if (b0 == 45) {
+        neg = true
+        i = 1
+    } else if (b0 == 43) {
+        i = 1
+    }
+    float int_part = 0.0
+    bool saw_digit = false
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        if (b >= 48 and b <= 57) {
+            int_part = int_part * 10.0 + cast(b - 48, float)
+            saw_digit = true
+            i += 1
+        } else {
+            stop
+        }
+    }
+    float frac_part = 0.0
+    float frac_scale = 0.1
+    if (i < n and bytearray_get(ba, i) == 46) {
+        i += 1
+        while (i < n) {
+            int b = bytearray_get(ba, i)
+            if (b >= 48 and b <= 57) {
+                frac_part = frac_part + cast(b - 48, float) * frac_scale
+                frac_scale = frac_scale * 0.1
+                saw_digit = true
+                i += 1
+            } else {
+                stop
+            }
+        }
+    }
+    if (not saw_digit) {
+        return (0.0, error("parse_float: missing digits"))
+    }
+    float val = int_part + frac_part
+    if (i < n and (bytearray_get(ba, i) == 101 or bytearray_get(ba, i) == 69)) {
+        i += 1
+        bool exp_neg = false
+        if (i < n and bytearray_get(ba, i) == 45) {
+            exp_neg = true
+            i += 1
+        } else if (i < n and bytearray_get(ba, i) == 43) {
+            i += 1
+        }
+        int exp_val = 0
+        bool saw_exp = false
+        while (i < n) {
+            int b = bytearray_get(ba, i)
+            if (b >= 48 and b <= 57) {
+                exp_val = exp_val * 10 + (b - 48)
+                saw_exp = true
+                i += 1
+            } else {
+                stop
+            }
+        }
+        if (not saw_exp) {
+            return (0.0, error("parse_float: invalid exponent"))
+        }
+        float factor = 1.0
+        int k = 0
+        while (k < exp_val) {
+            factor = factor * 10.0
+            k += 1
+        }
+        if (exp_neg) {
+            val = val / factor
+        } else {
+            val = val * factor
+        }
+    }
+    if (i != n) {
+        return (0.0, error("parse_float: trailing characters"))
+    }
+    if (neg) { val = 0.0 - val }
+    return (val, none)
+}
+
+fn parse_bool(str raw) -> (bool, error) {
+    str s = trim(raw).lower()
+    if (s == "true" or s == "1" or s == "yes") { return (true, none) }
+    if (s == "false" or s == "0" or s == "no") { return (false, none) }
+    return (false, error("parse_bool: invalid boolean '{raw}'"))
+}
+
+fn format_int(int n) -> str {
+    return "{n}"
+}
+
+fn format_int_radix(int n, int base) -> str {
+    if (base < 2 or base > 36) { return "{n}" }
+    if (n == 0) { return "0" }
+    bool neg = n < 0
+    int v = n
+    if (neg) { v = 0 - v }
+    str digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    ptr sb = sb_new(32)
+    while (v > 0) {
+        int rem = v % base
+        sb_append(sb, digits.slice(rem, rem + 1))
+        v = v / base
+    }
+    if (neg) { sb_append(sb, "-") }
+    return reverse(sb_to_str(sb))
+}
+
+// ============================================================================
+// 6. StringBuilder
+// ============================================================================
 
 blueprint StringBuilder {
     ptr raw = sb_new(64)
@@ -241,6 +675,11 @@ blueprint StringBuilder {
         sb_append(self.raw, s)
     }
 
+    fn append_line(str s) {
+        sb_append(self.raw, s)
+        sb_append(self.raw, "\n")
+    }
+
     fn append_int(int v) {
         sb_append_int(self.raw, v)
     }
@@ -253,13 +692,8 @@ blueprint StringBuilder {
         return sb_to_str(self.raw)
     }
 
-    fn len() -> int {
-        return sb_len(self.raw)
-    }
-
-    fn length() -> int {
-        return sb_len(self.raw)
-    }
+    fn len() -> int { return sb_len(self.raw) }
+    fn length() -> int { return sb_len(self.raw) }
 
     fn clear() {
         sb_clear(self.raw)

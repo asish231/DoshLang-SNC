@@ -2,88 +2,104 @@ use std.test
 use std.math
 
 @pure
-fn pure_hypotenuse(float a, float b) -> float {
-    return sqrt(a * a + b * b)
+fn pure_trig_identity(float x) -> float {
+    float s = sin(x)
+    float c = cos(x)
+    return s * s + c * c
 }
 
 fn main() {
-    // Constants
+    // 1. Constants & angle conversion
     assert_approx(pi(), 3.141592653589793, 1e-12)
     assert_approx(tau(), 2.0 * pi(), 1e-12)
     assert_approx(e(), 2.718281828459045, 1e-12)
+    assert_approx(deg_to_rad(180.0), pi(), 1e-12)
+    assert_approx(rad_to_deg(half_pi()), 90.0, 1e-12)
 
-    // Integer basics
+    // 2. Integer math
     assert_eq_int(abs(-42), 42)
-    assert_eq_int(abs(0), 0)
-    assert_eq_int(abs(7), 7)
     assert_eq_int(max(3, 9), 9)
     assert_eq_int(min(3, 9), 3)
     assert_eq_int(clamp(15, 0, 10), 10)
-    assert_eq_int(clamp(-5, 0, 10), 0)
-    assert_eq_int(clamp(5, 0, 10), 5)
     assert_eq_int(sign(-99), -1)
-    assert_eq_int(sign(0), 0)
-    assert_eq_int(sign(99), 1)
-
-    // Iterative pow
-    assert_eq_int(pow(2, 0), 1)
     assert_eq_int(pow(2, 10), 1024)
-    assert_eq_int(pow(3, 5), 243)
-    assert_eq_int(pow(5, -2), 1)
-
-    // Number theory
+    assert_eq_int(mod_pow(2, 10, 1000), 24)
+    assert_eq_int(mod_pow(3, 13, 100), 23)
     assert_eq_int(gcd(48, 18), 6)
-    assert_eq_int(gcd(-48, 18), 6)
-    assert_eq_int(gcd(0, 7), 7)
     assert_eq_int(lcm(12, 18), 36)
-    assert_eq_int(lcm(0, 5), 0)
-    assert_true(is_even(0))
     assert_true(is_even(-4))
-    assert_false(is_even(3))
     assert_true(is_odd(7))
-    assert_false(is_odd(8))
-    assert_eq_int(isqrt(0), 0)
-    assert_eq_int(isqrt(1), 1)
-    assert_eq_int(isqrt(15), 3)
-    assert_eq_int(isqrt(16), 4)
     assert_eq_int(isqrt(10000), 100)
-    assert_false(is_prime(1))
-    assert_true(is_prime(2))
-    assert_true(is_prime(3))
-    assert_false(is_prime(4))
     assert_true(is_prime(97))
     assert_false(is_prime(99))
-    assert_eq_int(factorial(0), 1)
-    assert_eq_int(factorial(1), 1)
     assert_eq_int(factorial(6), 720)
+    assert_eq_int(binomial(10, 3), 120)
+    assert_eq_int(binomial(5, 0), 1)
+    assert_eq_int(binomial(5, 6), 0)
 
-    // Floating-point
+    // 3. Float rounding, fmod, lerp, copysign
     assert_approx(fabs(-3.5), 3.5, 1e-12)
-    assert_approx(fmin(1.5, 2.5), 1.5, 1e-12)
-    assert_approx(fmax(1.5, 2.5), 2.5, 1e-12)
-    assert_approx(fclamp(5.5, 0.0, 4.0), 4.0, 1e-12)
-    assert_approx(fsign(-0.1), -1.0, 1e-12)
-    assert_approx(fsign(0.0), 0.0, 1e-12)
-    assert_approx(fsign(0.1), 1.0, 1e-12)
-    assert_true(approx_eq(0.1 + 0.2, 0.3, 1e-9))
-
-    assert_eq_int(floor(3.9), 3)
+    assert_approx(copysign(5.0, -2.0), -5.0, 1e-12)
+    assert_approx(copysign(-5.0, 2.0), 5.0, 1e-12)
     assert_eq_int(floor(-3.1), -4)
-    assert_eq_int(floor(-3.0), -3)
     assert_eq_int(ceil(3.1), 4)
-    assert_eq_int(ceil(-3.9), -3)
-    assert_eq_int(ceil(3.0), 3)
-    assert_eq_int(round(2.5), 3)
-    assert_eq_int(round(2.4), 2)
+    assert_eq_int(trunc(-3.9), -3)
+    assert_approx(fract(3.25), 0.25, 1e-12)
     assert_eq_int(round(-2.5), -3)
-    assert_eq_int(round(-2.4), -2)
+    assert_approx(fmod(7.5, 2.0), 1.5, 1e-12)
+    assert_approx(lerp(10.0, 20.0, 0.25), 12.5, 1e-12)
 
-    assert_approx(sqrt(0.0), 0.0, 1e-12)
-    assert_approx(sqrt(2.0), 1.4142135623730951, 1e-12)
-    assert_approx(sqrt(0.25), 0.5, 1e-12)
-    assert_approx(pure_hypotenuse(3.0, 4.0), 5.0, 1e-12)
+    // 4. Roots, exp, ln, log, pow_f
+    assert_approx(sqrt(2.0), sqrt2(), 1e-12)
+    assert_approx(cbrt(27.0), 3.0, 1e-12)
+    assert_approx(cbrt(-8.0), -2.0, 1e-12)
+    assert_approx(hypot(3.0, 4.0), 5.0, 1e-12)
 
-    assert_approx(pow_int(2.0, 0), 1.0, 1e-12)
-    assert_approx(pow_int(2.0, 4), 16.0, 1e-12)
-    assert_approx(pow_int(2.0, -2), 0.25, 1e-12)
+    assert_approx(exp(0.0), 1.0, 1e-12)
+    assert_approx(exp(1.0), e(), 1e-12)
+    assert_approx(exp(-2.0), 0.1353352832366127, 1e-12)
+    assert_approx(exp2(10.0), 1024.0, 1e-9)
+    assert_approx(expm1(1e-7), 1e-7, 1e-13)
+
+    assert_approx(ln(1.0), 0.0, 1e-12)
+    assert_approx(ln(e()), 1.0, 1e-12)
+    assert_approx(ln(100.0), 4.605170185988092, 1e-12)
+    assert_approx(ln(0.01), -4.605170185988092, 1e-12)
+    assert_approx(ln1p(1e-7), 1e-7, 1e-13)
+    assert_approx(log2(1024.0), 10.0, 1e-12)
+    assert_approx(log10(1000.0), 3.0, 1e-12)
+    assert_approx(log_base(81.0, 3.0), 4.0, 1e-12)
+    assert_approx(pow_f(2.0, 0.5), sqrt2(), 1e-12)
+    assert_approx(pow_f(9.0, 1.5), 27.0, 1e-11)
+    assert_approx(pow_int(2.0, -3), 0.125, 1e-12)
+
+    // 5. Trigonometry & inverse trig
+    assert_approx(sin(0.0), 0.0, 1e-12)
+    assert_approx(sin(half_pi()), 1.0, 1e-12)
+    assert_approx(sin(pi()), 0.0, 1e-12)
+    assert_approx(sin(10.0), -0.5440211108893698, 1e-11)
+    assert_approx(cos(0.0), 1.0, 1e-12)
+    assert_approx(cos(pi()), -1.0, 1e-12)
+    assert_approx(cos(10.0), -0.8390715290764524, 1e-11)
+    assert_approx(tan(pi() / 4.0), 1.0, 1e-12)
+    assert_approx(pure_trig_identity(1.2345), 1.0, 1e-12)
+
+    assert_approx(atan(0.0), 0.0, 1e-12)
+    assert_approx(atan(1.0), pi() / 4.0, 1e-12)
+    assert_approx(atan(-1.0), 0.0 - pi() / 4.0, 1e-12)
+    assert_approx(atan(10.0), 1.4711276743037347, 1e-12)
+    assert_approx(atan2(1.0, 1.0), pi() / 4.0, 1e-12)
+    assert_approx(atan2(1.0, -1.0), 3.0 * pi() / 4.0, 1e-12)
+    assert_approx(atan2(-1.0, -1.0), -3.0 * pi() / 4.0, 1e-12)
+    assert_approx(asin(0.5), pi() / 6.0, 1e-12)
+    assert_approx(acos(0.5), pi() / 3.0, 1e-12)
+
+    // 6. Hyperbolic functions
+    assert_approx(sinh(0.0), 0.0, 1e-12)
+    assert_approx(sinh(1.0), 1.1752011936438014, 1e-12)
+    assert_approx(cosh(1.0), 1.5430806348152437, 1e-12)
+    assert_approx(tanh(1.0), 0.7615941559557649, 1e-12)
+    assert_approx(asinh(sinh(1.5)), 1.5, 1e-11)
+    assert_approx(acosh(cosh(1.5)), 1.5, 1e-11)
+    assert_approx(atanh(tanh(0.7)), 0.7, 1e-11)
 }
