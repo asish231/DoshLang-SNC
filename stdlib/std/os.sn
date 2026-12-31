@@ -1,5 +1,115 @@
+// Operating system, environment, PATH lookup, and subprocess helpers.
+// Benchmarked against Rust `std::env` / `std::process` and Go `os`.
+
 fn getenv(str name) -> str? {
     return os_getenv(name)
+}
+
+fn getenv_or(str name, str fallback) -> str {
+    str? val = os_getenv(name)
+    if (val != none) {
+        return val
+    }
+    return fallback
+}
+
+fn has_env(str name) -> bool {
+    str? val = os_getenv(name)
+    return val != none
+}
+
+fn getenv_int_or(str name, int fallback) -> int {
+    str raw = getenv_or(name, "")
+    if (raw.length() == 0) { return fallback }
+    ptr ba = bytearray_new(raw.length())
+    bytearray_append_str(ba, raw)
+    int n = bytearray_len(ba)
+    int i = 0
+    bool neg = false
+    if (bytearray_get(ba, 0) == 45) {
+        neg = true
+        i = 1
+    } else if (bytearray_get(ba, 0) == 43) {
+        i = 1
+    }
+    if (i >= n) { return fallback }
+    int acc = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        if (b < 48 or b > 57) { return fallback }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    if (neg) { return 0 - acc }
+    return acc
+}
+
+fn getenv_bool_or(str name, bool fallback) -> bool {
+    str raw = getenv_or(name, "").lower()
+    if (raw == "1" or raw == "true" or raw == "yes") { return true }
+    if (raw == "0" or raw == "false" or raw == "no") { return false }
+    return fallback
+}
+
+fn is_windows() -> bool {
+    str os_val = getenv_or("OS", "").lower()
+    return os_val.contains("windows")
+}
+
+fn path_sep() -> str {
+    if (is_windows()) { return "\\" }
+    return "/"
+}
+
+fn list_sep() -> str {
+    if (is_windows()) { return ";" }
+    return ":"
+}
+
+fn home_dir() -> str {
+    str h = getenv_or("HOME", "")
+    if (h.length() > 0) { return h }
+    return getenv_or("USERPROFILE", "")
+}
+
+fn temp_dir() -> str {
+    str t = getenv_or("TMPDIR", "")
+    if (t.length() > 0) { return t }
+    t = getenv_or("TEMP", "")
+    if (t.length() > 0) { return t }
+    t = getenv_or("TMP", "")
+    if (t.length() > 0) { return t }
+    return "/tmp"
+}
+
+fn path_entries() -> list<str> {
+    str p = getenv_or("PATH", "")
+    if (p.length() == 0) {
+        list<str> empty = []
+        return empty
+    }
+    return p.split(list_sep())
+}
+
+// Locate an executable in PATH (like Go `exec.LookPath`).
+fn which(str cmd) -> (str, bool) {
+    if (cmd.length() == 0) { return ("", false) }
+    if (cmd.contains("/")) {
+        if (file_exists(cmd)) { return (cmd, true) }
+        return ("", false)
+    }
+    list<str> dirs = path_entries()
+    int i = 0
+    while (i < dirs.length()) {
+        if (dirs[i].length() > 0) {
+            str cand = path_join(dirs[i], cmd)
+            if (file_exists(cand)) {
+                return (cand, true)
+            }
+        }
+        i += 1
+    }
+    return ("", false)
 }
 
 fn exit(int code) {
@@ -10,10 +120,39 @@ fn args() -> list<str> {
     return os_args()
 }
 
-fn exec(str cmd, list<str> args) -> (int, str, error) {
-    return os_exec(cmd, args)
+fn exec(str cmd, list<str> argv) -> (int, str, error) {
+    return os_exec(cmd, argv)
 }
 
 fn system(str cmd) -> (int, str, error) {
     return os_system(cmd)
+}
+
+// Run a command and return stdout if exit code == 0, else an error.
+fn run_ok(str cmd, list<str> argv) -> (str, error) {
+    int code = 0
+    str out = ""
+    error err = none
+    code, out, err = os_exec(cmd, argv)
+    if (err != none) {
+        return ("", err)
+    }
+    if (code != 0) {
+        return (out, error("command '{cmd}' exited with status {code}"))
+    }
+    return (out, none)
+}
+
+fn cwd() -> (str, error) {
+    str out = ""
+    error err = none
+    out, err = run_ok("pwd", [])
+    if (err != none) {
+        return ("", err)
+    }
+    int n = out.length()
+    while (n > 0 and (out.slice(n - 1, n) == "\n" or out.slice(n - 1, n) == "\r")) {
+        n -= 1
+    }
+    return (out.slice(0, n), none)
 }

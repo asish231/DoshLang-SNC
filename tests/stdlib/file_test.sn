@@ -1,0 +1,65 @@
+use std.test
+use std.file
+
+fn main() {
+    str root = "/tmp/sn_stdlib_file_test_dir"
+    str sub = "/tmp/sn_stdlib_file_test_dir/a/b"
+    assert_ok(ensure_dir(sub))
+    assert_true(is_dir(root))
+    assert_true(is_dir(sub))
+    assert_false(is_file(sub))
+
+    str f1 = "/tmp/sn_stdlib_file_test_dir/hello.txt"
+    str f2 = "/tmp/sn_stdlib_file_test_dir/a/b/nested.txt"
+    str f3 = "/tmp/sn_stdlib_file_test_dir/touched.txt"
+
+    assert_ok(write(f1, "alpha"))
+    assert_ok(append_line(f1, "-beta"))
+    assert_true(is_file(f1))
+    assert_false(is_dir(f1))
+    assert_eq_str(read_or(f1, "bad"), "alpha-beta\n")
+    assert_eq_str(read_or("/tmp/does_not_exist_sn_999.txt", "fallback"), "fallback")
+
+    int sz = 0
+    error err = none
+    sz, err = size_bytes(f1)
+    assert_ok(err)
+    assert_eq_int(sz, 11)
+
+    list<str> lines_in = ["one", "two", "three"]
+    assert_ok(write_lines(f2, lines_in))
+    list<str> lines_out = []
+    lines_out, err = read_lines(f2)
+    assert_ok(err)
+    assert_eq_int(lines_out.length(), 3)
+    assert_eq_str(lines_out[0], "one")
+    assert_eq_str(lines_out[2], "three")
+
+    assert_ok(touch(f3))
+    assert_true(exists(f3))
+
+    list<str> top_files = []
+    top_files, err = list_files(root)
+    assert_ok(err)
+    assert_eq_int(top_files.length(), 2)
+
+    list<str> top_dirs = []
+    top_dirs, err = list_dirs(root)
+    assert_ok(err)
+    assert_eq_int(top_dirs.length(), 1)
+    assert_eq_str(top_dirs[0], "a")
+
+    list<str> walked = []
+    walked, err = walk_files(root)
+    assert_ok(err)
+    assert_eq_int(walked.length(), 3)
+
+    // Cleanup
+    assert_ok(remove_if_exists(f1))
+    assert_ok(remove_if_exists(f1))
+    assert_ok(remove_if_exists(f2))
+    assert_ok(remove_if_exists(f3))
+    assert_ok(rmdir(sub))
+    assert_ok(rmdir("/tmp/sn_stdlib_file_test_dir/a"))
+    assert_ok(rmdir(root))
+}

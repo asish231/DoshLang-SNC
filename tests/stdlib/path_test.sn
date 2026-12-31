@@ -3,18 +3,28 @@ use std.path
 
 fn main() {
     assert_eq_str(join("a/b", "c.sn"), "a/b/c.sn")
+    assert_eq_str(join_all(["a", "b", "c.sn"]), "a/b/c.sn")
     assert_eq_str(base("/usr/local/bin/snc"), "snc")
+    assert_eq_str(file_name("/usr/local/bin/snc"), "snc")
     assert_eq_str(dir("/usr/local/bin/snc"), "/usr/local/bin")
+    assert_eq_str(parent("/usr/local/bin/snc"), "/usr/local/bin")
     assert_eq_str(ext("/tmp/main.sn"), ".sn")
 
     assert_true(is_abs("/usr/bin"))
     assert_true(is_abs("C:/Windows"))
     assert_false(is_abs("relative/path.sn"))
-    assert_false(is_abs(""))
+    assert_true(is_rel("relative/path.sn"))
+    assert_false(is_rel("/abs"))
+
+    assert_eq_str(clean_slashes("a\\b//c///d"), "a/b/c/d")
 
     assert_eq_str(stem("/tmp/main.sn"), "main")
     assert_eq_str(stem("/tmp/archive.tar.gz"), "archive.tar")
     assert_eq_str(stem("/tmp/README"), "README")
+
+    assert_true(has_ext("/tmp/Main.SN", "sn"))
+    assert_true(has_ext("/tmp/Main.SN", ".sn"))
+    assert_false(has_ext("/tmp/Main.rs", "sn"))
 
     assert_eq_str(with_ext("/tmp/main.sn", "ll"), "/tmp/main.ll")
     assert_eq_str(with_ext("/tmp/main.sn", ".o"), "/tmp/main.o")
@@ -26,4 +36,26 @@ fn main() {
     assert_eq_str(normalize("/../../a"), "/a")
     assert_eq_str(normalize(""), ".")
     assert_eq_str(normalize("/"), "/")
+
+    list<str> comps = components("/a/b/../c/d")
+    assert_eq_int(comps.length(), 3)
+    assert_eq_str(comps[0], "a")
+    assert_eq_str(comps[1], "c")
+    assert_eq_str(comps[2], "d")
+
+    assert_true(starts_with_path("/a/b/c.sn", "/a/b"))
+    assert_false(starts_with_path("/a/bc/c.sn", "/a/b"))
+
+    str stripped = ""
+    bool ok = false
+    stripped, ok = strip_prefix_path("/a/b/c/d.sn", "/a/b")
+    assert_true(ok)
+    assert_eq_str(stripped, "c/d.sn")
+
+    stripped, ok = strip_prefix_path("/x/y", "/a/b")
+    assert_false(ok)
+
+    assert_eq_str(relative_to("/a/b/c", "/a/b"), "c")
+    assert_eq_str(relative_to("/a/x/y", "/a/b/c"), "../../x/y")
+    assert_eq_str(relative_to("/a/b", "/a/b"), ".")
 }

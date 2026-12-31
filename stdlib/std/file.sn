@@ -1,5 +1,18 @@
+// File and directory operations module.
+// Benchmarked against Rust `std::fs` and Go `os` / `path/filepath`.
+
 fn read(str path) -> (str, error) {
     return file_read_ex(path)
+}
+
+fn read_or(str path, str fallback) -> str {
+    str content = ""
+    error err = none
+    content, err = file_read_ex(path)
+    if (err != none) {
+        return fallback
+    }
+    return content
 }
 
 fn write(str path, str data) -> error {
@@ -10,6 +23,10 @@ fn append(str path, str data) -> error {
     return file_append(path, data)
 }
 
+fn append_line(str path, str line) -> error {
+    return file_append(path, line + "\n")
+}
+
 fn exists(str path) -> bool {
     return file_exists(path)
 }
@@ -18,7 +35,21 @@ fn delete(str path) -> error {
     return file_delete(path)
 }
 
+fn remove_if_exists(str path) -> error {
+    if (not file_exists(path)) {
+        return none
+    }
+    return file_delete(path)
+}
+
 fn copy(str src, str dst) -> error {
+    return file_copy(src, dst)
+}
+
+fn copy_if_missing(str src, str dst) -> error {
+    if (file_exists(dst)) {
+        return none
+    }
     return file_copy(src, dst)
 }
 
@@ -36,4 +67,193 @@ fn rmdir(str path) -> error {
 
 fn list_dir(str path) -> (list<str>, error) {
     return file_list(path)
+}
+
+fn is_dir(str path) -> bool {
+    if (not file_exists(path)) {
+        return false
+    }
+    list<str> entries = []
+    error err = none
+    entries, err = file_list(path)
+    return err == none
+}
+
+fn is_file(str path) -> bool {
+    if (not file_exists(path)) {
+        return false
+    }
+    return not is_dir(path)
+}
+
+fn touch(str path) -> error {
+    if (file_exists(path)) {
+        return none
+    }
+    return file_write_ex(path, "")
+}
+
+// Create `path` and any missing parent directories (like Rust `fs::create_dir_all`).
+fn ensure_dir(str path) -> error {
+    if (path.length() == 0 or path == "." or path == "/") {
+        return none
+    }
+    if (is_dir(path)) {
+        return none
+    }
+    bool abs_p = path.slice(0, 1) == "/"
+    list<str> parts = path.split("/")
+    str cur = ""
+    if (abs_p) {
+        cur = "/"
+    }
+    int i = 0
+    int n = parts.length()
+    while (i < n) {
+        str seg = parts[i]
+        if (seg == "" or seg == ".") {
+            i += 1
+            skip
+        }
+        if (cur == "" or cur == "/") {
+            cur = cur + seg
+        } else {
+            cur = cur + "/" + seg
+        }
+        if (not is_dir(cur)) {
+            error err = file_mkdir(cur)
+            if (err != none and not is_dir(cur)) {
+                return err
+            }
+        }
+        i += 1
+    }
+    return none
+}
+
+fn read_lines(str path) -> (list<str>, error) {
+    str content = ""
+    error err = none
+    content, err = file_read_ex(path)
+    if (err != none) {
+        list<str> empty = []
+        return (empty, err)
+    }
+    if (content.length() == 0) {
+        list<str> empty = []
+        return (empty, none)
+    }
+    list<str> raw = content.split("\n")
+    list<str> out = []
+    int n = raw.length()
+    // Drop single trailing empty element produced by final '\n'
+    if (n > 0 and raw[n - 1] == "") {
+        n -= 1
+    }
+    int i = 0
+    while (i < n) {
+        str line = raw[i]
+        int ln = line.length()
+        if (ln > 0 and line.slice(ln - 1, ln) == "\r") {
+            line = line.slice(0, ln - 1)
+        }
+        out.push(line)
+        i += 1
+    }
+    return (out, none)
+}
+
+fn write_lines(str path, list<str> lines) -> error {
+    ptr sb = sb_new(128)
+    int i = 0
+    int n = lines.length()
+    while (i < n) {
+        sb_append(sb, lines[i])
+        sb_append(sb, "\n")
+        i += 1
+    }
+    return file_write_ex(path, sb_to_str(sb))
+}
+
+fn size_bytes(str path) -> (int, error) {
+    str content = ""
+    error err = none
+    content, err = file_read_ex(path)
+    if (err != none) {
+        return (0, err)
+    }
+    return (content.length(), none)
+}
+
+fn list_files(str dir_path) -> (list<str>, error) {
+    list<str> entries = []
+    error err = none
+    entries, err = file_list(dir_path)
+    if (err != none) {
+        list<str> empty = []
+        return (empty, err)
+    }
+    list<str> out = []
+    int i = 0
+    while (i < entries.length()) {
+        str full = path_join(dir_path, entries[i])
+        if (is_file(full)) {
+            out.push(entries[i])
+        }
+        i += 1
+    }
+    return (out, none)
+}
+
+fn list_dirs(str dir_path) -> (list<str>, error) {
+    list<str> entries = []
+    error err = none
+    entries, err = file_list(dir_path)
+    if (err != none) {
+        list<str> empty = []
+        return (empty, err)
+    }
+    list<str> out = []
+    int i = 0
+    while (i < entries.length()) {
+        str full = path_join(dir_path, entries[i])
+        if (is_dir(full)) {
+            out.push(entries[i])
+        }
+        i += 1
+    }
+    return (out, none)
+}
+
+fn walk_files_into(str dir_path, list<str> acc) -> error {
+    list<str> entries = []
+    error err = none
+    entries, err = file_list(dir_path)
+    if (err != none) {
+        return err
+    }
+    int i = 0
+    while (i < entries.length()) {
+        str full = path_join(dir_path, entries[i])
+        if (is_dir(full)) {
+            error sub_err = walk_files_into(full, acc)
+            if (sub_err != none) {
+                return sub_err
+            }
+        } else {
+            acc.push(full)
+        }
+        i += 1
+    }
+    return none
+}
+
+// Recursively walk `root` and return all file paths beneath it.
+fn walk_files(str root) -> (list<str>, error) {
+    list<str> out = []
+    error err = walk_files_into(root, out)
+    if (err != none) {
+        return (out, err)
+    }
+    return (out, none)
 }
