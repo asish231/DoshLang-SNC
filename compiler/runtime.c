@@ -393,6 +393,21 @@ void sn_rt_init(int argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
     sn_lane_poison_on(); /* DIFF-6: resolve poison mode before any task starts */
+    {
+        void *stack_lo = NULL;
+        void *stack_hi = (void *)&argc;
+#if defined(__linux__) && !defined(_WIN32)
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            size_t sz = 0;
+            if (pthread_attr_getstack(&attr, &stack_lo, &sz) == 0 && stack_lo && sz > 0) {
+                stack_hi = (void *)((char *)stack_lo + sz);
+            }
+            pthread_attr_destroy(&attr);
+        }
+#endif
+        sn_gc_register_thread(stack_lo, stack_hi);
+    }
 
 #ifdef _WIN32
     if (!g_rt_ready) {
@@ -757,6 +772,16 @@ static void gc_mark(void *p) {
         List *l = (List *)p;
         if (l->elem_kind == 1) {
             for (int64_t i = 0; i < l->len; i++) gc_mark((void *)(intptr_t)l->items[i]);
+        } else if (l->elem_kind < 0) {
+            int64_t nslots = (-l->elem_kind) / 8;
+            for (int64_t i = 0; i < l->len; i++) {
+                int64_t *rec = (int64_t *)(intptr_t)l->items[i];
+                if (rec) {
+                    for (int64_t s = 0; s < nslots; s++) {
+                        gc_mark((void *)(intptr_t)rec[s]);
+                    }
+                }
+            }
         }
         break;
     }
@@ -839,7 +864,7 @@ static void gc_mark(void *p) {
         break;
     }
     default:
-        if (o->kind >= KIND_USER) {
+        if ((uint64_t)o->kind >= (uint64_t)KIND_USER) {
             /* Blueprint instance: header is [rc, kind, vptr], then fields.
                Any field that points at a tracked object keeps it alive. */
             int64_t *slots = (int64_t *)p;
@@ -866,13 +891,17 @@ static void gc_mark(void *p) {
 #  define SN_NO_ASAN
 #endif
 static SN_NO_ASAN void gc_scan_range(void *lo, void *hi) {
-    uintptr_t *p = (uintptr_t *)lo;
-    uintptr_t *end = (uintptr_t *)hi;
-    if (p > end) {
-        uintptr_t *t = p;
-        p = end;
-        end = t;
+    uintptr_t a = (uintptr_t)lo;
+    uintptr_t b = (uintptr_t)hi;
+    if (a > b) {
+        uintptr_t t = a;
+        a = b;
+        b = t;
     }
+    a = (a + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
+    b = b & ~(sizeof(uintptr_t) - 1);
+    uintptr_t *p = (uintptr_t *)a;
+    uintptr_t *end = (uintptr_t *)b;
     for (; p < end; p++) {
         uintptr_t v = *p;
         if (v < 4096) continue;
@@ -933,12 +962,9 @@ static void gc_free(void *p) {
         break;
     }
     case KIND_ERR: {
-        Err *e = (Err *)p;
-        /* the message is traced; freeing it here keeps refcounts honest */
-        if (e->msg) {
-            Obj *mo = (Obj *)e->msg;
-            mo->rc--;
-        }
+        /* e->msg is a GC-tracked Str swept on its own; never touch its header
+           in gc_free because it may already have been freed earlier in the
+           same sweep pass (corrupting the allocator freelist). */
         break;
     }
     case KIND_CHAN: {
@@ -1016,8 +1042,9 @@ void sn_gc_collect(void) {
     /* The collecting thread's own frames: a generous bounded window above the
        current stack pointer. Caller frames always sit at higher addresses, so
        this covers every live frame without walking off the stack. */
-    void *scan_hi = top ? top : (void *)((char *)sp + GC_SELF_SCAN);
-    gc_scan_range(sp, scan_hi);
+    if (top && (uintptr_t)top > (uintptr_t)sp) {
+        gc_scan_range(sp, top);
+    }
 
     int64_t i;
     for (i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
@@ -1070,11 +1097,27 @@ void sn_gc_collect_roots(void) {
         return;
     }
     g_gc_running = 1;
+    volatile char anchor = 0;
+    void *sp = (void *)&anchor;
+    void *me = sn_thread_self();
+    void *top = NULL;
+    for (int64_t t = 0; t < g_gc_nthreads; t++) {
+        if (g_gc_threads[t].owner == me) {
+            top = g_gc_threads[t].hi;
+            break;
+        }
+    }
     for (int64_t i = 0; i < g_gc_count; i++) g_gc_objs[i].marked = 0;
+    if (top && (uintptr_t)top > (uintptr_t)sp) {
+        gc_scan_range(sp, top);
+    }
     for (int64_t i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
     gc_mark_dstack();
-    /* The compiler-supplied roots are authoritative; no stack scan is needed,
-       and avoiding one keeps the collector from walking off the stack. */
+    for (int64_t i = 0; i < g_gc_nthreads; i++) {
+        if (g_gc_threads[i].owner != me) {
+            gc_scan_range(g_gc_threads[i].lo, g_gc_threads[i].hi);
+        }
+    }
     for (int64_t i = 0; i < n; i++) gc_mark(roots[i]);
 
     int64_t w = 0;

@@ -282,7 +282,7 @@ impl Cx<'_> {
             _ if let Some(x) = els.first() => self.lookup_ty(x),
             _ => Type::Int,
         };
-        let kind = list_elem_kind(&elem);
+        let kind = list_elem_kind(&elem, self.db);
         let l = self.t();
         self.line(&format!(
             "{l} = call ptr @sn_list_new_lane(i64 {kind}, i64 {lane})"

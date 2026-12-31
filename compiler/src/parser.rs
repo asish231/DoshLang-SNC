@@ -69,6 +69,12 @@ impl Parser {
                     if matches!(self.peek_n(1), TokenKind::EnumKw) {
                         self.bump();
                         let mut e = self.parse_enum()?;
+                        if attrs.11.is_some() {
+                            return Err(format!(
+                                "@pure / chronicle grade attribute is not valid on packed enum '{}'",
+                                e.name
+                            ));
+                        }
                         e.derives = attrs.17;
                         return Ok(Item::Enum(e));
                     }
@@ -85,6 +91,12 @@ impl Parser {
                 }
                 if self.at(TokenKind::EnumKw) {
                     let mut e = self.parse_enum()?;
+                    if attrs.11.is_some() {
+                        return Err(format!(
+                            "@pure / chronicle grade attribute is not valid on enum '{}'",
+                            e.name
+                        ));
+                    }
                     e.derives = attrs.17;
                     return Ok(Item::Enum(e));
                 }

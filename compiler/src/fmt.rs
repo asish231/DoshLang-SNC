@@ -98,6 +98,9 @@ fn scan_line_braces(line: &str, in_block_comment: &mut bool) -> (i32, i32) {
 }
 
 pub fn format_source(src: &str) -> String {
+    if src.is_empty() {
+        return String::new();
+    }
     let mut out = String::new();
     let mut depth: i32 = 0;
     let mut in_block_comment = false;

@@ -491,6 +491,18 @@ fn collect_calls_stmts<'a>(stmts: &'a [Stmt], in_loop: bool, out: &mut Vec<CallS
             Stmt::SpawnExpr { expr, .. } => {
                 collect_calls_expr(expr, in_loop, out);
             }
+            Stmt::New { ty, args, span, .. } => {
+                for a in args {
+                    collect_calls_expr(arg_expr(a), in_loop, out);
+                }
+                out.push(CallSite {
+                    callee: "create",
+                    span: *span,
+                    in_loop,
+                    is_method: true,
+                    member_base: Some(ty.as_str()),
+                });
+            }
             _ => {}
         }
     }
@@ -565,6 +577,23 @@ fn collect_calls_expr<'a>(e: &'a Expr, in_loop: bool, out: &mut Vec<CallSite<'a>
             collect_calls_expr(base, in_loop, out);
             collect_calls_expr(index, in_loop, out);
         }
+        ExprKind::SuperCall { method, args } => {
+            for a in args {
+                collect_calls_expr(arg_expr(a), in_loop, out);
+            }
+            out.push(CallSite {
+                callee: method.as_str(),
+                span: e.span,
+                in_loop,
+                is_method: true,
+                member_base: None,
+            });
+        }
+        ExprKind::Cast { expr, .. }
+        | ExprKind::Await(expr)
+        | ExprKind::Try(expr)
+        | ExprKind::OptionalChain(expr)
+        | ExprKind::ForceUnwrap(expr) => collect_calls_expr(expr, in_loop, out),
         ExprKind::Member { base, .. } => collect_calls_expr(base, in_loop, out),
         ExprKind::Lambda { body, .. } => collect_calls_stmts(body, in_loop, out),
         _ => {}
@@ -670,9 +699,54 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
         }
     }
 
-    // 2. Collect call sites and local/parameter names per function
+    fn collect_local_types_stmts(stmts: &[Stmt], out: &mut HashMap<String, String>) {
+        for s in stmts {
+            match s {
+                Stmt::New { ty, name, .. } => {
+                    out.insert(name.clone(), ty.clone());
+                }
+                Stmt::Decl { ty: Some(TypeAst::Named(tn)), names, .. } => {
+                    for n in names {
+                        out.insert(n.clone(), tn.clone());
+                    }
+                }
+                Stmt::If { then_body, else_ifs, else_body, .. } => {
+                    collect_local_types_stmts(then_body, out);
+                    for (_, b) in else_ifs {
+                        collect_local_types_stmts(b, out);
+                    }
+                    if let Some(eb) = else_body {
+                        collect_local_types_stmts(eb, out);
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::ForIn { body, .. }
+                | Stmt::Region { body, .. }
+                | Stmt::Defer { body, .. }
+                | Stmt::ErrDefer { body, .. }
+                | Stmt::SpawnBlock { body, .. } => collect_local_types_stmts(body, out),
+                Stmt::ForCount { init, body, .. } => {
+                    collect_local_types_stmts(std::slice::from_ref(init), out);
+                    collect_local_types_stmts(body, out);
+                }
+                Stmt::Match { arms, default, .. } => {
+                    for (_, b) in arms {
+                        collect_local_types_stmts(b, out);
+                    }
+                    if let Some(d) = default {
+                        collect_local_types_stmts(d, out);
+                    }
+                }
+                Stmt::Guard { else_body, .. } => collect_local_types_stmts(else_body, out),
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Collect call sites, local/parameter names, and known receiver types per function
     let mut calls_by_fn: HashMap<String, Vec<CallSite>> = HashMap::new();
     let mut locals_by_fn: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut local_types_by_fn: HashMap<String, HashMap<String, String>> = HashMap::new();
     for (name, f) in &fns {
         let mut cs = Vec::new();
         collect_calls_stmts(&f.body, false, &mut cs);
@@ -680,6 +754,14 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
         let mut locs: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         collect_locals_stmts(&f.body, &mut locs);
         locals_by_fn.insert(name.clone(), locs);
+        let mut ltypes: HashMap<String, String> = HashMap::new();
+        for p in &f.params {
+            if let TypeAst::Named(tn) = &p.ty {
+                ltypes.insert(p.name.clone(), tn.clone());
+            }
+        }
+        collect_local_types_stmts(&f.body, &mut ltypes);
+        local_types_by_fn.insert(name.clone(), ltypes);
     }
 
     // 3. Interprocedural fixed-point computation for:
@@ -745,6 +827,7 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
 
             if let Some(cs) = calls_by_fn.get(name) {
                 let fn_locals = locals_by_fn.get(name);
+                let fn_ltypes = local_types_by_fn.get(name);
                 for c in cs {
                     let is_indirect = c.callee == "<indirect>"
                         || (!c.is_method && fn_locals.is_some_and(|l| l.contains(c.callee)));
@@ -752,14 +835,26 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                     if is_indirect {
                         g = g.join(PurityGrade::Unpure);
                     } else if c.is_method {
-                        if let Some(mb) = c.member_base {
+                        let resolved = if let Some(mb) = c.member_base {
                             let qual = format!("{mb}::{}", c.callee);
                             if let Some(&cg) = eff_grade.get(&qual) {
-                                g = g.join(cg);
-                            } else if let Some(&mg) = method_grade.get(c.callee) {
-                                g = g.join(mg);
+                                Some(cg)
+                            } else if let Some(rty) = fn_ltypes.and_then(|m| m.get(mb)) {
+                                eff_grade
+                                    .get(&format!("{rty}::{}", c.callee))
+                                    .copied()
+                                    .or_else(|| method_grade.get(c.callee).copied())
+                            } else {
+                                method_grade
+                                    .get(c.callee)
+                                    .copied()
+                                    .or_else(|| eff_grade.get(c.callee).copied())
+                                    .or_else(|| externs.get(c.callee).map(|(_, _, eg)| *eg))
                             }
-                        } else if let Some(&mg) = method_grade.get(c.callee) {
+                        } else {
+                            method_grade.get(c.callee).copied()
+                        };
+                        if let Some(mg) = resolved {
                             g = g.join(mg);
                         }
                     } else if let Some((_, _, eg)) = externs.get(c.callee) {
@@ -929,13 +1024,24 @@ pub fn verify_programs(programs: &[Program], sealed_build: bool, diag: &mut Diag
                 let is_indirect = c.callee == "<indirect>"
                     || (!c.is_method && fn_locals.is_some_and(|l| l.contains(c.callee)));
 
+                let fn_ltypes = local_types_by_fn.get(&fn_key);
                 let resolved_method_grade = if c.is_method {
                     if let Some(mb) = c.member_base {
                         let qual = format!("{mb}::{}", c.callee);
-                        eff_grade
-                            .get(&qual)
-                            .copied()
-                            .or_else(|| method_grade.get(c.callee).copied())
+                        if let Some(&cg) = eff_grade.get(&qual) {
+                            Some(cg)
+                        } else if let Some(rty) = fn_ltypes.and_then(|m| m.get(mb)) {
+                            eff_grade
+                                .get(&format!("{rty}::{}", c.callee))
+                                .copied()
+                                .or_else(|| method_grade.get(c.callee).copied())
+                        } else {
+                            method_grade
+                                .get(c.callee)
+                                .copied()
+                                .or_else(|| eff_grade.get(c.callee).copied())
+                                .or_else(|| externs.get(c.callee).map(|(_, _, eg)| *eg))
+                        }
                     } else {
                         method_grade.get(c.callee).copied()
                     }

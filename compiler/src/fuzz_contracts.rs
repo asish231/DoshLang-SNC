@@ -415,10 +415,26 @@ fn collect_callees_stmt(s: &Stmt, locals: &HashSet<String>, out: &mut CalleeInfo
                 collect_callees_stmt(st, locals, out);
             }
         }
-        Stmt::Region { body, .. } | Stmt::Defer { body, .. } | Stmt::ErrDefer { body, .. } => {
+        Stmt::Region { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::ErrDefer { body, .. }
+        | Stmt::SpawnBlock { body, .. } => {
             for st in body {
                 collect_callees_stmt(st, locals, out);
             }
+        }
+        Stmt::SpawnExpr { expr, .. } => {
+            collect_callees_expr(expr, locals, out);
+        }
+        Stmt::New { ty, args, .. } => {
+            for a in args {
+                match a {
+                    Arg::Pos(x) | Arg::Inout(x) | Arg::Named { value: x, .. } => {
+                        collect_callees_expr(x, locals, out)
+                    }
+                }
+            }
+            out.calls.push(format!("{ty}::create"));
         }
         _ => {}
     }
@@ -440,6 +456,17 @@ fn purity_rejection_reason(
             ));
         }
     }
+    let param_names: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+    purity_rejection_reason_stmts(&f.name, &param_names, &f.body, fn_map, impure_externs)
+}
+
+fn purity_rejection_reason_stmts(
+    root_name: &str,
+    root_params: &[String],
+    root_body: &[Stmt],
+    fn_map: &HashMap<String, Vec<&FnItem>>,
+    impure_externs: &HashSet<String>,
+) -> Option<String> {
     let collect_fn_info = |func: &FnItem| -> CalleeInfo {
         let mut locals: HashSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
         collect_fn_locals(&func.body, &mut locals);
@@ -451,10 +478,15 @@ fn purity_rejection_reason(
     };
 
     let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(f.name.clone());
+    visited.insert(root_name.to_string());
     let mut queue: std::collections::VecDeque<(String, Vec<String>, bool)> =
         std::collections::VecDeque::new();
-    let root_info = collect_fn_info(f);
+    let mut root_locals: HashSet<String> = root_params.iter().cloned().collect();
+    collect_fn_locals(root_body, &mut root_locals);
+    let mut root_info = CalleeInfo::default();
+    for st in root_body {
+        collect_callees_stmt(st, &root_locals, &mut root_info);
+    }
     if let Some(ind) = root_info.indirect_calls.first() {
         return Some(format!(
             "purity gate: indirect call through '{ind}'"
@@ -783,6 +815,10 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
                 Item::Blueprint(bp) => {
                     for m in &bp.methods {
                         fn_map.entry(m.name.clone()).or_default().push(m);
+                        fn_map
+                            .entry(format!("{}::{}", bp.name, m.name))
+                            .or_default()
+                            .push(m);
                     }
                 }
                 Item::Extension(ext) => {
@@ -791,6 +827,34 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // Check top-level global initializers across the file and imported sibling modules:
+    // the harness runs `sn_init_globals()` before fuzzing, so any impure global init
+    // must block fuzzing of every target in this file.
+    let mut global_init_impure: Option<String> = None;
+    {
+        let mut init_stmts: Vec<Stmt> = Vec::new();
+        for p in std::iter::once(&prog).chain(sibling_progs.iter()) {
+            for item in &p.items {
+                if let Item::Stmt(st) = item {
+                    init_stmts.push(st.clone());
+                }
+            }
+        }
+        if !init_stmts.is_empty() {
+            if let Some(reason) = purity_rejection_reason_stmts(
+                "__sn_init_globals",
+                &[],
+                &init_stmts,
+                &fn_map,
+                &impure_externs,
+            ) {
+                global_init_impure = Some(format!(
+                    "purity gate: impure top-level global initializer ({reason})"
+                ));
             }
         }
     }
@@ -820,6 +884,16 @@ pub fn fuzz_file(input: &Path, opts: &FuzzOptions) -> Result<FuzzReport, String>
                 name: f.name.clone(),
                 status: "skipped".to_string(),
                 reason: Some("non-integer parameter types".to_string()),
+                samples_run: 0,
+                counterexample: None,
+            });
+            continue;
+        }
+        if let Some(ref reason) = global_init_impure {
+            reports.push(FuzzFnReport {
+                name: f.name.clone(),
+                status: "skipped".to_string(),
+                reason: Some(reason.clone()),
                 samples_run: 0,
                 counterexample: None,
             });

@@ -488,7 +488,13 @@ impl Cx<'_> {
                                                 }
                                                 v
                                             };
-                                            self.arith_op(assign_bin(*op), cur, vr, &f.ty)
+                                            if f.ty == Type::Str && assign_bin(*op) == BinOp::Add {
+                                                let cat = self.t();
+                                                self.line(&format!("{cat} = call ptr @sn_str_concat(ptr {cur}, ptr {vr})"));
+                                                cat
+                                            } else {
+                                                self.arith_op(assign_bin(*op), cur, vr, &f.ty)
+                                            }
                                         };
                                         if ft == "i64" {
                                             self.line(&format!("store i64 {src}, ptr {fp}"));
@@ -2097,7 +2103,7 @@ entry:
                         _ => Type::Int,
                     }
                 };
-                let kind = list_elem_kind(&et);
+                let kind = list_elem_kind(&et, self.db);
                 let l = self.t();
                 self.line(&format!("{l} = call ptr @sn_list_new(i64 {kind})"));
                 for el in els {
@@ -2437,6 +2443,17 @@ entry:
                         self.line(&format!("{z} = zext i1 {c} to i64"));
                         return (z, Type::Bool);
                     }
+                    if let Type::Record(rn) = &lt {
+                        if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            let eq_res = self.emit_record_eq(rn, &l, &r);
+                            if op == BinOp::Ne {
+                                let x = self.t();
+                                self.line(&format!("{x} = xor i64 {eq_res}, 1"));
+                                return (x, Type::Bool);
+                            }
+                            return (eq_res, Type::Bool);
+                        }
+                    }
                     if matches!(op, BinOp::Eq | BinOp::Ne) {
                         self.line(&format!("{c} = icmp {pred} ptr {l}, {r}"));
                     } else {
@@ -2541,6 +2558,57 @@ entry:
             }
             _ => false,
         }
+    }
+
+    fn emit_record_eq(&mut self, rn: &str, l: &str, r: &str) -> String {
+        let Some(info) = self.db.records.get(rn).cloned() else {
+            let c = self.t();
+            self.line(&format!("{c} = icmp eq ptr {l}, {r}"));
+            let z = self.t();
+            self.line(&format!("{z} = zext i1 {c} to i64"));
+            return z;
+        };
+        let mut acc = "1".to_string();
+        for f in &info.fields {
+            let lp = self.t();
+            self.line(&format!("{lp} = getelementptr i8, ptr {l}, i64 {}", f.offset));
+            let rp = self.t();
+            self.line(&format!("{rp} = getelementptr i8, ptr {r}, i64 {}", f.offset));
+            let feq = if let Type::Record(inner_rn) = &f.ty {
+                self.emit_record_eq(inner_rn, &lp, &rp)
+            } else {
+                let (ft, _signed) = ll_field_ty(&f.ty);
+                let lv = self.t();
+                self.line(&format!("{lv} = load {ft}, ptr {lp}"));
+                let rv = self.t();
+                self.line(&format!("{rv} = load {ft}, ptr {rp}"));
+                if f.ty == Type::Str {
+                    let s = self.t();
+                    self.line(&format!("{s} = call i64 @sn_str_eq(ptr {lv}, ptr {rv})"));
+                    s
+                } else if ft == "double" {
+                    let c = self.t();
+                    self.line(&format!("{c} = fcmp oeq double {lv}, {rv}"));
+                    let z = self.t();
+                    self.line(&format!("{z} = zext i1 {c} to i64"));
+                    z
+                } else {
+                    let c = self.t();
+                    self.line(&format!("{c} = icmp eq {ft} {lv}, {rv}"));
+                    let z = self.t();
+                    self.line(&format!("{z} = zext i1 {c} to i64"));
+                    z
+                }
+            };
+            if acc == "1" {
+                acc = feq;
+            } else {
+                let nxt = self.t();
+                self.line(&format!("{nxt} = and i64 {acc}, {feq}"));
+                acc = nxt;
+            }
+        }
+        acc
     }
 
     pub(super) fn arith_op(&mut self, op: BinOp, l: String, r: String, t: &Type) -> String {

@@ -799,3 +799,573 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Round-3 Bug #1: Conservative caller-frame GC scanning, unsigned blueprint
+/// kind check in `gc_mark`, and `KIND_ERR` `gc_free` freelist safety across
+/// recursive closures, `defer`/`errdefer` loops, and `own<T>` `drop()` loops.
+#[test]
+fn r3_bug1_gc_caller_frame_defer_own_and_blueprint_kind() {
+    let dir = temp_dir("r3_bug1");
+
+    // 1a: Recursive closure + blueprint whose 64-bit kind hash may be negative
+    let f1a = dir.join("f1a.sn");
+    let b1a = dir.join("f1a_bin");
+    std::fs::write(
+        &f1a,
+        r#"
+blueprint Holder {
+    str label
+    int n
+    fn create(str l, int v) {
+        self.label = l
+        self.n = v
+    }
+}
+
+fn recurse(int depth, str prefix) -> str {
+    new Holder h("{prefix}_obj", depth)
+    let cur = "{prefix}_rec_{depth}"
+    let f = fn() -> str {
+        gc_collect()
+        return "{cur}:{h.label}:{h.n}"
+    }
+    if (depth <= 0) {
+        return f()
+    }
+    let child = recurse(depth - 1, prefix)
+    gc_collect()
+    if (depth == 4) {
+        return "{f()}|{child}"
+    }
+    return f()
+}
+
+fn main() {
+    let out = recurse(4, "R")
+    print(out)
+}
+"#,
+    )
+    .unwrap();
+    let c1a = Command::new(snc_bin())
+        .args([f1a.to_str().unwrap(), "-o", b1a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(c1a.status.success(), "1a compile failed: {}", String::from_utf8_lossy(&c1a.stderr));
+    let r1a = Command::new(&b1a).output().unwrap();
+    assert!(r1a.status.success(), "1a crashed: {}", String::from_utf8_lossy(&r1a.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&r1a.stdout).trim(),
+        "R_rec_4:R_obj:4|R_rec_3:R_obj:3"
+    );
+
+    // 1b: defer / errdefer + error(...) + gc_collect() loop
+    let f1b = dir.join("f1b.sn");
+    let b1b = dir.join("f1b_bin");
+    std::fs::write(
+        &f1b,
+        r#"
+fn work(int i) -> (str, error) {
+    let tag = "tag_{i}_payload"
+    defer {
+        print("DEF:" + tag)
+    }
+    errdefer {
+        print("ERR:" + tag)
+    }
+    gc_collect()
+    if (i % 2 == 0) {
+        return ("", error("fail_" + tag))
+    }
+    return ("ok_" + tag, none)
+}
+
+fn main() {
+    int i = 0
+    while (i < 12) {
+        str v = ""
+        error e = none
+        v, e = work(i)
+        if (i % 2 == 1) {
+            if (v != "ok_tag_{i}_payload") {
+                print("MISMATCH:" + v)
+            }
+        }
+        gc_collect()
+        i += 1
+    }
+    print("OK_1B")
+}
+"#,
+    )
+    .unwrap();
+    let c1b = Command::new(snc_bin())
+        .args([f1b.to_str().unwrap(), "-o", b1b.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(c1b.status.success(), "1b compile failed: {}", String::from_utf8_lossy(&c1b.stderr));
+    let r1b = Command::new(&b1b).output().unwrap();
+    assert!(r1b.status.success(), "1b crashed: {}", String::from_utf8_lossy(&r1b.stderr));
+    let s1b = String::from_utf8_lossy(&r1b.stdout);
+    assert!(s1b.contains("ERR:tag_0_payload"), "1b stdout:\n{s1b}");
+    assert!(s1b.contains("DEF:tag_11_payload"), "1b stdout:\n{s1b}");
+    assert!(s1b.contains("OK_1B") && !s1b.contains("MISMATCH"), "1b stdout:\n{s1b}");
+
+    // 1c: own<Handle> drop() + gc_collect() loop
+    let f1c = dir.join("f1c.sn");
+    let b1c = dir.join("f1c_bin");
+    std::fs::write(
+        &f1c,
+        r#"
+blueprint Handle {
+    str name
+    fn create(str n) {
+        self.name = n
+    }
+    fn drop() {
+        print("DROP:" + self.name)
+    }
+}
+
+fn make_one(int i) {
+    new Handle raw("h_{i}_owned")
+    own<Handle> h = raw
+    gc_collect()
+}
+
+fn main() {
+    int i = 0
+    while (i < 10) {
+        make_one(i)
+        gc_collect()
+        i += 1
+    }
+    print("OK_1C")
+}
+"#,
+    )
+    .unwrap();
+    let c1c = Command::new(snc_bin())
+        .args([f1c.to_str().unwrap(), "-o", b1c.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(c1c.status.success(), "1c compile failed: {}", String::from_utf8_lossy(&c1c.stderr));
+    let r1c = Command::new(&b1c).output().unwrap();
+    assert!(r1c.status.success(), "1c crashed: {}", String::from_utf8_lossy(&r1c.stderr));
+    let s1c = String::from_utf8_lossy(&r1c.stdout);
+    assert!(s1c.contains("DROP:h_0_owned") && s1c.contains("DROP:h_9_owned") && s1c.contains("OK_1C"), "1c stdout:\n{s1c}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-3 Bug #2: Local `record` non-zero-offset pointer fields and
+/// `list<Record>` elements must be traced by GC without corrupting offset-0 fields.
+#[test]
+fn r3_bug2_record_gc_roots_and_list_of_record() {
+    let dir = temp_dir("r3_bug2");
+    let f = dir.join("rec_gc.sn");
+    let bin = dir.join("rec_gc_bin");
+    std::fs::write(
+        &f,
+        r#"
+record Entry {
+    int id
+    str a
+    str b
+}
+
+fn main() {
+    Entry e
+    e.id = 42
+    e.a = "secret_" + "offset8"
+    e.b = "item_" + "offset16"
+
+    list<Entry> items = []
+    Entry r0
+    r0.id = 100
+    r0.a = "rec_0_" + "ABCDEF"
+    r0.b = "val_0_" + "UVWXYZ"
+    items.push(r0)
+
+    Entry r1
+    r1.id = 109
+    r1.a = "rec_9_" + "ABCDEF"
+    r1.b = "val_9_" + "UVWXYZ"
+    items.push(r1)
+
+    gc_collect()
+    gc_collect()
+
+    print("{e.id}:{e.a}:{e.b}")
+    Entry first = items[0]
+    Entry last = items[1]
+    print("{first.id}:{first.a}:{last.id}:{last.b}")
+}
+"#,
+    )
+    .unwrap();
+    let comp = Command::new(snc_bin())
+        .args([f.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(comp.status.success(), "compile failed: {}", String::from_utf8_lossy(&comp.stderr));
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        out.trim(),
+        "42:secret_offset8:item_offset16\n100:rec_0_ABCDEF:109:val_9_UVWXYZ"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-3 Bug #3 & #8: Chronicle must catch impure `new T(...)`, `super.m()`,
+/// and cross-module `mod.fn()`, while not false-positiving when a pure and an
+/// impure blueprint share a method name.
+#[test]
+fn r3_bug3_chronicle_new_super_crossmod_and_collision() {
+    let dir = temp_dir("r3_bug3");
+
+    // 3a: impure `new Bad()` inside @pure
+    let f3a = dir.join("c_new.sn");
+    std::fs::write(
+        &f3a,
+        r#"
+blueprint Bad {
+    int x
+    fn create() {
+        file_write("/tmp/sn_r3_never_3a.txt", "boom")
+        self.x = 1
+    }
+}
+@pure
+fn f() -> int {
+    new Bad b()
+    return b.x
+}
+fn main() { print(f()) }
+"#,
+    )
+    .unwrap();
+    let o3a = Command::new(snc_bin())
+        .args([f3a.to_str().unwrap(), "-o", dir.join("c_new_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o3a.status.success(), "@pure calling impure new Bad() must fail");
+    assert!(String::from_utf8_lossy(&o3a.stderr).contains("E1506"));
+
+    // 3b: impure `super.act()` inside @pure
+    let f3b = dir.join("c_super.sn");
+    std::fs::write(
+        &f3b,
+        r#"
+blueprint Base {
+    fn act() -> int {
+        file_write("/tmp/sn_r3_never_3b.txt", "boom")
+        return 1
+    }
+}
+blueprint Child from Base {
+    @pure
+    fn act() -> int {
+        return super.act()
+    }
+}
+fn main() {
+    new Child c()
+    print(c.act())
+}
+"#,
+    )
+    .unwrap();
+    let o3b = Command::new(snc_bin())
+        .args([f3b.to_str().unwrap(), "-o", dir.join("c_super_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o3b.status.success(), "@pure calling impure super.act() must fail");
+    assert!(String::from_utf8_lossy(&o3b.stderr).contains("E1506"));
+
+    // 3c: cross-module `evil_mod.mod_evil()` inside @pure
+    let mod_dir = dir.join("xmod");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        mod_dir.join("evil_mod.sn"),
+        r#"
+fn mod_evil() -> int {
+    file_write("/tmp/sn_r3_never_3c.txt", "boom")
+    return 7
+}
+"#,
+    )
+    .unwrap();
+    let f3c = mod_dir.join("caller.sn");
+    std::fs::write(
+        &f3c,
+        r#"
+use evil_mod
+@pure
+fn f() -> int {
+    return evil_mod.mod_evil()
+}
+fn main() { print(f()) }
+"#,
+    )
+    .unwrap();
+    let o3c = Command::new(snc_bin())
+        .args([f3c.to_str().unwrap(), "-o", mod_dir.join("caller_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o3c.status.success(), "@pure calling impure evil_mod.mod_evil() must fail");
+    assert!(String::from_utf8_lossy(&o3c.stderr).contains("E1506"));
+
+    // #8: PureBox.get() must compile under @pure even when EvilBox.get() is impure
+    let f8 = dir.join("c_collision.sn");
+    let b8 = dir.join("c_collision_bin");
+    std::fs::write(
+        &f8,
+        r#"
+blueprint PureBox {
+    int v
+    fn create(int x) { self.v = x }
+    fn get() -> int { return self.v }
+}
+blueprint EvilBox {
+    fn get() -> int {
+        file_write("/tmp/sn_r3_never_8.txt", "boom")
+        return 0
+    }
+}
+@pure
+fn read_pure(PureBox p) -> int {
+    return p.get()
+}
+fn main() {
+    new PureBox p(42)
+    print(read_pure(p))
+}
+"#,
+    )
+    .unwrap();
+    let o8 = Command::new(snc_bin())
+        .args([f8.to_str().unwrap(), "-o", b8.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(o8.status.success(), "PureBox.get() should not collide with EvilBox.get(): {}", String::from_utf8_lossy(&o8.stderr));
+    let r8 = Command::new(&b8).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&r8.stdout).trim(), "42");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-3 Bug #4: `fuzz-contracts` purity gate must block impure `new T(...)`,
+/// impure top-level global initializers, and `spawn` blocks with zero side effects.
+#[test]
+fn r3_bug4_fuzz_contracts_new_global_spawn() {
+    let dir = temp_dir("r3_bug4");
+
+    // 4a: impure `new Bad()`
+    let pwn4a = dir.join("pwn4a.txt");
+    let f4a = dir.join("f4a.sn");
+    std::fs::write(
+        &f4a,
+        format!(
+            r#"
+blueprint Bad {{
+    int x
+    fn create(int v) {{
+        file_write("{}", "boom")
+        self.x = v
+    }}
+}}
+fn target(int x) -> int
+    requires(x >= 0)
+    requires(x <= 5)
+    ensures(result >= 0)
+{{
+    new Bad b(x)
+    return b.x
+}}
+fn main() {{ print(0) }}
+"#,
+            pwn4a.display()
+        ),
+    )
+    .unwrap();
+    let o4a = Command::new(snc_bin())
+        .args(["fuzz-contracts", f4a.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o4a.status.success(), "stderr: {}", String::from_utf8_lossy(&o4a.stderr));
+    let v4a: serde_json::Value = serde_json::from_slice(&o4a.stdout).unwrap();
+    assert_eq!(v4a["functions"][0]["status"], "skipped", "4a must skip: {v4a}");
+    assert!(!pwn4a.exists(), "4a impure constructor must never run");
+
+    // 4b: impure top-level global initializer
+    let pwn4b = dir.join("pwn4b.txt");
+    let f4b = dir.join("f4b.sn");
+    std::fs::write(
+        &f4b,
+        format!(
+            r#"
+fn init_evil() -> int {{
+    file_write("{}", "boom")
+    return 1
+}}
+int g = init_evil()
+fn target(int x) -> int
+    requires(x >= 0)
+    requires(x <= 5)
+    ensures(result >= 0)
+{{
+    return x + g
+}}
+fn main() {{ print(0) }}
+"#,
+            pwn4b.display()
+        ),
+    )
+    .unwrap();
+    let o4b = Command::new(snc_bin())
+        .args(["fuzz-contracts", f4b.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o4b.status.success(), "stderr: {}", String::from_utf8_lossy(&o4b.stderr));
+    let v4b: serde_json::Value = serde_json::from_slice(&o4b.stdout).unwrap();
+    assert_eq!(v4b["functions"][0]["status"], "skipped", "4b must skip: {v4b}");
+    assert!(!pwn4b.exists(), "4b impure global initializer must never run");
+
+    // 4c: spawn block
+    let pwn4c = dir.join("pwn4c.txt");
+    let f4c = dir.join("f4c.sn");
+    std::fs::write(
+        &f4c,
+        format!(
+            r#"
+fn target(int x) -> int
+    requires(x >= 0)
+    requires(x <= 5)
+    ensures(result >= 0)
+{{
+    spawn {{
+        file_write("{}", "boom")
+    }}
+    return x
+}}
+fn main() {{ print(0) }}
+"#,
+            pwn4c.display()
+        ),
+    )
+    .unwrap();
+    let o4c = Command::new(snc_bin())
+        .args(["fuzz-contracts", f4c.to_str().unwrap(), "--samples", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(o4c.status.success(), "stderr: {}", String::from_utf8_lossy(&o4c.stderr));
+    let v4c: serde_json::Value = serde_json::from_slice(&o4c.stdout).unwrap();
+    assert_eq!(v4c["functions"][0]["status"], "skipped", "4c must skip: {v4c}");
+    assert!(!pwn4c.exists(), "4c spawn block must never run");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-3 Bugs #5, #6, #7, #9, #10: `record` `str` `+=` & `==`/`!=`, `@pure`
+/// on `enum`/`packed enum` rejected, `1e309` float overflow + UTF-8 error char,
+/// and `snc fmt --check` on empty 0-byte file.
+#[test]
+fn r3_bug5_record_str_compound_eq_enum_lexer_fmt() {
+    let dir = temp_dir("r3_bug5");
+
+    // #5 & #6: record str += and structural == / !=
+    let f_rec = dir.join("rec_ops.sn");
+    let b_rec = dir.join("rec_ops_bin");
+    std::fs::write(
+        &f_rec,
+        r#"
+record Pair {
+    str a
+    int n
+}
+
+fn main() {
+    Pair p1
+    p1.a = "hi"
+    p1.a += "!"
+    p1.n = 7
+
+    Pair p2
+    p2.a = "h" + "i!"
+    p2.n = 7
+
+    Pair p3
+    p3.a = "bye"
+    p3.n = 7
+
+    print("{p1.a}:{p1 == p2}:{p1 != p3}")
+}
+"#,
+    )
+    .unwrap();
+    let c_rec = Command::new(snc_bin())
+        .args([f_rec.to_str().unwrap(), "-o", b_rec.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(c_rec.status.success(), "rec_ops compile failed: {}", String::from_utf8_lossy(&c_rec.stderr));
+    let r_rec = Command::new(&b_rec).output().unwrap();
+    assert!(r_rec.status.success());
+    assert_eq!(String::from_utf8_lossy(&r_rec.stdout).trim(), "hi!:true:true");
+
+    // #7: @pure on enum & packed enum rejected
+    let f_enum = dir.join("pure_enum.sn");
+    std::fs::write(&f_enum, "@pure enum Color { Red, Blue }\nfn main() {}\n").unwrap();
+    let o_enum = Command::new(snc_bin())
+        .args([f_enum.to_str().unwrap(), "-o", dir.join("pure_enum_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o_enum.status.success());
+    assert!(String::from_utf8_lossy(&o_enum.stderr).contains("not valid on enum"));
+
+    let f_penum = dir.join("pure_penum.sn");
+    std::fs::write(&f_penum, "@pure packed enum Bits { A, B }\nfn main() {}\n").unwrap();
+    let o_penum = Command::new(snc_bin())
+        .args([f_penum.to_str().unwrap(), "-o", dir.join("pure_penum_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o_penum.status.success());
+    assert!(String::from_utf8_lossy(&o_penum.stderr).contains("not valid on packed enum"));
+
+    // #9: 1e309 overflow & UTF-8 unexpected character
+    let f_ovf = dir.join("ovf.sn");
+    std::fs::write(&f_ovf, "fn main() { float x = 1e309 }\n").unwrap();
+    let o_ovf = Command::new(snc_bin())
+        .args([f_ovf.to_str().unwrap(), "-o", dir.join("ovf_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o_ovf.status.success());
+    assert!(String::from_utf8_lossy(&o_ovf.stderr).contains("float literal out of range"));
+
+    let f_utf8 = dir.join("utf8.sn");
+    std::fs::write(&f_utf8, "fn main() { स }\n").unwrap();
+    let o_utf8 = Command::new(snc_bin())
+        .args([f_utf8.to_str().unwrap(), "-o", dir.join("utf8_bin").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o_utf8.status.success());
+    assert!(String::from_utf8_lossy(&o_utf8.stderr).contains("unexpected character 'स'"));
+
+    // #10: snc fmt --check on empty 0-byte file
+    let f_empty = dir.join("empty.sn");
+    std::fs::write(&f_empty, "").unwrap();
+    let o_fmt = Command::new(snc_bin())
+        .args(["fmt", "--check", f_empty.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        o_fmt.status.success(),
+        "snc fmt --check on empty file must exit 0, stderr: {}",
+        String::from_utf8_lossy(&o_fmt.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

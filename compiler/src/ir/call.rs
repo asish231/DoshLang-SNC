@@ -1224,7 +1224,27 @@ impl Cx<'_> {
                         continue; // storage does not dominate this point
                     }
                     if let Some((an, t)) = self.locals.get(&nm).cloned() {
-                        if t.is_ptr()
+                        if let Type::Record(rn) = &t {
+                            // Local record is stored inline in alloca `%an`: push every
+                            // pointer field at its exact byte offset (never offset 0 blindly).
+                            let mut stack_recs: Vec<(String, i64)> = vec![(rn.clone(), 0)];
+                            while let Some((rec_name, base_off)) = stack_recs.pop() {
+                                if let Some(info) = self.db.records.get(&rec_name).cloned() {
+                                    for f in &info.fields {
+                                        let off = base_off + f.offset as i64;
+                                        if let Type::Record(inner_rn) = &f.ty {
+                                            stack_recs.push((inner_rn.clone(), off));
+                                        } else if f.ty.is_ptr() || matches!(f.ty, Type::Optional(_)) {
+                                            let fp = self.t();
+                                            self.line(&format!("{fp} = getelementptr i8, ptr {an}, i64 {off}"));
+                                            let val = self.t();
+                                            self.line(&format!("{val} = load ptr, ptr {fp}"));
+                                            self.line(&format!("call void @sn_gc_root_push(ptr {val})"));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if t.is_ptr()
                             || matches!(
                                 t,
                                 Type::Str

@@ -1085,9 +1085,12 @@ pub(crate) fn has_overriding_subclasses(db: &CheckDb, bp: &str, method: &str) ->
 /// target local's value (list<ref<int>> of locals was broken). No
 /// owned object type is assignable to ref/mut/ptr elements, so the
 /// split is exhaustive.
-fn list_elem_kind(elem: &Type) -> i64 {
+fn list_elem_kind(elem: &Type, db: &CheckDb) -> i64 {
     if matches!(elem, Type::Ref(_) | Type::Mut(_) | Type::Ptr) {
         2
+    } else if let Type::Record(rn) = elem {
+        let sz = db.records.get(rn).map(|r| r.size).unwrap_or(8).max(8);
+        -(sz as i64)
     } else if elem.is_ptr() || matches!(elem, Type::Optional(_)) {
         1
     } else {

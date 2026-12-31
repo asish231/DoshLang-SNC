@@ -214,7 +214,10 @@ impl<'a> Lexer<'a> {
             b'"' => self.lex_string(start),
             b'0'..=b'9' => self.lex_number(start),
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => Ok(self.lex_ident(start)),
-            _ => Err(self.err(start, format!("unexpected character '{}'", b as char))),
+            _ => {
+                let ch = self.src[start..].chars().next().unwrap_or(b as char);
+                Err(self.err(start, format!("unexpected character '{ch}'")))
+            }
         }
     }
 
@@ -294,6 +297,9 @@ impl<'a> Lexer<'a> {
                     let val: f64 = text
                         .parse()
                         .map_err(|_| self.err(start, "float literal out of range"))?;
+                    if !val.is_finite() {
+                        return Err(self.err(start, "float literal out of range"));
+                    }
                     self.pos = p;
                     if self.pos < self.bytes.len()
                         && (self.bytes[self.pos] == b'f' || self.bytes[self.pos] == b'F')
@@ -344,6 +350,9 @@ impl<'a> Lexer<'a> {
                 let val: f64 = text
                     .parse()
                     .map_err(|_| self.err(start, "float literal out of range"))?;
+                if !val.is_finite() {
+                    return Err(self.err(start, "float literal out of range"));
+                }
                 self.pos = p;
                 if self.pos < self.bytes.len()
                     && (self.bytes[self.pos] == b'f' || self.bytes[self.pos] == b'F')
