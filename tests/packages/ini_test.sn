@@ -1,0 +1,215 @@
+use ini.ini
+use std.test
+use std.file
+
+fn test_global_sections_delimiters_and_accessors() {
+    str src = "; global semicolon comment\n# global hash comment\napp = snlang\nversion : 3\ndebug = TRUE\nverbose : Yes\nactive = oN\nflag_one = 1\noff_word = False\nno_word = NO\noff_state = off\nflag_zero = 0\n\n[server] ; server section\nhost = 127.0.0.1 # inline hash\nport : 8080 ; inline semi\nempty =\n\n[database]\nname = appdb\npool_size = -16\nssl = yes\n"
+    IniDoc doc = new_ini()
+    error err = none
+    doc, err = parse_ini(src)
+    assert_ok(err)
+
+    // Global keys
+    assert_true(doc.has("", "app"))
+    assert_false(doc.has("", "missing"))
+    assert_eq_str(doc.get("", "app", ""), "snlang")
+    assert_eq_str(doc.get("", "missing", "fallback"), "fallback")
+    assert_eq_int(doc.get_int("", "version", 0), 3)
+    assert_eq_int(doc.get_int("", "app", 99), 99)
+    assert_eq_int(doc.get_int("", "missing", 123), 123)
+
+    // Case-insensitive bool variants
+    assert_eq_bool(doc.get_bool("", "debug", false), true)
+    assert_eq_bool(doc.get_bool("", "verbose", false), true)
+    assert_eq_bool(doc.get_bool("", "active", false), true)
+    assert_eq_bool(doc.get_bool("", "flag_one", false), true)
+    assert_eq_bool(doc.get_bool("", "off_word", true), false)
+    assert_eq_bool(doc.get_bool("", "no_word", true), false)
+    assert_eq_bool(doc.get_bool("", "off_state", true), false)
+    assert_eq_bool(doc.get_bool("", "flag_zero", true), false)
+    assert_eq_bool(doc.get_bool("", "app", true), true)
+    assert_eq_bool(doc.get_bool("", "missing", false), false)
+
+    // Sections and ordered keys
+    list<str> secs = doc.sections()
+    assert_eq_int(secs.length(), 2)
+    assert_eq_str(secs[0], "server")
+    assert_eq_str(secs[1], "database")
+
+    list<str> server_keys = doc.keys("server")
+    assert_eq_int(server_keys.length(), 3)
+    assert_eq_str(server_keys[0], "host")
+    assert_eq_str(server_keys[1], "port")
+    assert_eq_str(server_keys[2], "empty")
+
+    assert_eq_str(doc.get("server", "host", ""), "127.0.0.1")
+    assert_eq_int(doc.get_int("server", "port", 0), 8080)
+    assert_eq_str(doc.get("server", "empty", "nonempty"), "")
+    assert_eq_str(doc.get("database", "name", ""), "appdb")
+    assert_eq_int(doc.get_int("database", "pool_size", 0), -16)
+    assert_eq_bool(doc.get_bool("database", "ssl", false), true)
+
+    // Mutate with set()
+    doc.set("server", "host", "0.0.0.0")
+    assert_eq_str(doc.get("server", "host", ""), "0.0.0.0")
+    assert_eq_int(doc.keys("server").length(), 3)
+
+    doc.set("cache", "ttl", "60")
+    assert_eq_int(doc.sections().length(), 3)
+    assert_eq_str(doc.sections()[2], "cache")
+    assert_eq_int(doc.get_int("cache", "ttl", 0), 60)
+}
+
+fn test_quotes_escapes_and_inline_comments() {
+    str src = "[strings]\n"
+    src = src + "greeting = \"hello\\n\\t\\\"world\\\"\\\\end\"\n"
+    src = src + "hash_val = \"color #fff\" # trailing comment\n"
+    src = src + "semi_val = \"a;b;c\" ; trailing semicolon comment\n"
+    src = src + "literal = 'keep # and ; and \\n raw' ; comment\n"
+    src = src + "colon_val : \"host:port=123\"\n"
+
+    IniDoc doc = new_ini()
+    error err = none
+    doc, err = parse_ini(src)
+    assert_ok(err)
+
+    assert_eq_str(doc.get("strings", "greeting", ""), "hello\n\t\"world\"\\end")
+    assert_eq_str(doc.get("strings", "hash_val", ""), "color #fff")
+    assert_eq_str(doc.get("strings", "semi_val", ""), "a;b;c")
+    assert_eq_str(doc.get("strings", "literal", ""), "keep # and ; and \\n raw")
+    assert_eq_str(doc.get("strings", "colon_val", ""), "host:port=123")
+}
+
+fn test_encode_roundtrip() {
+    IniDoc doc = new_ini()
+    doc.set("", "title", "SNlang App")
+    doc.set("", "simple", "ok")
+    doc.set("server", "host", "127.0.0.1")
+    doc.set("server", "note", "line1\nline2\t\"quoted\" \\ end # ; = :")
+    doc.set("empty_sec", "k", "")
+
+    str encoded = encode_ini(doc)
+    assert_contains(encoded, "title = \"SNlang App\"")
+    assert_contains(encoded, "simple = ok")
+    assert_contains(encoded, "[server]")
+    assert_contains(encoded, "[empty_sec]")
+
+    IniDoc decoded = new_ini()
+    error err = none
+    decoded, err = parse_ini(encoded)
+    assert_ok(err)
+
+    assert_eq_str(decoded.get("", "title", ""), "SNlang App")
+    assert_eq_str(decoded.get("", "simple", ""), "ok")
+    assert_eq_str(decoded.get("server", "host", ""), "127.0.0.1")
+    assert_eq_str(decoded.get("server", "note", ""), "line1\nline2\t\"quoted\" \\ end # ; = :")
+    assert_eq_str(decoded.get("empty_sec", "k", "x"), "")
+
+    list<str> secs = decoded.sections()
+    assert_eq_int(secs.length(), 2)
+    assert_eq_str(secs[0], "server")
+    assert_eq_str(secs[1], "empty_sec")
+
+    // Empty doc encodes to empty string
+    IniDoc empty_doc = new_ini()
+    assert_eq_str(encode_ini(empty_doc), "")
+}
+
+fn test_load_ini_file() {
+    str tmp_path = "/tmp/sn_ini_test_sample.ini"
+    str contents = "# temp ini\n[app]\nname = worker\nthreads = 4\nenabled = yes\n"
+    assert_ok(write(tmp_path, contents))
+
+    IniDoc doc = new_ini()
+    error err = none
+    doc, err = load_ini_file(tmp_path)
+    assert_ok(remove_if_exists(tmp_path))
+
+    assert_ok(err)
+    assert_eq_str(doc.get("app", "name", ""), "worker")
+    assert_eq_int(doc.get_int("app", "threads", 0), 4)
+    assert_eq_bool(doc.get_bool("app", "enabled", false), true)
+
+    IniDoc missing = new_ini()
+    error merr = none
+    missing, merr = load_ini_file("/tmp/sn_ini_definitely_missing_99999.ini")
+    assert_err(merr)
+}
+
+fn test_malformed_errors() {
+    IniDoc doc = new_ini()
+    error err = none
+
+    doc, err = parse_ini("[unclosed\nkey = val\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 1")
+
+    doc, err = parse_ini("ok = 1\n[]\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+
+    doc, err = parse_ini("ok = 1\n[sec] extra\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+
+    doc, err = parse_ini("a = 1\nb = 2\nmissing_separator\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 3")
+
+    doc, err = parse_ini("= value_no_key\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 1")
+
+    doc, err = parse_ini("[s]\nval = \"unclosed\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+
+    doc, err = parse_ini("[s]\nval = 'unclosed\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+}
+
+fn test_parse_ini_batch() {
+    // Empty batch
+    list<IniDoc> empty_out = parse_ini_batch([])
+    assert_eq_int(empty_out.length(), 0)
+
+    // Small sequential fast-path (< 4)
+    list<str> small_srcs = ["[s]\nid = 10\n", "[s]\nid = 20\n"]
+    list<IniDoc> small_out = parse_ini_batch(small_srcs)
+    assert_eq_int(small_out.length(), 2)
+    assert_eq_int(small_out[0].get_int("s", "id", 0), 10)
+    assert_eq_int(small_out[1].get_int("s", "id", 0), 20)
+
+    // Large parallel nursery batch (20 configs) preserving exact order
+    list<str> srcs = []
+    int i = 0
+    while (i < 20) {
+        int port = 9000 + i
+        str cfg = "[node]\nid = {i}\nport : {port}\nname = \"node_{i}\"\nactive = true\n"
+        srcs.push(cfg)
+        i += 1
+    }
+
+    list<IniDoc> parsed = parse_ini_batch(srcs)
+    assert_eq_int(parsed.length(), 20)
+    int j = 0
+    while (j < 20) {
+        IniDoc d = parsed[j]
+        assert_eq_int(d.get_int("node", "id", -1), j)
+        assert_eq_int(d.get_int("node", "port", 0), 9000 + j)
+        assert_eq_str(d.get("node", "name", ""), "node_{j}")
+        assert_eq_bool(d.get_bool("node", "active", false), true)
+        j += 1
+    }
+}
+
+fn main() {
+    test_global_sections_delimiters_and_accessors()
+    test_quotes_escapes_and_inline_comments()
+    test_encode_roundtrip()
+    test_load_ini_file()
+    test_malformed_errors()
+    test_parse_ini_batch()
+    print("ini_test: all assertions passed")
+}
