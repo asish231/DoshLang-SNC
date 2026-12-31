@@ -79,24 +79,24 @@ fn uuid_v4() -> str {
     return uuid_v4_from_seed(seed)
 }
 
+// Fast path when namespace is already normalized: patches digest bytes 6 & 8
+// in-place (zero extra bytearray allocation or 16-byte copy).
+fn _uuid_v5_with_prefix(str ns_prefix, str name) -> str {
+    ptr digest = sha256(ns_prefix + name)
+    int b6 = bytearray_get(digest, 6)
+    bytearray_set(digest, 6, (b6 & 0x0F) | 0x50)
+    int b8 = bytearray_get(digest, 8)
+    bytearray_set(digest, 8, (b8 & 0x3F) | 0x80)
+    return _uuid_format_bytes(digest)
+}
+
 fn uuid_v5(str namespace_uuid, str name) -> str {
     str norm_ns, error ns_err = uuid_normalize(namespace_uuid)
     str ns_key = namespace_uuid
     if (ns_err == none) {
         ns_key = norm_ns
     }
-    ptr digest = sha256(ns_key + "\n" + name)
-    ptr ba = bytearray_new(16)
-    int i = 0
-    while (i < 16) {
-        bytearray_push(ba, bytearray_get(digest, i))
-        i += 1
-    }
-    int b6 = bytearray_get(ba, 6)
-    bytearray_set(ba, 6, (b6 & 0x0F) | 0x50)
-    int b8 = bytearray_get(ba, 8)
-    bytearray_set(ba, 8, (b8 & 0x3F) | 0x80)
-    return _uuid_format_bytes(ba)
+    return _uuid_v5_with_prefix(ns_key + "\n", name)
 }
 
 fn uuid_is_valid(str s) -> bool {
@@ -236,14 +236,21 @@ fn uuid_v4_batch(int n) -> list<str> {
 }
 
 // Generate deterministic UUIDv5 strings for a batch of names concurrently.
+// Hoists namespace normalization once before dispatch to avoid per-item overhead.
 fn uuid_v5_batch(str ns_uuid, list<str> names) -> list<str> {
     int n = names.length()
     if (n == 0) { return [] }
+    str norm_ns, error ns_err = uuid_normalize(ns_uuid)
+    str ns_key = ns_uuid
+    if (ns_err == none) {
+        ns_key = norm_ns
+    }
+    str prefix = ns_key + "\n"
     if (n < 8) {
         list<str> seq = []
         int i = 0
         while (i < n) {
-            seq.push(uuid_v5(ns_uuid, names[i]))
+            seq.push(_uuid_v5_with_prefix(prefix, names[i]))
             i = i + 1
         }
         return seq
@@ -269,7 +276,7 @@ fn uuid_v5_batch(str ns_uuid, list<str> names) -> list<str> {
                 list<str> local = []
                 int i = lo
                 while (i < hi) {
-                    local.push(uuid_v5(ns_uuid, names[i]))
+                    local.push(_uuid_v5_with_prefix(prefix, names[i]))
                     i = i + 1
                 }
                 lock(mu) {

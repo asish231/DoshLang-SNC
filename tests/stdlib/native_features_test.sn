@@ -10,6 +10,10 @@ use std.crypto
 use std.encoding
 use std.math
 use std.file
+use std.rand
+use std.csv
+use std.json
+use std.string
 use uuid.uuid
 use glob.glob
 use toml.toml
@@ -160,4 +164,99 @@ fn main() {
     assert_eq_str(edocs[0].get("APP_ID", ""), "0")
     assert_eq_str(edocs[11].get("APP_ID", ""), "11")
     assert_eq_str(edocs[11].get("MODE", ""), "prod")
+
+    // 13. std.csv parallel parse
+    str csv_src = ""
+    int ci = 0
+    while (ci < 40) {
+        csv_src = csv_src + "row" + cast(ci, str) + "," + cast(ci * 2, str) + ",ok\n"
+        ci = ci + 1
+    }
+    list<list<str>> crows = parse_parallel(csv_src)
+    assert_eq_int(crows.length(), 40)
+    assert_eq_str(crows[0][0], "row0")
+    assert_eq_str(crows[39][0], "row39")
+
+    // 14. std.json parallel batch parse & encode
+    list<str> jsrcs = []
+    int ji = 0
+    while (ji < 16) {
+        jsrcs.push("\{\"id\":" + cast(ji, str) + "\}")
+        ji = ji + 1
+    }
+    list<json> jvals = json.parse_batch(jsrcs)
+    assert_eq_int(jvals.length(), 16)
+    assert_eq_int(get_int_or(jvals[0], "id", -1), 0)
+    assert_eq_int(get_int_or(jvals[15], "id", -1), 15)
+    list<str> jenc = json.encode_batch(jvals)
+    assert_eq_int(jenc.length(), 16)
+
+    // 15. std.string parallel batch & contracts
+    list<str> raw_s = []
+    int sti = 0
+    while (sti < 20) {
+        raw_s.push("Hello_" + cast(sti, str))
+        sti = sti + 1
+    }
+    list<str> lows = to_lower_batch(raw_s)
+    assert_eq_str(lows[0], "hello_0")
+    assert_eq_str(lows[19], "hello_19")
+    list<str> ups = to_upper_batch(raw_s)
+    assert_eq_str(ups[0], "HELLO_0")
+    assert_eq_str(slice_checked_str("snlang", 0, 2), "sn")
+    assert_eq_str(repeat_checked("ab", 3), "ababab")
+
+    test_innovation_pillars()
+}
+
+// Additional tests for Wave 2 SNlang Innovation Pillars
+fn test_innovation_pillars() {
+    // 9. Zero-GC region Elastic Lane O(N) Radix Sort
+    list<int> rxs = [170, 45, 75, 90, 802, 24, 2, 66, 100000, 0, 999999, 42]
+    list<int> rsorted = radix_sort_ints_region(rxs)
+    assert_eq_int(rsorted.length(), 12)
+    assert_true(is_sorted_ints(rsorted))
+    assert_eq_int(rsorted[0], 0)
+    assert_eq_int(rsorted[1], 2)
+    assert_eq_int(rsorted[11], 999999)
+    // Negative fallback still sorts accurately
+    list<int> rneg = radix_sort_ints_region([5, -3, 10, -100, 0])
+    assert_eq_int(rneg[0], -100)
+    assert_eq_int(rneg[4], 10)
+
+    // 10. Cache-Oblivious Morton & Hilbert SFC via wave + wave_stream
+    list<int> pxs = []
+    list<int> pys = []
+    int si = 0
+    while (si < 2048) {
+        pxs.push(si % 64)
+        pys.push(si / 64)
+        si = si + 1
+    }
+    list<int> mcodes = morton_codes_wave(pxs, pys)
+    assert_eq_int(mcodes.length(), 2048)
+    assert_eq_int(mcodes[0], morton_index(0, 0))
+    assert_eq_int(mcodes[2047], morton_index(pxs[2047], pys[2047]))
+
+    list<int> hcodes = hilbert_codes_wave(pxs, pys, 6)
+    assert_eq_int(hcodes.length(), 2048)
+    assert_eq_int(hcodes[0], hilbert_code(0, 0, 6))
+    assert_eq_int(hcodes[2047], hilbert_code(pxs[2047], pys[2047], 6))
+
+    // 11. Confluent GSET Semilattice deduplication count (`lcell_new(1)`)
+    assert_eq_int(lcell_unique_count_ints([10, 20, 10, 30, 20, 40, 10]), 4)
+    assert_eq_int(lcell_unique_count_ints([]), 0)
+
+    // 12. Deterministic parallel wave RNG (`std.rand`) + verified contract
+    list<int> r1 = rand_ints_wave(2048, 42, 10, 99)
+    list<int> r2 = rand_ints_wave(2048, 42, 10, 99)
+    assert_eq_int(r1.length(), 2048)
+    assert_eq_int(r1[0], r2[0])
+    assert_eq_int(r1[1023], r2[1023])
+    assert_eq_int(r1[2047], r2[2047])
+    assert_true(r1[0] >= 10 and r1[0] <= 99)
+
+    Rng gen = rng(7)
+    int rv = rand_range_checked(gen, 5, 15)
+    assert_true(rv >= 5 and rv <= 15)
 }

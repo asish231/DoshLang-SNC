@@ -1,16 +1,22 @@
-// Benchmark: Sequential vs. SNlang-Native (`wave` + `wave_stream` + `nursery`)
+// Benchmark: Sequential vs. SNlang-Native Innovation Pillars
+//   - `wave` + `wave_stream_*` (lock-free deterministic data parallelism)
+//   - `region { lane_alloc(...) }` (zero-GC Elastic Lane O(N) Radix Sort)
+//   - `morton_index` + `wave` (cache-oblivious 2D space-filling curves)
+//   - `nursery { spawn { ... } }` (Chase-Lev work-stealing batch concurrency)
 // Compiled with: ./snc bench/native_parallel_bench.sn -O 2 -o /tmp/native_parallel_bench
 
 use std.algo
 use std.crypto
 use std.encoding
+use std.rand
+use std.csv
 use std.time
 use uuid.uuid
 
 fn main() {
-    print("=== SNlang-Native Parallel Benchmark (Sequential vs wave/nursery) ===")
+    print("=== SNlang-Native Innovation Pillars Benchmark (-O 2) ===")
 
-    // 1. std.algo: 2,000,000-element sum (sequential vs wave 8-tile)
+    // 1. std.algo: 10M-element sum (sequential vs wave 8-tile)
     list<int> big = []
     int i = 0
     while (i < 10000000) {
@@ -24,7 +30,7 @@ fn main() {
     int t2 = now_ms()
     print("algo.sum (10M ints):        seq=" + cast(t1 - t0, str) + " ms | wave=" + cast(t2 - t1, str) + " ms | match=" + cast(s_seq == s_par, str))
 
-    // 2. std.algo: 50,000-element sort (sequential quicksort vs nursery 4-worker sort+merge)
+    // 2. std.algo: 200k-element sort (quicksort vs nursery parallel sort vs region O(N) radix sort!)
     list<int> uns = []
     int si = 0
     int seed = 123456789
@@ -38,10 +44,48 @@ fn main() {
     int s1 = now_ms()
     list<int> sorted_par = par_sort_ints(uns)
     int s2 = now_ms()
-    bool sort_ok = sorted_seq.length() == sorted_par.length() and sorted_seq[0] == sorted_par[0] and sorted_seq[119999] == sorted_par[119999]
-    print("algo.sort (200k ints):      seq=" + cast(s1 - s0, str) + " ms | nursery=" + cast(s2 - s1, str) + " ms | match=" + cast(sort_ok, str))
+    list<int> sorted_rad = radix_sort_ints_region(uns)
+    int s3 = now_ms()
+    bool sort_ok = sorted_seq[0] == sorted_par[0] and sorted_seq[0] == sorted_rad[0] and sorted_seq[199999] == sorted_par[199999] and sorted_seq[199999] == sorted_rad[199999]
+    print("algo.sort (200k ints):      qsort=" + cast(s1 - s0, str) + " ms | nursery=" + cast(s2 - s1, str) + " ms | region_radix=" + cast(s3 - s2, str) + " ms | match=" + cast(sort_ok, str))
 
-    // 3. std.crypto: 4,000 x 256B SHA-256 hex (sequential vs nursery batch)
+    // 3. std.algo: 200k 2D Morton Z-order codes (sequential vs wave 8-tile)
+    list<int> mxs = []
+    list<int> mys = []
+    int mi0 = 0
+    while (mi0 < 200000) {
+        mxs.push(mi0 & 1023)
+        mys.push((mi0 >> 10) & 1023)
+        mi0 = mi0 + 1
+    }
+    int m0 = now_ms()
+    list<int> m_seq = []
+    int msi = 0
+    while (msi < 200000) {
+        m_seq.push(morton_index(mxs[msi], mys[msi]))
+        msi = msi + 1
+    }
+    int m1 = now_ms()
+    list<int> m_par = morton_codes_wave(mxs, mys)
+    int m2 = now_ms()
+    bool m_ok = m_seq.length() == m_par.length() and m_seq[0] == m_par[0] and m_seq[199999] == m_par[199999]
+    print("algo.morton (200k 2D pts):  seq=" + cast(m1 - m0, str) + " ms | wave=" + cast(m2 - m1, str) + " ms | match=" + cast(m_ok, str))
+
+    // 4. std.rand: 200k deterministic ints (sequential Rng vs wave 8-tile)
+    int r0 = now_ms()
+    Rng gen = rng(42)
+    list<int> r_seq = []
+    int ri = 0
+    while (ri < 200000) {
+        r_seq.push(gen.next_range(0, 1000000))
+        ri = ri + 1
+    }
+    int r1 = now_ms()
+    list<int> r_par = rand_ints_wave(200000, 42, 0, 1000000)
+    int r2 = now_ms()
+    print("rand.gen (200k ints):       seq=" + cast(r1 - r0, str) + " ms | wave=" + cast(r2 - r1, str) + " ms | len=" + cast(r_par.length(), str))
+
+    // 5. std.crypto: 20k x 256B SHA-256 hex (sequential vs nursery batch)
     str chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     str payload256 = chunk + chunk + chunk + chunk
     list<str> msgs = []
@@ -63,7 +107,7 @@ fn main() {
     bool h_ok = h_seq.length() == h_par.length() and h_seq[0] == h_par[0] and h_seq[19999] == h_par[19999]
     print("crypto.sha256 (20k x 256B): seq=" + cast(c1 - c0, str) + " ms | nursery=" + cast(c2 - c1, str) + " ms | match=" + cast(h_ok, str))
 
-    // 4. std.encoding: 4,000 x 256B Base64 encode (sequential vs nursery batch)
+    // 6. std.encoding: 20k x 256B Base64 encode (sequential vs nursery batch)
     int e0 = now_ms()
     list<str> b_seq = []
     int ei = 0
@@ -77,7 +121,7 @@ fn main() {
     bool b_ok = b_seq.length() == b_par.length() and b_seq[0] == b_par[0] and b_seq[19999] == b_par[19999]
     print("encoding.b64 (20k x 256B):  seq=" + cast(e1 - e0, str) + " ms | nursery=" + cast(e2 - e1, str) + " ms | match=" + cast(b_ok, str))
 
-    // 5. packages/uuid: 2,000 x UUIDv5 (sequential vs nursery batch)
+    // 7. packages/uuid: 10k x UUIDv5 (optimized seq vs hoisted nursery batch)
     str ns_dns = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
     list<str> names = []
     int ni = 0

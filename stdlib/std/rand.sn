@@ -102,3 +102,57 @@ fn rng(int seed) -> Rng {
     new Rng r(seed)
     return r
 }
+
+// =========================================================================
+// SNlang-Native Parallel Deterministic RNG (`wave` + `wave_stream`)
+// and Compile-Time Verified Range Contract (`requires`)
+// =========================================================================
+
+// Generate `n` deterministic pseudorandom integers in `[lo, hi]` across
+// 8 parallel `wave` tiles with independent per-tile LCG streams.
+// `wave_stream_drain_a` merges tiles in canonical (tid, seq) order, so the
+// output sequence is bit-identical on every run regardless of scheduling.
+fn rand_ints_wave(int n, int seed, int lo, int hi) -> list<int> {
+    if (n <= 0) { return [] }
+    int span = hi - lo + 1
+    if (span <= 0) { span = 1 }
+
+    int t = 8
+    if (n < 1024) { t = 1 }
+    if (t == 1) {
+        list<int> seq_out = []
+        int st = seed ^ 0x5DEECE66D
+        int i = 0
+        while (i < n) {
+            st = (st * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+            int v = lo + ((st >> 16) % span)
+            seq_out.push(v)
+            i = i + 1
+        }
+        return seq_out
+    }
+
+    ptr stream = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int start = (tid * n) / t
+        int end = ((tid + 1) * n) / t
+        int st = (seed ^ ((tid + 1) * 0x1E3779B97F4A7C15)) & 0x7FFFFFFFFFFFFFFF
+        int i = start
+        int seq = 0
+        while (i < end) {
+            st = (st * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+            int v = lo + ((st >> 16) % span)
+            wave_emit(stream, tid, seq, v, 0)
+            i = i + 1
+            seq = seq + 1
+        }
+    }
+    list<int> out = wave_stream_drain_a(stream)
+    wave_stream_free(stream)
+    return out
+}
+
+// Compile-time verified range draw (`lo <= hi`).
+fn rand_range_checked(Rng r, int lo, int hi) -> int requires(lo <= hi) {
+    return r.next_range(lo, hi)
+}

@@ -81,3 +81,132 @@ fn get_bool_or(json obj, str key, bool fallback) -> bool {
     }
     return v.as_bool()
 }
+
+// =========================================================================
+// SNlang-Native Parallel Batch JSON Parse & Encode (`nursery`)
+// =========================================================================
+
+// Parse multiple JSON payloads concurrently via chunked `nursery`.
+// Invalid payloads produce a JSON null value; exact input order is preserved.
+fn parse_batch(list<str> payloads) -> list<json> {
+    int n = payloads.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<json> seq = []
+        int i = 0
+        while (i < n) {
+            json v = json_null_new()
+            error err = none
+            v, err = parse(payloads[i])
+            if (err != none) { seq.push(json_null_new()) } else { seq.push(v) }
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<json>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<json> local = []
+                int i = lo
+                while (i < hi) {
+                    json pv = json_null_new()
+                    error perr = none
+                    pv, perr = parse(payloads[i])
+                    if (perr != none) { local.push(json_null_new()) } else { local.push(pv) }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<json> out = []
+    int b = 0
+    while (b < workers) {
+        list<json> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Encode multiple JSON values concurrently via chunked `nursery`.
+fn encode_batch(list<json> values) -> list<str> {
+    int n = values.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(encode(values[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(encode(values[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

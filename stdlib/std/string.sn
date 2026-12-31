@@ -719,3 +719,136 @@ fn string_builder(int cap) -> StringBuilder {
 fn new_string_builder() -> StringBuilder {
     return StringBuilder.create(64)
 }
+
+// =========================================================================
+// SNlang-Native Parallel Batch String Ops (`nursery`) & Contracts (`requires`)
+// =========================================================================
+
+// Parallel batch lowercase conversion preserving exact input order.
+fn to_lower_batch(list<str> xs) -> list<str> {
+    int n = xs.length()
+    if (n == 0) { return [] }
+    if (n < 16) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(xs[i].lower())
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(xs[i].lower())
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Parallel batch uppercase conversion preserving exact input order.
+fn to_upper_batch(list<str> xs) -> list<str> {
+    int n = xs.length()
+    if (n == 0) { return [] }
+    if (n < 16) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(xs[i].upper())
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(xs[i].upper())
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Compile-time verified string slice (`0 <= lo <= hi <= s.length()`).
+@pure
+fn slice_checked_str(str s, int lo, int hi) -> str requires(0 <= lo <= hi) {
+    return s.slice(lo, hi)
+}
+
+// Compile-time verified string repeat (`count >= 0`).
+fn repeat_checked(str s, int count) -> str requires(count >= 0) {
+    return repeat(s, count)
+}

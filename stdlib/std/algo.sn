@@ -1452,3 +1452,185 @@ fn slice_checked(list<int> xs, int lo, int hi) -> list<int> requires(0 <= lo <= 
     }
     return out
 }
+
+// =========================================================================
+// SNlang Innovation Pillars:
+//   1. Zero-GC Elastic Lane O(N) Radix Sort (`region { lane_alloc(...) }`)
+//   2. Cache-Oblivious Space-Filling Curves (`morton_index` / `hilbert_code` + `wave`)
+//   3. Confluent GSET Semilattice Deduplication (`lcell_new(1)`)
+// =========================================================================
+
+// O(N) LSD 256-bucket radix sort for non-negative integers using a zero-GC
+// `region { lane_alloc(...) }` Elastic Lane scratchpad (O(1) rewind on exit).
+// Falls back to `sort_ints` if any negative value is encountered.
+fn radix_sort_ints_region(list<int> xs) -> list<int> {
+    int n = xs.length()
+    if (n <= 1) { return sort_ints(xs) }
+
+    // Find max value and verify non-negative
+    int max_val = 0
+    int i = 0
+    while (i < n) {
+        int v = xs[i]
+        if (v < 0) {
+            return sort_ints(xs)
+        }
+        if (v > max_val) { max_val = v }
+        i = i + 1
+    }
+
+    list<int> out = []
+    region {
+        ptr buf_a = lane_alloc(0, n * 8)
+        ptr buf_b = lane_alloc(0, n * 8)
+        ptr counts = lane_alloc(0, 256 * 8)
+
+        int k = 0
+        while (k < n) {
+            ptr_store(buf_a, k * 8, xs[k])
+            k = k + 1
+        }
+
+        int shift = 0
+        bool in_a = true
+        while (shift < 64 and (max_val >> shift) > 0) {
+            // Zero 256-entry histogram
+            int c = 0
+            while (c < 256) {
+                ptr_store(counts, c * 8, 0)
+                c = c + 1
+            }
+
+            // Count byte occurrences
+            int idx = 0
+            while (idx < n) {
+                int val = 0
+                if (in_a) { val = ptr_load(buf_a, idx * 8) } else { val = ptr_load(buf_b, idx * 8) }
+                int bucket = (val >> shift) & 255
+                int cur_c = ptr_load(counts, bucket * 8)
+                ptr_store(counts, bucket * 8, cur_c + 1)
+                idx = idx + 1
+            }
+
+            // Prefix sums
+            int sum = 0
+            int b = 0
+            while (b < 256) {
+                int cnt = ptr_load(counts, b * 8)
+                ptr_store(counts, b * 8, sum)
+                sum = sum + cnt
+                b = b + 1
+            }
+
+            // Stable scatter pass
+            int s = 0
+            while (s < n) {
+                int val = 0
+                if (in_a) { val = ptr_load(buf_a, s * 8) } else { val = ptr_load(buf_b, s * 8) }
+                int bucket = (val >> shift) & 255
+                int pos = ptr_load(counts, bucket * 8)
+                ptr_store(counts, bucket * 8, pos + 1)
+                if (in_a) {
+                    ptr_store(buf_b, pos * 8, val)
+                } else {
+                    ptr_store(buf_a, pos * 8, val)
+                }
+                s = s + 1
+            }
+
+            in_a = not in_a
+            shift = shift + 8
+        }
+
+        // Materialize sorted output before O(1) region rewind
+        int r = 0
+        while (r < n) {
+            if (in_a) {
+                out.push(ptr_load(buf_a, r * 8))
+            } else {
+                out.push(ptr_load(buf_b, r * 8))
+            }
+            r = r + 1
+        }
+    }
+    return out
+}
+
+// Compute 2D Morton Z-order space-filling curve codes in parallel via `wave` + `wave_stream`.
+fn morton_codes_wave(list<int> xs, list<int> ys) -> list<int> {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n == 0) { return [] }
+    if (n < 1024) {
+        list<int> seq_out = []
+        int i = 0
+        while (i < n) {
+            seq_out.push(morton_index(xs[i], ys[i]))
+            i = i + 1
+        }
+        return seq_out
+    }
+
+    int t = 8
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int i = lo
+        int seq = 0
+        while (i < hi) {
+            wave_emit(st, tid, seq, morton_index(xs[i], ys[i]), 0)
+            i = i + 1
+            seq = seq + 1
+        }
+    }
+    list<int> out = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    return out
+}
+
+// Compute 2D Hilbert space-filling curve codes in parallel via `wave` + `wave_stream`.
+fn hilbert_codes_wave(list<int> xs, list<int> ys, int order) -> list<int> {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n == 0) { return [] }
+    if (n < 1024) {
+        list<int> seq_out = []
+        int i = 0
+        while (i < n) {
+            seq_out.push(hilbert_code(xs[i], ys[i], order))
+            i = i + 1
+        }
+        return seq_out
+    }
+
+    int t = 8
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int i = lo
+        int seq = 0
+        while (i < hi) {
+            wave_emit(st, tid, seq, hilbert_code(xs[i], ys[i], order), 0)
+            i = i + 1
+            seq = seq + 1
+        }
+    }
+    list<int> out = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    return out
+}
+
+// Count distinct integers using SNlang's native GSET join-semilattice (`lcell_new(1)`).
+fn lcell_unique_count_ints(list<int> xs) -> int {
+    int n = xs.length()
+    if (n == 0) { return 0 }
+    ptr gset = lcell_new(1)
+    int i = 0
+    while (i < n) {
+        lcell_inflate(gset, xs[i], 0)
+        i = i + 1
+    }
+    return lcell_len(gset)
+}

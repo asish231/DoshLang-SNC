@@ -104,3 +104,128 @@ fn encode(list<list<str>> rows) -> str {
     }
     return sb_to_str(sb)
 }
+
+// =========================================================================
+// SNlang-Native Parallel CSV Parsing (`nursery` work-stealing pool)
+// =========================================================================
+
+// Parse a multi-line CSV string concurrently across 4 `nursery` workers,
+// preserving exact row order.
+fn parse_parallel(str text) -> list<list<str>> {
+    list<str> lines = text.split("\n")
+    int n = lines.length()
+    if (n < 32) {
+        return parse(text)
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<list<str>>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<list<str>> local = []
+                int i = lo
+                while (i < hi) {
+                    str line = lines[i]
+                    if (line.length() > 0) {
+                        if (line.slice(line.length() - 1, line.length()) == "\r") {
+                            line = line.slice(0, line.length() - 1)
+                        }
+                        if (line.length() > 0) {
+                            local.push(parse_line(line))
+                        }
+                    }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<list<str>> out = []
+    int b = 0
+    while (b < workers) {
+        list<list<str>> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Parse multiple CSV documents concurrently via chunked `nursery`.
+fn parse_batch(list<str> docs) -> list<list<list<str>>> {
+    int n = docs.length()
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<list<list<str>>> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(parse(docs[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<list<list<str>>>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<list<list<str>>> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(parse(docs[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<list<list<str>>> out = []
+    int b = 0
+    while (b < workers) {
+        list<list<list<str>>> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
