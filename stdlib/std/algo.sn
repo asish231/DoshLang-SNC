@@ -1,8 +1,38 @@
-// Core algorithms (sorting, searching, aggregations) and data structures
-// (IntStack, IntQueue, IntMinHeap).
+// Complete algorithms and data structures module.
+// Benchmarked against Rust `slice`/`Iterator`/`collections` and Go `slices`/`container/heap`.
+
+// ============================================================================
+// 1. Sorting & Ordering
+// ============================================================================
 
 @pure
 fn is_sorted_ints(list<int> xs) -> bool {
+    int n = xs.length()
+    int i = 1
+    while (i < n) {
+        if (xs[i] < xs[i - 1]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn is_sorted_floats(list<float> xs) -> bool {
+    int n = xs.length()
+    int i = 1
+    while (i < n) {
+        if (xs[i] < xs[i - 1]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn is_sorted_strs(list<str> xs) -> bool {
     int n = xs.length()
     int i = 1
     while (i < n) {
@@ -23,12 +53,8 @@ fn sort_ints_range(list<int> a, int lo, int hi) {
     int i = lo
     int j = hi
     while (i <= j) {
-        while (a[i] < pivot) {
-            i += 1
-        }
-        while (a[j] > pivot) {
-            j -= 1
-        }
+        while (a[i] < pivot) { i += 1 }
+        while (a[j] > pivot) { j -= 1 }
         if (i <= j) {
             int tmp = a[i]
             a[i] = a[j]
@@ -37,15 +63,10 @@ fn sort_ints_range(list<int> a, int lo, int hi) {
             j -= 1
         }
     }
-    if (lo < j) {
-        sort_ints_range(a, lo, j)
-    }
-    if (i < hi) {
-        sort_ints_range(a, i, hi)
-    }
+    if (lo < j) { sort_ints_range(a, lo, j) }
+    if (i < hi) { sort_ints_range(a, i, hi) }
 }
 
-// Returns a new sorted copy of `xs` in ascending order.
 fn sort_ints(list<int> xs) -> list<int> {
     list<int> out = []
     int n = xs.length()
@@ -60,7 +81,154 @@ fn sort_ints(list<int> xs) -> list<int> {
     return out
 }
 
-// Binary search on a sorted list<int>. Returns index or -1 if not found.
+fn sort_ints_desc(list<int> xs) -> list<int> {
+    return reverse_ints(sort_ints(xs))
+}
+
+fn sort_floats_range(list<float> a, int lo, int hi) {
+    if (lo >= hi) {
+        return
+    }
+    int mid = lo + (hi - lo) / 2
+    float pivot = a[mid]
+    int i = lo
+    int j = hi
+    while (i <= j) {
+        while (a[i] < pivot) { i += 1 }
+        while (a[j] > pivot) { j -= 1 }
+        if (i <= j) {
+            float tmp = a[i]
+            a[i] = a[j]
+            a[j] = tmp
+            i += 1
+            j -= 1
+        }
+    }
+    if (lo < j) { sort_floats_range(a, lo, j) }
+    if (i < hi) { sort_floats_range(a, i, hi) }
+}
+
+fn sort_floats(list<float> xs) -> list<float> {
+    list<float> out = []
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        out.push(xs[i])
+        i += 1
+    }
+    if (n > 1) {
+        sort_floats_range(out, 0, n - 1)
+    }
+    return out
+}
+
+fn sort_strs_range(list<str> a, int lo, int hi) {
+    if (lo >= hi) {
+        return
+    }
+    int mid = lo + (hi - lo) / 2
+    str pivot = a[mid]
+    int i = lo
+    int j = hi
+    while (i <= j) {
+        while (a[i] < pivot) { i += 1 }
+        while (a[j] > pivot) { j -= 1 }
+        if (i <= j) {
+            str tmp = a[i]
+            a[i] = a[j]
+            a[j] = tmp
+            i += 1
+            j -= 1
+        }
+    }
+    if (lo < j) { sort_strs_range(a, lo, j) }
+    if (i < hi) { sort_strs_range(a, i, hi) }
+}
+
+fn sort_strs(list<str> xs) -> list<str> {
+    list<str> out = []
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        out.push(xs[i])
+        i += 1
+    }
+    if (n > 1) {
+        sort_strs_range(out, 0, n - 1)
+    }
+    return out
+}
+
+fn reverse_ints(list<int> xs) -> list<int> {
+    list<int> out = []
+    int i = xs.length() - 1
+    while (i >= 0) {
+        out.push(xs[i])
+        i -= 1
+    }
+    return out
+}
+
+fn reverse_strs(list<str> xs) -> list<str> {
+    list<str> out = []
+    int i = xs.length() - 1
+    while (i >= 0) {
+        out.push(xs[i])
+        i -= 1
+    }
+    return out
+}
+
+fn rotate_left_ints(list<int> xs, int k) -> list<int> {
+    int n = xs.length()
+    list<int> out = []
+    if (n == 0) {
+        return out
+    }
+    int shift = k % n
+    if (shift < 0) {
+        shift = shift + n
+    }
+    int i = 0
+    while (i < n) {
+        out.push(xs[(i + shift) % n])
+        i += 1
+    }
+    return out
+}
+
+// Collapse consecutive duplicates (like Rust `Vec::dedup` on sorted slices).
+fn dedup_sorted_ints(list<int> xs) -> list<int> {
+    list<int> out = []
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        if (i == 0 or xs[i] != xs[i - 1]) {
+            out.push(xs[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+fn unique_ints(list<int> xs) -> list<int> {
+    list<int> out = []
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        int v = xs[i]
+        if (not contains_int(out, v)) {
+            out.push(v)
+        }
+        i += 1
+    }
+    return out
+}
+
+// ============================================================================
+// 2. Searching
+// ============================================================================
+
 @pure
 fn binary_search_int(list<int> xs, int target) -> int {
     int lo = 0
@@ -81,6 +249,57 @@ fn binary_search_int(list<int> xs, int target) -> int {
 }
 
 @pure
+fn binary_search_str(list<str> xs, str target) -> int {
+    int lo = 0
+    int hi = xs.length() - 1
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2
+        str v = xs[mid]
+        if (v == target) {
+            return mid
+        }
+        if (v < target) {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+// First index i where xs[i] >= target (like Rust `partition_point(|x| x < target)`).
+@pure
+fn lower_bound_int(list<int> xs, int target) -> int {
+    int lo = 0
+    int hi = xs.length()
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2
+        if (xs[mid] < target) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// First index i where xs[i] > target.
+@pure
+fn upper_bound_int(list<int> xs, int target) -> int {
+    int lo = 0
+    int hi = xs.length()
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2
+        if (xs[mid] <= target) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+@pure
 fn index_of_int(list<int> xs, int target) -> int {
     int i = 0
     int n = xs.length()
@@ -89,6 +308,18 @@ fn index_of_int(list<int> xs, int target) -> int {
             return i
         }
         i += 1
+    }
+    return -1
+}
+
+@pure
+fn last_index_of_int(list<int> xs, int target) -> int {
+    int i = xs.length() - 1
+    while (i >= 0) {
+        if (xs[i] == target) {
+            return i
+        }
+        i -= 1
     }
     return -1
 }
@@ -117,6 +348,24 @@ fn contains_str(list<str> xs, str target) -> bool {
 }
 
 @pure
+fn count_int(list<int> xs, int target) -> int {
+    int hits = 0
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        if (xs[i] == target) {
+            hits += 1
+        }
+        i += 1
+    }
+    return hits
+}
+
+// ============================================================================
+// 3. Aggregations & Equality
+// ============================================================================
+
+@pure
 fn sum_ints(list<int> xs) -> int {
     int acc = 0
     int i = 0
@@ -129,17 +378,25 @@ fn sum_ints(list<int> xs) -> int {
 }
 
 @pure
+fn product_ints(list<int> xs) -> int {
+    int acc = 1
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        acc = acc * xs[i]
+        i += 1
+    }
+    return acc
+}
+
+@pure
 fn min_int(list<int> xs, int fallback) -> int {
     int n = xs.length()
-    if (n == 0) {
-        return fallback
-    }
+    if (n == 0) { return fallback }
     int best = xs[0]
     int i = 1
     while (i < n) {
-        if (xs[i] < best) {
-            best = xs[i]
-        }
+        if (xs[i] < best) { best = xs[i] }
         i += 1
     }
     return best
@@ -148,38 +405,218 @@ fn min_int(list<int> xs, int fallback) -> int {
 @pure
 fn max_int(list<int> xs, int fallback) -> int {
     int n = xs.length()
-    if (n == 0) {
-        return fallback
-    }
+    if (n == 0) { return fallback }
     int best = xs[0]
     int i = 1
     while (i < n) {
-        if (xs[i] > best) {
-            best = xs[i]
-        }
+        if (xs[i] > best) { best = xs[i] }
         i += 1
     }
     return best
 }
 
-fn reverse_ints(list<int> xs) -> list<int> {
+@pure
+fn sum_floats(list<float> xs) -> float {
+    float acc = 0.0
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        acc = acc + xs[i]
+        i += 1
+    }
+    return acc
+}
+
+@pure
+fn min_float(list<float> xs, float fallback) -> float {
+    int n = xs.length()
+    if (n == 0) { return fallback }
+    float best = xs[0]
+    int i = 1
+    while (i < n) {
+        if (xs[i] < best) { best = xs[i] }
+        i += 1
+    }
+    return best
+}
+
+@pure
+fn max_float(list<float> xs, float fallback) -> float {
+    int n = xs.length()
+    if (n == 0) { return fallback }
+    float best = xs[0]
+    int i = 1
+    while (i < n) {
+        if (xs[i] > best) { best = xs[i] }
+        i += 1
+    }
+    return best
+}
+
+@pure
+fn mean_floats(list<float> xs, float fallback) -> float {
+    int n = xs.length()
+    if (n == 0) { return fallback }
+    return sum_floats(xs) / cast(n, float)
+}
+
+@pure
+fn equal_ints(list<int> a, list<int> b) -> bool {
+    int n = a.length()
+    if (n != b.length()) { return false }
+    int i = 0
+    while (i < n) {
+        if (a[i] != b[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn equal_strs(list<str> a, list<str> b) -> bool {
+    int n = a.length()
+    if (n != b.length()) { return false }
+    int i = 0
+    while (i < n) {
+        if (a[i] != b[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+// ============================================================================
+// 4. Functional & Slice Combinators (Rust Iterator / slice parity)
+// ============================================================================
+
+fn map_ints(list<int> xs, fn(int) -> int f) -> list<int> {
     list<int> out = []
-    int i = xs.length() - 1
-    while (i >= 0) {
-        out.push(xs[i])
-        i -= 1
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        out.push(f(xs[i]))
+        i += 1
     }
     return out
 }
 
-fn unique_ints(list<int> xs) -> list<int> {
+fn filter_ints(list<int> xs, fn(int) -> bool pred) -> list<int> {
     list<int> out = []
     int i = 0
     int n = xs.length()
     while (i < n) {
         int v = xs[i]
-        if (not contains_int(out, v)) {
+        if (pred(v)) {
             out.push(v)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn fold_ints(list<int> xs, int init, fn(int, int) -> int f) -> int {
+    int acc = init
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        acc = f(acc, xs[i])
+        i += 1
+    }
+    return acc
+}
+
+fn any_int(list<int> xs, fn(int) -> bool pred) -> bool {
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        if (pred(xs[i])) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn all_int(list<int> xs, fn(int) -> bool pred) -> bool {
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        if (not pred(xs[i])) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn find_int(list<int> xs, fn(int) -> bool pred, int fallback) -> int {
+    int i = 0
+    int n = xs.length()
+    while (i < n) {
+        if (pred(xs[i])) { return xs[i] }
+        i += 1
+    }
+    return fallback
+}
+
+fn slice_ints(list<int> xs, int start, int end) -> list<int> {
+    list<int> out = []
+    int n = xs.length()
+    int s = start
+    if (s < 0) { s = 0 }
+    int e = end
+    if (e > n) { e = n }
+    int i = s
+    while (i < e) {
+        out.push(xs[i])
+        i += 1
+    }
+    return out
+}
+
+fn take_ints(list<int> xs, int count) -> list<int> {
+    return slice_ints(xs, 0, count)
+}
+
+fn drop_ints(list<int> xs, int count) -> list<int> {
+    return slice_ints(xs, count, xs.length())
+}
+
+fn concat_ints(list<int> a, list<int> b) -> list<int> {
+    list<int> out = []
+    int i = 0
+    while (i < a.length()) {
+        out.push(a[i])
+        i += 1
+    }
+    int j = 0
+    while (j < b.length()) {
+        out.push(b[j])
+        j += 1
+    }
+    return out
+}
+
+fn chunk_ints(list<int> xs, int size) -> list<list<int>> {
+    list<list<int>> out = []
+    if (size <= 0) {
+        return out
+    }
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        int end = i + size
+        if (end > n) { end = n }
+        out.push(slice_ints(xs, i, end))
+        i = end
+    }
+    return out
+}
+
+fn flatten_ints(list<list<int>> nested) -> list<int> {
+    list<int> out = []
+    int i = 0
+    while (i < nested.length()) {
+        list<int> inner = nested[i]
+        int j = 0
+        while (j < inner.length()) {
+            out.push(inner[j])
+            j += 1
         }
         i += 1
     }
@@ -196,7 +633,39 @@ fn range_ints(int start, int end) -> list<int> {
     return out
 }
 
-// ---- Data Structures ----
+fn range_step_ints(int start, int end, int step) -> list<int> {
+    list<int> out = []
+    if (step == 0) {
+        return out
+    }
+    int i = start
+    if (step > 0) {
+        while (i < end) {
+            out.push(i)
+            i += step
+        }
+    } else {
+        while (i > end) {
+            out.push(i)
+            i += step
+        }
+    }
+    return out
+}
+
+fn repeat_int(int val, int count) -> list<int> {
+    list<int> out = []
+    int i = 0
+    while (i < count) {
+        out.push(val)
+        i += 1
+    }
+    return out
+}
+
+// ============================================================================
+// 5. Data Structures (Rust collections parity)
+// ============================================================================
 
 blueprint IntStack {
     list<int> data = []
@@ -207,9 +676,7 @@ blueprint IntStack {
 
     fn pop(int fallback) -> int {
         int n = self.data.length()
-        if (n == 0) {
-            return fallback
-        }
+        if (n == 0) { return fallback }
         int top = self.data[n - 1]
         self.data.pop()
         return top
@@ -217,19 +684,13 @@ blueprint IntStack {
 
     fn peek(int fallback) -> int {
         int n = self.data.length()
-        if (n == 0) {
-            return fallback
-        }
+        if (n == 0) { return fallback }
         return self.data[n - 1]
     }
 
-    fn len() -> int {
-        return self.data.length()
-    }
-
-    fn is_empty() -> bool {
-        return self.data.length() == 0
-    }
+    fn len() -> int { return self.data.length() }
+    fn is_empty() -> bool { return self.data.length() == 0 }
+    fn clear() { self.data = [] }
 }
 
 blueprint IntQueue {
@@ -261,19 +722,111 @@ blueprint IntQueue {
     }
 
     fn peek(int fallback) -> int {
-        if (self.head >= self.data.length()) {
-            return fallback
-        }
+        if (self.head >= self.data.length()) { return fallback }
         return self.data[self.head]
     }
 
-    fn len() -> int {
-        return self.data.length() - self.head
+    fn len() -> int { return self.data.length() - self.head }
+    fn is_empty() -> bool { return self.len() == 0 }
+    fn clear() {
+        self.data = []
+        self.head = 0
+    }
+}
+
+// Double-ended queue (two-stack amortized O(1) push/pop at both ends).
+blueprint IntDeque {
+    list<int> front = []
+    list<int> back = []
+
+    fn push_front(int v) {
+        self.front.push(v)
     }
 
-    fn is_empty() -> bool {
-        return self.len() == 0
+    fn push_back(int v) {
+        self.back.push(v)
     }
+
+    fn rebalance_front() {
+        int n = self.back.length()
+        if (n == 0) { return }
+        int half = (n + 1) / 2
+        int i = half - 1
+        while (i >= 0) {
+            self.front.push(self.back[i])
+            i -= 1
+        }
+        list<int> new_back = []
+        int j = half
+        while (j < n) {
+            new_back.push(self.back[j])
+            j += 1
+        }
+        self.back = new_back
+    }
+
+    fn rebalance_back() {
+        int n = self.front.length()
+        if (n == 0) { return }
+        int half = (n + 1) / 2
+        int i = half - 1
+        while (i >= 0) {
+            self.back.push(self.front[i])
+            i -= 1
+        }
+        list<int> new_front = []
+        int j = half
+        while (j < n) {
+            new_front.push(self.front[j])
+            j += 1
+        }
+        self.front = new_front
+    }
+
+    fn pop_front(int fallback) -> int {
+        if (self.front.length() == 0) {
+            self.rebalance_front()
+        }
+        int n = self.front.length()
+        if (n == 0) { return fallback }
+        int v = self.front[n - 1]
+        self.front.pop()
+        return v
+    }
+
+    fn pop_back(int fallback) -> int {
+        if (self.back.length() == 0) {
+            self.rebalance_back()
+        }
+        int n = self.back.length()
+        if (n == 0) { return fallback }
+        int v = self.back[n - 1]
+        self.back.pop()
+        return v
+    }
+
+    fn peek_front(int fallback) -> int {
+        if (self.front.length() > 0) {
+            return self.front[self.front.length() - 1]
+        }
+        if (self.back.length() > 0) {
+            return self.back[0]
+        }
+        return fallback
+    }
+
+    fn peek_back(int fallback) -> int {
+        if (self.back.length() > 0) {
+            return self.back[self.back.length() - 1]
+        }
+        if (self.front.length() > 0) {
+            return self.front[0]
+        }
+        return fallback
+    }
+
+    fn len() -> int { return self.front.length() + self.back.length() }
+    fn is_empty() -> bool { return self.len() == 0 }
 }
 
 blueprint IntMinHeap {
@@ -297,9 +850,7 @@ blueprint IntMinHeap {
 
     fn pop(int fallback) -> int {
         int n = self.data.length()
-        if (n == 0) {
-            return fallback
-        }
+        if (n == 0) { return fallback }
         int min_val = self.data[0]
         int last = self.data[n - 1]
         self.data.pop()
@@ -331,18 +882,130 @@ blueprint IntMinHeap {
     }
 
     fn peek(int fallback) -> int {
-        if (self.data.length() == 0) {
-            return fallback
-        }
+        if (self.data.length() == 0) { return fallback }
         return self.data[0]
     }
 
-    fn len() -> int {
-        return self.data.length()
+    fn len() -> int { return self.data.length() }
+    fn is_empty() -> bool { return self.data.length() == 0 }
+}
+
+// Binary max-heap (matches Rust `BinaryHeap<i64>`).
+blueprint IntMaxHeap {
+    list<int> data = []
+
+    fn push(int v) {
+        self.data.push(v)
+        int i = self.data.length() - 1
+        while (i > 0) {
+            int p = (i - 1) / 2
+            if (self.data[i] > self.data[p]) {
+                int tmp = self.data[i]
+                self.data[i] = self.data[p]
+                self.data[p] = tmp
+                i = p
+            } else {
+                stop
+            }
+        }
     }
 
-    fn is_empty() -> bool {
-        return self.data.length() == 0
+    fn pop(int fallback) -> int {
+        int n = self.data.length()
+        if (n == 0) { return fallback }
+        int max_val = self.data[0]
+        int last = self.data[n - 1]
+        self.data.pop()
+        int new_n = n - 1
+        if (new_n > 0) {
+            self.data[0] = last
+            int i = 0
+            while (true) {
+                int left = 2 * i + 1
+                int right = 2 * i + 2
+                int largest = i
+                if (left < new_n and self.data[left] > self.data[largest]) {
+                    largest = left
+                }
+                if (right < new_n and self.data[right] > self.data[largest]) {
+                    largest = right
+                }
+                if (largest != i) {
+                    int tmp = self.data[i]
+                    self.data[i] = self.data[largest]
+                    self.data[largest] = tmp
+                    i = largest
+                } else {
+                    stop
+                }
+            }
+        }
+        return max_val
+    }
+
+    fn peek(int fallback) -> int {
+        if (self.data.length() == 0) { return fallback }
+        return self.data[0]
+    }
+
+    fn len() -> int { return self.data.length() }
+    fn is_empty() -> bool { return self.data.length() == 0 }
+}
+
+// Union-Find / Disjoint Set Union with path compression & union by rank.
+blueprint DisjointSet {
+    list<int> parent = []
+    list<int> rank = []
+    int components = 0
+
+    fn create(int n) {
+        self.components = n
+        int i = 0
+        while (i < n) {
+            self.parent.push(i)
+            self.rank.push(0)
+            i += 1
+        }
+    }
+
+    fn find(int x) -> int {
+        int root = x
+        while (self.parent[root] != root) {
+            root = self.parent[root]
+        }
+        int cur = x
+        while (self.parent[cur] != root) {
+            int nxt = self.parent[cur]
+            self.parent[cur] = root
+            cur = nxt
+        }
+        return root
+    }
+
+    fn union_sets(int a, int b) -> bool {
+        int ra = self.find(a)
+        int rb = self.find(b)
+        if (ra == rb) {
+            return false
+        }
+        if (self.rank[ra] < self.rank[rb]) {
+            self.parent[ra] = rb
+        } else if (self.rank[ra] > self.rank[rb]) {
+            self.parent[rb] = ra
+        } else {
+            self.parent[rb] = ra
+            self.rank[ra] = self.rank[ra] + 1
+        }
+        self.components -= 1
+        return true
+    }
+
+    fn connected(int a, int b) -> bool {
+        return self.find(a) == self.find(b)
+    }
+
+    fn component_count() -> int {
+        return self.components
     }
 }
 
@@ -356,7 +1019,22 @@ fn int_queue() -> IntQueue {
     return q
 }
 
+fn int_deque() -> IntDeque {
+    new IntDeque d()
+    return d
+}
+
 fn int_min_heap() -> IntMinHeap {
     new IntMinHeap h()
     return h
+}
+
+fn int_max_heap() -> IntMaxHeap {
+    new IntMaxHeap h()
+    return h
+}
+
+fn disjoint_set(int n) -> DisjointSet {
+    new DisjointSet ds(n)
+    return ds
 }

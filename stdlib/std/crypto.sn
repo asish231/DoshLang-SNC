@@ -1,12 +1,42 @@
-// Digests and checksums.
-//
-// Each digest function writes into a bytearray and returns it, so the result
-// can be compared byte for byte or printed with bytes.hex().
+// Cryptographic digests, HMAC, constant-time compare, HKDF-SHA256 (RFC 5869),
+// and PBKDF2-HMAC-SHA256 (RFC 2898).
+// Benchmarked against Go `crypto/{sha256,sha512,hmac,subtle,hkdf,pbkdf2}`.
+
+fn digest_to_hex(ptr ba) -> str {
+    int n = bytearray_len(ba)
+    str digits = "0123456789abcdef"
+    ptr sb = sb_new(n * 2)
+    int i = 0
+    while (i < n) {
+        int v = bytearray_get(ba, i)
+        int hi = (v >> 4) & 0x0F
+        int lo = v & 0x0F
+        sb_append(sb, digits.slice(hi, hi + 1))
+        sb_append(sb, digits.slice(lo, lo + 1))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn digest_to_raw_str(ptr ba) -> str {
+    int n = bytearray_len(ba)
+    ptr sb = sb_new(n)
+    int i = 0
+    while (i < n) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
 
 fn sha256(str data) -> ptr {
     ptr digest = bytearray_new(32)
     digest_sha256(data, digest)
     return digest
+}
+
+fn sha256_hex(str data) -> str {
+    return digest_to_hex(sha256(data))
 }
 
 fn sha512(str data) -> ptr {
@@ -15,10 +45,18 @@ fn sha512(str data) -> ptr {
     return digest
 }
 
+fn sha512_hex(str data) -> str {
+    return digest_to_hex(sha512(data))
+}
+
 fn md5(str data) -> ptr {
     ptr digest = bytearray_new(16)
     digest_md5(data, digest)
     return digest
+}
+
+fn md5_hex(str data) -> str {
+    return digest_to_hex(md5(data))
 }
 
 fn hmac_sha256(str key, str message) -> ptr {
@@ -27,14 +65,36 @@ fn hmac_sha256(str key, str message) -> ptr {
     return digest
 }
 
+fn hmac_sha256_hex(str key, str message) -> str {
+    return digest_to_hex(hmac_sha256(key, message))
+}
+
+// Constant-time verification of a hex-encoded HMAC-SHA256 tag.
+fn verify_hmac_sha256_hex(str key, str message, str expected_hex) -> bool {
+    str actual = hmac_sha256_hex(key, message)
+    return consttime_eq(actual, expected_hex.lower())
+}
+
 // CRC-32 (IEEE), returned as an unsigned 32-bit value in an int.
 fn crc32(str data) -> int {
     return digest_crc32(data)
 }
 
-// Extends a running CRC-32 with more data.
 fn crc32_extend(int seed, str data) -> int {
     return digest_crc32_update(seed, data)
+}
+
+fn crc32_hex(str data) -> str {
+    int v = digest_crc32(data)
+    str digits = "0123456789abcdef"
+    ptr sb = sb_new(8)
+    int shift = 28
+    while (shift >= 0) {
+        int nib = (v >> shift) & 0x0F
+        sb_append(sb, digits.slice(nib, nib + 1))
+        shift -= 4
+    }
+    return sb_to_str(sb)
 }
 
 // Constant-time comparison, for secrets that must not leak via timing.
@@ -44,4 +104,96 @@ fn eq(str a, str b) -> bool {
 
 fn wipe(ptr buf, int n) {
     secure_zero(buf, n)
+}
+
+// ---- RFC 5869 HKDF-SHA256 ----
+
+fn hkdf_sha256_extract(str salt, str ikm) -> ptr {
+    str key = salt
+    if (key.length() == 0) {
+        ptr z = sb_new(32)
+        int i = 0
+        while (i < 32) {
+            sb_append_byte(z, 0)
+            i += 1
+        }
+        key = sb_to_str(z)
+    }
+    return hmac_sha256(key, ikm)
+}
+
+fn hkdf_sha256_expand(ptr prk, str info, int out_len) -> ptr {
+    str prk_str = digest_to_raw_str(prk)
+    ptr okm = bytearray_new(out_len)
+    str prev_t = ""
+    int counter = 1
+    while (bytearray_len(okm) < out_len and counter <= 255) {
+        ptr msg_sb = sb_new(prev_t.length() + info.length() + 1)
+        sb_append(msg_sb, prev_t)
+        sb_append(msg_sb, info)
+        sb_append_byte(msg_sb, counter)
+        ptr t_ba = hmac_sha256(prk_str, sb_to_str(msg_sb))
+        prev_t = digest_to_raw_str(t_ba)
+        int i = 0
+        while (i < 32 and bytearray_len(okm) < out_len) {
+            bytearray_push(okm, bytearray_get(t_ba, i))
+            i += 1
+        }
+        counter += 1
+    }
+    return okm
+}
+
+fn hkdf_sha256_hex(str salt, str ikm, str info, int out_len) -> str {
+    ptr prk = hkdf_sha256_extract(salt, ikm)
+    ptr okm = hkdf_sha256_expand(prk, info, out_len)
+    return digest_to_hex(okm)
+}
+
+// ---- RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA256 ----
+
+fn pbkdf2_hmac_sha256(str password, str salt, int iterations, int dk_len) -> ptr {
+    ptr dk = bytearray_new(dk_len)
+    int block_idx = 1
+    while (bytearray_len(dk) < dk_len) {
+        ptr s_sb = sb_new(salt.length() + 4)
+        sb_append(s_sb, salt)
+        sb_append_byte(s_sb, (block_idx >> 24) & 0xFF)
+        sb_append_byte(s_sb, (block_idx >> 16) & 0xFF)
+        sb_append_byte(s_sb, (block_idx >> 8) & 0xFF)
+        sb_append_byte(s_sb, block_idx & 0xFF)
+
+        ptr u = hmac_sha256(password, sb_to_str(s_sb))
+        ptr acc = bytearray_new(32)
+        int k = 0
+        while (k < 32) {
+            bytearray_push(acc, bytearray_get(u, k))
+            k += 1
+        }
+
+        int iter = 1
+        while (iter < iterations) {
+            u = hmac_sha256(password, digest_to_raw_str(u))
+            int b = 0
+            while (b < 32) {
+                int cur = bytearray_get(acc, b)
+                int nxt = bytearray_get(u, b)
+                bytearray_set(acc, b, cur ^ nxt)
+                b += 1
+            }
+            iter += 1
+        }
+
+        int j = 0
+        while (j < 32 and bytearray_len(dk) < dk_len) {
+            bytearray_push(dk, bytearray_get(acc, j))
+            j += 1
+        }
+        block_idx += 1
+    }
+    return dk
+}
+
+fn pbkdf2_hmac_sha256_hex(str password, str salt, int iterations, int dk_len) -> str {
+    return digest_to_hex(pbkdf2_hmac_sha256(password, salt, iterations, dk_len))
 }

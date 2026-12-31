@@ -1,24 +1,22 @@
-// Hex, Base64 (RFC 4648), and URL percent-encoding/decoding.
+// Complete text and wire encoding/decoding module.
+// Benchmarked against Go `encoding/{hex,base64,base32}`, `net/url`, and `html`.
 
 fn hex_nibble(int b) -> int {
-    if (b >= 48 and b <= 57) {
-        return b - 48
-    }
-    if (b >= 97 and b <= 102) {
-        return b - 87
-    }
-    if (b >= 65 and b <= 70) {
-        return b - 55
-    }
+    if (b >= 48 and b <= 57) { return b - 48 }
+    if (b >= 97 and b <= 102) { return b - 87 }
+    if (b >= 65 and b <= 70) { return b - 55 }
     return -1
 }
 
-fn hex_encode(str s) -> str {
-    ptr ba = bytearray_new(s.length())
-    bytearray_append_str(ba, s)
+// ---- Hex (Go encoding/hex parity) ----
+
+fn hex_encode_bytes_case(ptr ba, bool upper) -> str {
     int n = bytearray_len(ba)
     ptr sb = sb_new(n * 2)
     str digits = "0123456789abcdef"
+    if (upper) {
+        digits = "0123456789ABCDEF"
+    }
     int i = 0
     while (i < n) {
         int v = bytearray_get(ba, i)
@@ -29,6 +27,43 @@ fn hex_encode(str s) -> str {
         i += 1
     }
     return sb_to_str(sb)
+}
+
+fn hex_encode_bytes(ptr ba) -> str {
+    return hex_encode_bytes_case(ba, false)
+}
+
+fn hex_encode(str s) -> str {
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    return hex_encode_bytes_case(ba, false)
+}
+
+fn hex_encode_upper(str s) -> str {
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    return hex_encode_bytes_case(ba, true)
+}
+
+fn hex_decode_bytes(str h) -> (ptr, error) {
+    ptr ba = bytearray_new(h.length())
+    bytearray_append_str(ba, h)
+    int n = bytearray_len(ba)
+    if (n % 2 != 0) {
+        return (bytearray_new(0), error("hex_decode: odd input length"))
+    }
+    ptr out = bytearray_new(n / 2)
+    int i = 0
+    while (i < n) {
+        int hi = hex_nibble(bytearray_get(ba, i))
+        int lo = hex_nibble(bytearray_get(ba, i + 1))
+        if (hi < 0 or lo < 0) {
+            return (bytearray_new(0), error("hex_decode: invalid hex character"))
+        }
+        bytearray_push(out, (hi << 4) | lo)
+        i += 2
+    }
+    return (out, none)
 }
 
 fn hex_decode(str h) -> (str, error) {
@@ -52,33 +87,33 @@ fn hex_decode(str h) -> (str, error) {
     return (sb_to_str(sb), none)
 }
 
-fn base64_val(int b) -> int {
-    if (b >= 65 and b <= 90) {
-        return b - 65
-    }
-    if (b >= 97 and b <= 122) {
-        return b - 71
-    }
-    if (b >= 48 and b <= 57) {
-        return b + 4
-    }
-    if (b == 43) {
-        return 62
-    }
-    if (b == 47) {
-        return 63
-    }
+// ---- Base64 & Base64URL (RFC 4648 §4 & §5, Go encoding/base64 parity) ----
+
+fn base64_val_std(int b) -> int {
+    if (b >= 65 and b <= 90) { return b - 65 }
+    if (b >= 97 and b <= 122) { return b - 71 }
+    if (b >= 48 and b <= 57) { return b + 4 }
+    if (b == 43) { return 62 }
+    if (b == 47) { return 63 }
     return -1
 }
 
-fn base64_encode(str s) -> str {
-    ptr ba = bytearray_new(s.length())
-    bytearray_append_str(ba, s)
+fn base64_val_url(int b) -> int {
+    if (b >= 65 and b <= 90) { return b - 65 }
+    if (b >= 97 and b <= 122) { return b - 71 }
+    if (b >= 48 and b <= 57) { return b + 4 }
+    if (b == 45) { return 62 }
+    if (b == 95) { return 63 }
+    return -1
+}
+
+fn base64_encode_impl(ptr ba, bool url_safe, bool pad) -> str {
     int n = bytearray_len(ba)
-    if (n == 0) {
-        return ""
-    }
+    if (n == 0) { return "" }
     str tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    if (url_safe) {
+        tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    }
     ptr sb = sb_new(((n + 2) / 3) * 4)
     int i = 0
     while (i < n) {
@@ -86,12 +121,9 @@ fn base64_encode(str s) -> str {
         int rem = n - i
         int b1 = 0
         int b2 = 0
-        if (rem >= 2) {
-            b1 = bytearray_get(ba, i + 1)
-        }
-        if (rem >= 3) {
-            b2 = bytearray_get(ba, i + 2)
-        }
+        if (rem >= 2) { b1 = bytearray_get(ba, i + 1) }
+        if (rem >= 3) { b2 = bytearray_get(ba, i + 2) }
+
         int c0 = (b0 >> 2) & 0x3F
         int c1 = ((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)
         int c2 = ((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)
@@ -101,12 +133,12 @@ fn base64_encode(str s) -> str {
         sb_append(sb, tbl.slice(c1, c1 + 1))
         if (rem >= 2) {
             sb_append(sb, tbl.slice(c2, c2 + 1))
-        } else {
+        } else if (pad) {
             sb_append(sb, "=")
         }
         if (rem >= 3) {
             sb_append(sb, tbl.slice(c3, c3 + 1))
-        } else {
+        } else if (pad) {
             sb_append(sb, "=")
         }
         i += 3
@@ -114,49 +146,207 @@ fn base64_encode(str s) -> str {
     return sb_to_str(sb)
 }
 
-fn base64_decode(str s) -> (str, error) {
+fn base64_encode_bytes(ptr ba) -> str {
+    return base64_encode_impl(ba, false, true)
+}
+
+fn base64_encode(str s) -> str {
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    return base64_encode_impl(ba, false, true)
+}
+
+fn base64url_encode(str s) -> str {
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    return base64_encode_impl(ba, true, false)
+}
+
+fn base64_decode_impl(str s, bool url_safe) -> (ptr, error) {
     ptr ba = bytearray_new(s.length())
     bytearray_append_str(ba, s)
     int n = bytearray_len(ba)
     if (n == 0) {
-        return ("", none)
+        return (bytearray_new(0), none)
     }
-    if (n % 4 != 0) {
-        return ("", error("base64_decode: length must be a multiple of 4"))
+    // Strip optional trailing '=' padding when url_safe; require multiple of 4 for std.
+    if (not url_safe and n % 4 != 0) {
+        return (bytearray_new(0), error("base64_decode: length must be a multiple of 4"))
     }
-    ptr sb = sb_new((n / 4) * 3)
+    int eff_n = n
+    while (eff_n > 0 and bytearray_get(ba, eff_n - 1) == 61) {
+        eff_n -= 1
+    }
+    if (eff_n % 4 == 1) {
+        return (bytearray_new(0), error("base64_decode: invalid base64 length"))
+    }
+    ptr out = bytearray_new((eff_n * 3) / 4 + 1)
     int i = 0
-    while (i < n) {
+    while (i < eff_n) {
+        int rem = eff_n - i
         int b0 = bytearray_get(ba, i)
         int b1 = bytearray_get(ba, i + 1)
-        int b2 = bytearray_get(ba, i + 2)
-        int b3 = bytearray_get(ba, i + 3)
-
-        int v0 = base64_val(b0)
-        int v1 = base64_val(b1)
-        if (v0 < 0 or v1 < 0) {
-            return ("", error("base64_decode: invalid base64 character"))
+        int v0 = base64_val_std(b0)
+        int v1 = base64_val_std(b1)
+        if (url_safe) {
+            v0 = base64_val_url(b0)
+            v1 = base64_val_url(b1)
         }
-        sb_append_byte(sb, ((v0 << 2) | (v1 >> 4)) & 0xFF)
-
-        if (b2 != 61) {
-            int v2 = base64_val(b2)
+        if (v0 < 0 or v1 < 0) {
+            return (bytearray_new(0), error("base64_decode: invalid base64 character"))
+        }
+        bytearray_push(out, ((v0 << 2) | (v1 >> 4)) & 0xFF)
+        if (rem >= 3) {
+            int b2 = bytearray_get(ba, i + 2)
+            int v2 = base64_val_std(b2)
+            if (url_safe) { v2 = base64_val_url(b2) }
             if (v2 < 0) {
-                return ("", error("base64_decode: invalid base64 character"))
+                return (bytearray_new(0), error("base64_decode: invalid base64 character"))
             }
-            sb_append_byte(sb, (((v1 & 0x0F) << 4) | (v2 >> 2)) & 0xFF)
-            if (b3 != 61) {
-                int v3 = base64_val(b3)
+            bytearray_push(out, (((v1 & 0x0F) << 4) | (v2 >> 2)) & 0xFF)
+            if (rem >= 4) {
+                int b3 = bytearray_get(ba, i + 3)
+                int v3 = base64_val_std(b3)
+                if (url_safe) { v3 = base64_val_url(b3) }
                 if (v3 < 0) {
-                    return ("", error("base64_decode: invalid base64 character"))
+                    return (bytearray_new(0), error("base64_decode: invalid base64 character"))
                 }
-                sb_append_byte(sb, (((v2 & 0x03) << 6) | v3) & 0xFF)
+                bytearray_push(out, (((v2 & 0x03) << 6) | v3) & 0xFF)
             }
         }
         i += 4
     }
+    return (out, none)
+}
+
+fn ba_to_str(ptr ba) -> str {
+    int n = bytearray_len(ba)
+    ptr sb = sb_new(n)
+    int i = 0
+    while (i < n) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn base64_decode_bytes(str s) -> (ptr, error) {
+    return base64_decode_impl(s, false)
+}
+
+fn base64_decode(str s) -> (str, error) {
+    ptr out = bytearray_new(0)
+    error err = none
+    out, err = base64_decode_impl(s, false)
+    if (err != none) { return ("", err) }
+    return (ba_to_str(out), none)
+}
+
+fn base64url_decode(str s) -> (str, error) {
+    ptr out = bytearray_new(0)
+    error err = none
+    out, err = base64_decode_impl(s, true)
+    if (err != none) { return ("", err) }
+    return (ba_to_str(out), none)
+}
+
+// ---- Base32 (RFC 4648 §6, Go encoding/base32 parity) ----
+
+fn base32_val(int b) -> int {
+    if (b >= 65 and b <= 90) { return b - 65 }
+    if (b >= 97 and b <= 122) { return b - 97 }
+    if (b >= 50 and b <= 55) { return b - 24 }
+    return -1
+}
+
+fn base32_encode(str s) -> str {
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    int n = bytearray_len(ba)
+    if (n == 0) { return "" }
+    str tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    ptr sb = sb_new(((n + 4) / 5) * 8)
+    int i = 0
+    while (i < n) {
+        int rem = n - i
+        int b0 = bytearray_get(ba, i)
+        int b1 = 0
+        int b2 = 0
+        int b3 = 0
+        int b4 = 0
+        if (rem >= 2) { b1 = bytearray_get(ba, i + 1) }
+        if (rem >= 3) { b2 = bytearray_get(ba, i + 2) }
+        if (rem >= 4) { b3 = bytearray_get(ba, i + 3) }
+        if (rem >= 5) { b4 = bytearray_get(ba, i + 4) }
+
+        int c0 = (b0 >> 3) & 0x1F
+        int c1 = ((b0 & 0x07) << 2) | ((b1 >> 6) & 0x03)
+        int c2 = (b1 >> 1) & 0x1F
+        int c3 = ((b1 & 0x01) << 4) | ((b2 >> 4) & 0x0F)
+        int c4 = ((b2 & 0x0F) << 1) | ((b3 >> 7) & 0x01)
+        int c5 = (b3 >> 2) & 0x1F
+        int c6 = ((b3 & 0x03) << 3) | ((b4 >> 5) & 0x07)
+        int c7 = b4 & 0x1F
+
+        sb_append(sb, tbl.slice(c0, c0 + 1))
+        sb_append(sb, tbl.slice(c1, c1 + 1))
+        if (rem >= 2) {
+            sb_append(sb, tbl.slice(c2, c2 + 1))
+            sb_append(sb, tbl.slice(c3, c3 + 1))
+        } else {
+            sb_append(sb, "==")
+        }
+        if (rem >= 3) {
+            sb_append(sb, tbl.slice(c4, c4 + 1))
+        } else {
+            sb_append(sb, "=")
+        }
+        if (rem >= 4) {
+            sb_append(sb, tbl.slice(c5, c5 + 1))
+            sb_append(sb, tbl.slice(c6, c6 + 1))
+        } else {
+            sb_append(sb, "==")
+        }
+        if (rem >= 5) {
+            sb_append(sb, tbl.slice(c7, c7 + 1))
+        } else {
+            sb_append(sb, "=")
+        }
+        i += 5
+    }
+    return sb_to_str(sb)
+}
+
+fn base32_decode(str s) -> (str, error) {
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    int n = bytearray_len(ba)
+    if (n == 0) { return ("", none) }
+    int eff_n = n
+    while (eff_n > 0 and bytearray_get(ba, eff_n - 1) == 61) {
+        eff_n -= 1
+    }
+    ptr sb = sb_new((eff_n * 5) / 8 + 1)
+    int buf = 0
+    int bits = 0
+    int i = 0
+    while (i < eff_n) {
+        int v = base32_val(bytearray_get(ba, i))
+        if (v < 0) {
+            return ("", error("base32_decode: invalid base32 character"))
+        }
+        buf = (buf << 5) | v
+        bits += 5
+        if (bits >= 8) {
+            bits -= 8
+            sb_append_byte(sb, (buf >> bits) & 0xFF)
+        }
+        i += 1
+    }
     return (sb_to_str(sb), none)
 }
+
+// ---- URL Percent-Encoding (RFC 3986, Go net/url parity) ----
 
 fn is_url_unreserved(int b) -> bool {
     if (b >= 65 and b <= 90) { return true }
@@ -217,4 +407,24 @@ fn url_decode(str s) -> (str, error) {
         }
     }
     return (sb_to_str(sb), none)
+}
+
+// ---- HTML Escaping (Go html parity) ----
+
+fn html_escape(str s) -> str {
+    str out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out = out.replace("'", "&#39;")
+    return out
+}
+
+fn html_unescape(str s) -> str {
+    str out = s.replace("&#39;", "'")
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&lt;", "<")
+    out = out.replace("&amp;", "&")
+    return out
 }
