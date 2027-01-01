@@ -10,6 +10,8 @@
 // Total parameters per layer: N * (K + 3) — ZERO matrices anywhere.
 
 use std.math
+use std.file
+use std.string
 
 blueprint DskoLayer {
     int dim
@@ -556,3 +558,933 @@ fn dsko_net_train_step_adam(DskoNet net, list<float> x, list<float> target, floa
 
     return loss
 }
+
+// ============================================================================
+// Cosine LR Schedule, AdamW + Global Gradient Clipping, and Serialization
+// ============================================================================
+
+@pure
+fn dsko_cosine_lr(float base_lr, float min_lr, int step, int total_steps) -> float {
+    if (total_steps <= 0 or step <= 0) {
+        return base_lr
+    }
+    if (step >= total_steps) {
+        return min_lr
+    }
+    float progress = cast(step, float) / cast(total_steps, float)
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + cos(pi() * progress))
+}
+
+@pure
+fn _dsko_sigmoid(float x) -> float {
+    if (x >= 0.0) {
+        float ez = exp(0.0 - x)
+        return 1.0 / (1.0 + ez)
+    }
+    float ez2 = exp(x)
+    return ez2 / (1.0 + ez2)
+}
+
+@pure
+fn _dsko_vec_sum_sq(list<float> g) -> float {
+    float acc = 0.0
+    int n = g.length()
+    int i = 0
+    while (i < n) {
+        float gi = g[i]
+        acc = acc + gi * gi
+        i += 1
+    }
+    return acc
+}
+
+fn _dsko_vec_scale(list<float> g, float scale) {
+    int n = g.length()
+    int i = 0
+    while (i < n) {
+        g[i] = g[i] * scale
+        i += 1
+    }
+}
+
+fn _dsko_adamw_vec(
+    list<float> w,
+    list<float> g,
+    list<float> m,
+    list<float> v,
+    float lr,
+    float wd,
+    float b1,
+    float b2,
+    float bc1,
+    float bc2,
+    float eps
+) {
+    int count = w.length()
+    float decay = 1.0 - lr * wd
+    float omb1 = 1.0 - b1
+    float omb2 = 1.0 - b2
+    int i = 0
+    while (i < count) {
+        float gi = g[i]
+        float mi = b1 * m[i] + omb1 * gi
+        float vi = b2 * v[i] + omb2 * gi * gi
+        m[i] = mi
+        v[i] = vi
+        float mh = mi / bc1
+        float vh = vi / bc2
+        w[i] = w[i] * decay - lr * mh / (sqrt(vh) + eps)
+        i += 1
+    }
+}
+
+// Run one exact forward+backward+AdamW step on MSE loss with decoupled weight decay
+// and global L2 gradient norm clipping. Returns pre-update MSE loss.
+fn dsko_net_train_step_adamw(
+    DskoNet net,
+    list<float> x,
+    list<float> target,
+    float lr,
+    float weight_decay,
+    float max_grad_norm
+) -> float {
+    int n = net.dim
+    int nl = net.num_layers
+    int deg = net.degree
+    int total_c = n * (deg + 1)
+    if (n <= 0 or nl <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return 0.0
+    }
+    if (x.length() != n or target.length() != n) {
+        return 0.0
+    }
+
+    list<DskoCache> caches = []
+    list<float> h = x
+    int l = 0
+    while (l < nl) {
+        DskoCache c = dsko_cache_new()
+        h = dsko_forward_cache(net.layers[l], h, c)
+        caches.push(c)
+        l += 1
+    }
+
+    float loss = dsko_mse_loss(h, target)
+    float inv_n = 2.0 / cast(n, float)
+    list<float> grad = []
+    int i = 0
+    while (i < n) {
+        grad.push((h[i] - target[i]) * inv_n)
+        i += 1
+    }
+
+    list<list<float>> g_dpre_all = []
+    list<list<float>> g_coeffs_all = []
+    list<list<float>> g_alpha_all = []
+    l = 0
+    while (l < nl) {
+        g_dpre_all.push(_dsko_zeros(n))
+        g_coeffs_all.push(_dsko_zeros(total_c))
+        g_alpha_all.push(_dsko_zeros(n))
+        l += 1
+    }
+
+    float g_sq = 0.0
+    l = nl - 1
+    while (l >= 0) {
+        list<float> dx = _dsko_zeros(n)
+        dsko_backward_cached(
+            net.layers[l],
+            caches[l],
+            grad,
+            g_dpre_all[l],
+            g_coeffs_all[l],
+            g_alpha_all[l],
+            dx
+        )
+        grad = dx
+        g_sq = g_sq + _dsko_vec_sum_sq(g_dpre_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_coeffs_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_alpha_all[l])
+        l -= 1
+    }
+
+    if (max_grad_norm > 0.0) {
+        float gnorm = sqrt(g_sq)
+        if (gnorm > max_grad_norm and gnorm > 0.0) {
+            float scale = max_grad_norm / gnorm
+            l = 0
+            while (l < nl) {
+                _dsko_vec_scale(g_dpre_all[l], scale)
+                _dsko_vec_scale(g_coeffs_all[l], scale)
+                _dsko_vec_scale(g_alpha_all[l], scale)
+                l += 1
+            }
+        }
+    }
+
+    net.adam_t = net.adam_t + 1
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    float b1t = pow_int(b1, net.adam_t)
+    float b2t = pow_int(b2, net.adam_t)
+    float bc1 = 1.0 - b1t
+    float bc2 = 1.0 - b2t
+
+    l = 0
+    while (l < nl) {
+        DskoLayer lay = net.layers[l]
+        _dsko_adamw_vec(lay.d_pre, g_dpre_all[l], net.m_dpre[l], net.v_dpre[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.coeffs, g_coeffs_all[l], net.m_coeffs[l], net.v_coeffs[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.alpha, g_alpha_all[l], net.m_alpha[l], net.v_alpha[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        l += 1
+    }
+    return loss
+}
+
+fn _dsko_append_vec(ptr sb, str key, list<float> xs) {
+    sb_append(sb, key)
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        sb_append_byte(sb, 32)
+        sb_append(sb, cast(xs[i], str))
+        i += 1
+    }
+    sb_append_byte(sb, 10)
+}
+
+fn _dsko_parse_vec_line(str line) -> (list<float>, error) {
+    list<float> out = []
+    list<str> parts = line.split(" ")
+    int n = parts.length()
+    if (n < 2) {
+        return (out, error("dsko_load: malformed vector line"))
+    }
+    int i = 1
+    while (i < n) {
+        str tok = parts[i]
+        if (tok.length() == 0) {
+            i += 1
+            skip
+        }
+        float val = 0.0
+        error pe = none
+        val, pe = parse_float(tok)
+        if (pe != none) {
+            return (out, pe)
+        }
+        out.push(val)
+        i += 1
+    }
+    return (out, none)
+}
+
+fn _dsko_parse_int_kv(str line, str key) -> (int, error) {
+    list<str> parts = line.split(" ")
+    if (parts.length() < 2 or parts[0] != key) {
+        return (0, error("dsko_load: expected key " + key))
+    }
+    return parse_int(parts[1])
+}
+
+// Save a DskoNet checkpoint to disk in human-verifiable text format.
+fn dsko_net_save(DskoNet net, str file_path) -> error {
+    ptr sb = sb_new(4096)
+    sb_append(sb, "DSKO_NET_V1\n")
+    sb_append(sb, "dim " + cast(net.dim, str) + "\n")
+    sb_append(sb, "num_layers " + cast(net.num_layers, str) + "\n")
+    sb_append(sb, "degree " + cast(net.degree, str) + "\n")
+    sb_append(sb, "adam_t " + cast(net.adam_t, str) + "\n")
+    int l = 0
+    while (l < net.num_layers) {
+        DskoLayer lay = net.layers[l]
+        sb_append(sb, "layer " + cast(l, str) + "\n")
+        _dsko_append_vec(sb, "d_pre", lay.d_pre)
+        _dsko_append_vec(sb, "coeffs", lay.coeffs)
+        _dsko_append_vec(sb, "alpha", lay.alpha)
+        l += 1
+    }
+    str payload = sb_to_str(sb)
+    return write(file_path, payload)
+}
+
+// Load a DskoNet checkpoint from disk into a fresh DskoNet instance.
+fn dsko_net_load(str file_path) -> (DskoNet, error) {
+    DskoNet empty = dsko_net_new(0, 0, 0, 0)
+    str content = ""
+    error err = none
+    content, err = read(file_path)
+    if (err != none) {
+        return (empty, err)
+    }
+    list<str> lines = content.split("\n")
+    if (lines.length() < 5 or lines[0] != "DSKO_NET_V1") {
+        return (empty, error("dsko_net_load: invalid header"))
+    }
+    int dim = 0
+    int nl = 0
+    int deg = 0
+    int adam_t = 0
+    dim, err = _dsko_parse_int_kv(lines[1], "dim")
+    if (err != none) { return (empty, err) }
+    nl, err = _dsko_parse_int_kv(lines[2], "num_layers")
+    if (err != none) { return (empty, err) }
+    deg, err = _dsko_parse_int_kv(lines[3], "degree")
+    if (err != none) { return (empty, err) }
+    adam_t, err = _dsko_parse_int_kv(lines[4], "adam_t")
+    if (err != none) { return (empty, err) }
+
+    DskoNet net = dsko_net_new(dim, nl, deg, 1)
+    net.adam_t = adam_t
+    int idx = 5
+    int l = 0
+    while (l < nl) {
+        if (idx + 3 >= lines.length()) {
+            return (empty, error("dsko_net_load: truncated layer data"))
+        }
+        list<float> dp = []
+        list<float> cf = []
+        list<float> al = []
+        dp, err = _dsko_parse_vec_line(lines[idx + 1])
+        if (err != none) { return (empty, err) }
+        cf, err = _dsko_parse_vec_line(lines[idx + 2])
+        if (err != none) { return (empty, err) }
+        al, err = _dsko_parse_vec_line(lines[idx + 3])
+        if (err != none) { return (empty, err) }
+        net.layers[l].d_pre = dp
+        net.layers[l].coeffs = cf
+        net.layers[l].alpha = al
+        idx += 4
+        l += 1
+    }
+    return (net, none)
+}
+
+// ============================================================================
+// Pure-SN Zero-Matrix Sequence Language Model (`DskoLM`)
+//
+// ZERO N x N weight matrices and ZERO T x T attention matrices!
+// Components:
+//   1. Learned token embedding table E (vocab x dim, weight-tied with output!)
+//   2. Multi-scale causal exponential diagonal SSM:
+//        s_t = lambda * s_{t-1} + (1 - lambda) * e_t
+//        h0_t = e_t + ssm_gate * s_t
+//      (O(dim) per token, O(dim) decode state)
+//   3. L-layer DSKO-v2 channel mixer (`DskoNet` using AVX-512/AVX2 `fwht_f64`)
+//   4. Weight-tied output head: o_v = <y_t, E_v> + out_bias[v]
+//
+// Note on concurrency: For DskoLM (dim ~ 32-128, sequential causal BPTT),
+// single-threaded `-O 2` + Layer-0 SIMD `fwht_f64` inside `region` avoids
+// thread-sync overhead that dominates at this scale.
+// ============================================================================
+
+blueprint DskoLM {
+    int vocab
+    int dim
+    int num_layers
+    int degree
+    int adam_t
+    list<float> emb
+    list<float> out_bias
+    list<float> ssm_logit
+    list<float> ssm_gate
+    DskoNet backbone
+    list<float> m_emb
+    list<float> v_emb
+    list<float> m_bias
+    list<float> v_bias
+    list<float> m_ssm_logit
+    list<float> v_ssm_logit
+    list<float> m_ssm_gate
+    list<float> v_ssm_gate
+}
+
+fn dsko_lm_new(int vocab, int dim, int num_layers, int degree, int seed) -> DskoLM {
+    int safe_v = vocab
+    int safe_d = dim
+    int safe_l = num_layers
+    int safe_k = degree
+    if (safe_v < 2) { safe_v = 2 }
+    if (safe_d <= 0 or not _dsko_is_pow2(safe_d)) { safe_d = 0 }
+    if (safe_l < 1) { safe_l = 1 }
+    if (safe_k < 0) { safe_k = 0 }
+
+    int emb_size = safe_v * safe_d
+    list<float> emb = []
+    float emb_scale = 0.25
+    int rng = (seed * 1664525 + 1013904223 + safe_v * 53 + safe_d * 29) & 0x7FFFFFFF
+    int i = 0
+    while (i < emb_size) {
+        rng = _dsko_lcg_next(rng)
+        float u = (cast(rng, float) / 1073741823.5) - 1.0
+        emb.push(u * emb_scale)
+        i += 1
+    }
+
+    list<float> out_bias = _dsko_zeros(safe_v)
+    list<float> ssm_logit = []
+    list<float> ssm_gate = []
+    i = 0
+    while (i < safe_d) {
+        // Multi-scale decay rates lambda in ~[0.18, 0.96] across channels
+        int band = i % 8
+        float logit = -1.5 + 0.68 * cast(band, float)
+        ssm_logit.push(logit)
+        rng = _dsko_lcg_next(rng)
+        float ug = (cast(rng, float) / 1073741823.5) - 1.0
+        ssm_gate.push(0.5 + 0.1 * ug)
+        i += 1
+    }
+
+    DskoNet bb = dsko_net_new(safe_d, safe_l, safe_k, seed + 4099)
+
+    new DskoLM lm()
+    lm.vocab = safe_v
+    lm.dim = safe_d
+    lm.num_layers = safe_l
+    lm.degree = safe_k
+    lm.adam_t = 0
+    lm.emb = emb
+    lm.out_bias = out_bias
+    lm.ssm_logit = ssm_logit
+    lm.ssm_gate = ssm_gate
+    lm.backbone = bb
+    lm.m_emb = _dsko_zeros(emb_size)
+    lm.v_emb = _dsko_zeros(emb_size)
+    lm.m_bias = _dsko_zeros(safe_v)
+    lm.v_bias = _dsko_zeros(safe_v)
+    lm.m_ssm_logit = _dsko_zeros(safe_d)
+    lm.v_ssm_logit = _dsko_zeros(safe_d)
+    lm.m_ssm_gate = _dsko_zeros(safe_d)
+    lm.v_ssm_gate = _dsko_zeros(safe_d)
+    return lm
+}
+
+@pure
+fn dsko_lm_param_count(DskoLM lm) -> int {
+    int emb_p = lm.vocab * lm.dim
+    int bias_p = lm.vocab
+    int ssm_p = lm.dim * 2
+    int bb_p = lm.num_layers * lm.dim * (lm.degree + 3)
+    return emb_p + bias_p + ssm_p + bb_p
+}
+
+// Single O(1)-state causal decode step: updates `state` in place and returns logits (len = vocab).
+fn dsko_lm_step_logits(DskoLM lm, int tok, list<float> state) -> list<float> {
+    int v_sz = lm.vocab
+    int d = lm.dim
+    int nl = lm.num_layers
+    int safe_tok = tok
+    if (safe_tok < 0 or safe_tok >= v_sz) { safe_tok = 0 }
+
+    int e_base = safe_tok * d
+    list<float> h = []
+    int i = 0
+    while (i < d) {
+        float lam = _dsko_sigmoid(lm.ssm_logit[i])
+        float ei = lm.emb[e_base + i]
+        float si = lam * state[i] + (1.0 - lam) * ei
+        state[i] = si
+        h.push(ei + lm.ssm_gate[i] * si)
+        i += 1
+    }
+
+    int l = 0
+    while (l < nl) {
+        h = dsko_forward(lm.backbone.layers[l], h)
+        l += 1
+    }
+
+    list<float> logits = []
+    int v = 0
+    while (v < v_sz) {
+        int base = v * d
+        float acc = lm.out_bias[v]
+        i = 0
+        while (i < d) {
+            acc = acc + h[i] * lm.emb[base + i]
+            i += 1
+        }
+        logits.push(acc)
+        v += 1
+    }
+    return logits
+}
+
+// Evaluate mean cross-entropy loss and top-1 accuracy on `tokens` -> `targets` without updating weights.
+// Returns [mean_loss, top1_accuracy].
+fn dsko_lm_eval(DskoLM lm, list<int> tokens, list<int> targets) -> list<float> {
+    int t_len = tokens.length()
+    int v_sz = lm.vocab
+    int d = lm.dim
+    list<float> out = _dsko_zeros(2)
+    if (t_len <= 0 or targets.length() != t_len or d <= 0) {
+        return out
+    }
+
+    list<float> state = _dsko_zeros(d)
+    float total_loss = 0.0
+    int correct = 0
+    int t = 0
+    while (t < t_len) {
+        list<float> logits = dsko_lm_step_logits(lm, tokens[t], state)
+        int target = targets[t]
+        float max_l = logits[0]
+        int best_v = 0
+        int v = 1
+        while (v < v_sz) {
+            float lv = logits[v]
+            if (lv > max_l) {
+                max_l = lv
+                best_v = v
+            }
+            v += 1
+        }
+        if (best_v == target) {
+            correct += 1
+        }
+        float sum_e = 0.0
+        v = 0
+        while (v < v_sz) {
+            sum_e = sum_e + exp(logits[v] - max_l)
+            v += 1
+        }
+        float log_p = (logits[target] - max_l) - ln(sum_e)
+        total_loss = total_loss - log_p
+        t += 1
+    }
+    out[0] = total_loss / cast(t_len, float)
+    out[1] = cast(correct, float) / cast(t_len, float)
+    return out
+}
+
+// One exact BPTT + global gradient clipping + decoupled AdamW step on cross-entropy loss.
+// Returns pre-update [mean_loss, top1_accuracy].
+fn dsko_lm_train_step_adamw(
+    DskoLM lm,
+    list<int> tokens,
+    list<int> targets,
+    float lr,
+    float weight_decay,
+    float max_grad_norm
+) -> list<float> {
+    int t_len = tokens.length()
+    int v_sz = lm.vocab
+    int d = lm.dim
+    int nl = lm.num_layers
+    int deg = lm.degree
+    int total_c = d * (deg + 1)
+    int emb_size = v_sz * d
+    list<float> metrics = _dsko_zeros(2)
+    if (t_len <= 0 or targets.length() != t_len or d <= 0 or not _dsko_is_pow2(d)) {
+        return metrics
+    }
+
+    // Precompute decay rates lambda_i = sigmoid(ssm_logit[i])
+    list<float> lams = []
+    int i = 0
+    while (i < d) {
+        lams.push(_dsko_sigmoid(lm.ssm_logit[i]))
+        i += 1
+    }
+
+    // Gradient accumulators
+    list<float> g_emb = _dsko_zeros(emb_size)
+    list<float> g_bias = _dsko_zeros(v_sz)
+    list<float> g_ssm_logit = _dsko_zeros(d)
+    list<float> g_ssm_gate = _dsko_zeros(d)
+    list<list<float>> g_dpre_all = []
+    list<list<float>> g_coeffs_all = []
+    list<list<float>> g_alpha_all = []
+    int l = 0
+    while (l < nl) {
+        g_dpre_all.push(_dsko_zeros(d))
+        g_coeffs_all.push(_dsko_zeros(total_c))
+        g_alpha_all.push(_dsko_zeros(d))
+        l += 1
+    }
+
+    // Forward pass saving causal states, inputs, and per-layer DSKO caches
+    list<list<float>> e_hist = []
+    list<list<float>> s_hist = []
+    list<list<float>> y_hist = []
+    list<list<DskoCache>> all_caches = []
+    list<float> state = _dsko_zeros(d)
+
+    int t = 0
+    while (t < t_len) {
+        int tok = tokens[t]
+        int e_base = tok * d
+        list<float> e_t = []
+        list<float> s_t = []
+        list<float> h = []
+        i = 0
+        while (i < d) {
+            float ei = lm.emb[e_base + i]
+            float lam = lams[i]
+            float si = lam * state[i] + (1.0 - lam) * ei
+            state[i] = si
+            e_t.push(ei)
+            s_t.push(si)
+            h.push(ei + lm.ssm_gate[i] * si)
+            i += 1
+        }
+        e_hist.push(e_t)
+        s_hist.push(s_t)
+
+        list<DskoCache> t_caches = []
+        l = 0
+        while (l < nl) {
+            DskoCache c = dsko_cache_new()
+            h = dsko_forward_cache(lm.backbone.layers[l], h, c)
+            t_caches.push(c)
+            l += 1
+        }
+        all_caches.push(t_caches)
+        y_hist.push(h)
+        t += 1
+    }
+
+    // Loss + Output Head + DSKO backward + Causal SSM BPTT (reverse time)
+    float total_loss = 0.0
+    int correct = 0
+    float inv_t = 1.0 / cast(t_len, float)
+    list<float> ds_next = _dsko_zeros(d)
+
+    t = t_len - 1
+    while (t >= 0) {
+        list<float> yt = y_hist[t]
+        int target = targets[t]
+        list<float> logits = []
+        float max_l = -1e30
+        int best_v = 0
+        int v = 0
+        while (v < v_sz) {
+            int base = v * d
+            float acc = lm.out_bias[v]
+            i = 0
+            while (i < d) {
+                acc = acc + yt[i] * lm.emb[base + i]
+                i += 1
+            }
+            logits.push(acc)
+            if (acc > max_l) {
+                max_l = acc
+                best_v = v
+            }
+            v += 1
+        }
+        if (best_v == target) {
+            correct += 1
+        }
+
+        list<float> probs = []
+        float sum_e = 0.0
+        v = 0
+        while (v < v_sz) {
+            float ev = exp(logits[v] - max_l)
+            probs.push(ev)
+            sum_e = sum_e + ev
+            v += 1
+        }
+        float inv_sum = 1.0 / sum_e
+        float p_tgt = probs[target] * inv_sum
+        total_loss = total_loss - ln(p_tgt + 1e-12)
+
+        // Backprop through tied output projection
+        list<float> dy = _dsko_zeros(d)
+        v = 0
+        while (v < v_sz) {
+            float pv = probs[v] * inv_sum
+            float dov = pv
+            if (v == target) {
+                dov = dov - 1.0
+            }
+            dov = dov * inv_t
+            g_bias[v] = g_bias[v] + dov
+            int base = v * d
+            i = 0
+            while (i < d) {
+                g_emb[base + i] = g_emb[base + i] + dov * yt[i]
+                dy[i] = dy[i] + dov * lm.emb[base + i]
+                i += 1
+            }
+            v += 1
+        }
+
+        // Backprop through DSKO-v2 channel-mixing layers
+        list<float> grad = dy
+        list<DskoCache> t_caches = all_caches[t]
+        l = nl - 1
+        while (l >= 0) {
+            list<float> dx = _dsko_zeros(d)
+            dsko_backward_cached(
+                lm.backbone.layers[l],
+                t_caches[l],
+                grad,
+                g_dpre_all[l],
+                g_coeffs_all[l],
+                g_alpha_all[l],
+                dx
+            )
+            grad = dx
+            l -= 1
+        }
+
+        // Backprop through causal diagonal SSM
+        int tok = tokens[t]
+        int e_base = tok * d
+        list<float> e_t = e_hist[t]
+        list<float> s_t = s_hist[t]
+        i = 0
+        while (i < d) {
+            float dh0 = grad[i]
+            float lam = lams[i]
+            float s_prev = 0.0
+            if (t > 0) {
+                s_prev = s_hist[t - 1][i]
+            }
+            float ds_tot = ds_next[i] + dh0 * lm.ssm_gate[i]
+            g_ssm_gate[i] = g_ssm_gate[i] + dh0 * s_t[i]
+            float d_lam = ds_tot * (s_prev - e_t[i])
+            g_ssm_logit[i] = g_ssm_logit[i] + d_lam * lam * (1.0 - lam)
+            float de_t = dh0 + ds_tot * (1.0 - lam)
+            g_emb[e_base + i] = g_emb[e_base + i] + de_t
+            ds_next[i] = ds_tot * lam
+            i += 1
+        }
+        t -= 1
+    }
+
+    // Global L2 gradient norm clipping
+    if (max_grad_norm > 0.0) {
+        float g_sq = _dsko_vec_sum_sq(g_emb)
+        g_sq = g_sq + _dsko_vec_sum_sq(g_bias)
+        g_sq = g_sq + _dsko_vec_sum_sq(g_ssm_logit)
+        g_sq = g_sq + _dsko_vec_sum_sq(g_ssm_gate)
+        l = 0
+        while (l < nl) {
+            g_sq = g_sq + _dsko_vec_sum_sq(g_dpre_all[l])
+            g_sq = g_sq + _dsko_vec_sum_sq(g_coeffs_all[l])
+            g_sq = g_sq + _dsko_vec_sum_sq(g_alpha_all[l])
+            l += 1
+        }
+        float gnorm = sqrt(g_sq)
+        if (gnorm > max_grad_norm and gnorm > 0.0) {
+            float scale = max_grad_norm / gnorm
+            _dsko_vec_scale(g_emb, scale)
+            _dsko_vec_scale(g_bias, scale)
+            _dsko_vec_scale(g_ssm_logit, scale)
+            _dsko_vec_scale(g_ssm_gate, scale)
+            l = 0
+            while (l < nl) {
+                _dsko_vec_scale(g_dpre_all[l], scale)
+                _dsko_vec_scale(g_coeffs_all[l], scale)
+                _dsko_vec_scale(g_alpha_all[l], scale)
+                l += 1
+            }
+        }
+    }
+
+    // Decoupled AdamW update (0 weight decay on bias and ssm_logit)
+    lm.adam_t = lm.adam_t + 1
+    lm.backbone.adam_t = lm.adam_t
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    float bc1 = 1.0 - pow_int(b1, lm.adam_t)
+    float bc2 = 1.0 - pow_int(b2, lm.adam_t)
+
+    _dsko_adamw_vec(lm.emb, g_emb, lm.m_emb, lm.v_emb, lr, weight_decay, b1, b2, bc1, bc2, eps)
+    _dsko_adamw_vec(lm.out_bias, g_bias, lm.m_bias, lm.v_bias, lr, 0.0, b1, b2, bc1, bc2, eps)
+    _dsko_adamw_vec(lm.ssm_logit, g_ssm_logit, lm.m_ssm_logit, lm.v_ssm_logit, lr, 0.0, b1, b2, bc1, bc2, eps)
+    _dsko_adamw_vec(lm.ssm_gate, g_ssm_gate, lm.m_ssm_gate, lm.v_ssm_gate, lr, weight_decay, b1, b2, bc1, bc2, eps)
+
+    l = 0
+    while (l < nl) {
+        DskoLayer lay = lm.backbone.layers[l]
+        _dsko_adamw_vec(lay.d_pre, g_dpre_all[l], lm.backbone.m_dpre[l], lm.backbone.v_dpre[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.coeffs, g_coeffs_all[l], lm.backbone.m_coeffs[l], lm.backbone.v_coeffs[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.alpha, g_alpha_all[l], lm.backbone.m_alpha[l], lm.backbone.v_alpha[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        l += 1
+    }
+
+    metrics[0] = total_loss / cast(t_len, float)
+    metrics[1] = cast(correct, float) / cast(t_len, float)
+    return metrics
+}
+
+// Autoregressive generation returning `max_new_tokens` newly generated token IDs.
+fn dsko_lm_generate(
+    DskoLM lm,
+    list<int> prompt_tokens,
+    int max_new_tokens,
+    float temperature,
+    int seed
+) -> list<int> {
+    list<int> generated = []
+    if (max_new_tokens <= 0 or lm.vocab <= 0 or lm.dim <= 0) {
+        return generated
+    }
+    list<float> state = _dsko_zeros(lm.dim)
+    list<float> logits = _dsko_zeros(lm.vocab)
+    int p_len = prompt_tokens.length()
+    int i = 0
+    while (i < p_len) {
+        logits = dsko_lm_step_logits(lm, prompt_tokens[i], state)
+        i += 1
+    }
+
+    int rng = (seed * 1664525 + 1013904223) & 0x7FFFFFFF
+    int step = 0
+    while (step < max_new_tokens) {
+        int next_tok = 0
+        if (temperature <= 1e-6) {
+            float best_l = logits[0]
+            int v = 1
+            while (v < lm.vocab) {
+                if (logits[v] > best_l) {
+                    best_l = logits[v]
+                    next_tok = v
+                }
+                v += 1
+            }
+        } else {
+            float max_l = logits[0]
+            int v = 1
+            while (v < lm.vocab) {
+                if (logits[v] > max_l) { max_l = logits[v] }
+                v += 1
+            }
+            list<float> probs = []
+            float sum_e = 0.0
+            v = 0
+            while (v < lm.vocab) {
+                float ev = exp((logits[v] - max_l) / temperature)
+                probs.push(ev)
+                sum_e = sum_e + ev
+                v += 1
+            }
+            rng = _dsko_lcg_next(rng)
+            float u = (cast(rng, float) / 2147483647.0) * sum_e
+            float cdf = 0.0
+            next_tok = lm.vocab - 1
+            v = 0
+            while (v < lm.vocab) {
+                cdf = cdf + probs[v]
+                if (u <= cdf) {
+                    next_tok = v
+                    stop
+                }
+                v += 1
+            }
+        }
+        generated.push(next_tok)
+        logits = dsko_lm_step_logits(lm, next_tok, state)
+        step += 1
+    }
+    return generated
+}
+
+// Save a DskoLM checkpoint to disk in human-verifiable text format.
+fn dsko_lm_save(DskoLM lm, str file_path) -> error {
+    ptr sb = sb_new(16384)
+    sb_append(sb, "DSKO_LM_V1\n")
+    sb_append(sb, "vocab " + cast(lm.vocab, str) + "\n")
+    sb_append(sb, "dim " + cast(lm.dim, str) + "\n")
+    sb_append(sb, "num_layers " + cast(lm.num_layers, str) + "\n")
+    sb_append(sb, "degree " + cast(lm.degree, str) + "\n")
+    sb_append(sb, "adam_t " + cast(lm.adam_t, str) + "\n")
+    _dsko_append_vec(sb, "ssm_logit", lm.ssm_logit)
+    _dsko_append_vec(sb, "ssm_gate", lm.ssm_gate)
+    _dsko_append_vec(sb, "emb", lm.emb)
+    _dsko_append_vec(sb, "out_bias", lm.out_bias)
+    int l = 0
+    while (l < lm.num_layers) {
+        DskoLayer lay = lm.backbone.layers[l]
+        sb_append(sb, "layer " + cast(l, str) + "\n")
+        _dsko_append_vec(sb, "d_pre", lay.d_pre)
+        _dsko_append_vec(sb, "coeffs", lay.coeffs)
+        _dsko_append_vec(sb, "alpha", lay.alpha)
+        l += 1
+    }
+    str payload = sb_to_str(sb)
+    return write(file_path, payload)
+}
+
+// Load a DskoLM checkpoint from disk into a fresh DskoLM instance.
+fn dsko_lm_load(str file_path) -> (DskoLM, error) {
+    DskoLM empty = dsko_lm_new(2, 0, 1, 0, 0)
+    str content = ""
+    error err = none
+    content, err = read(file_path)
+    if (err != none) {
+        return (empty, err)
+    }
+    list<str> lines = content.split("\n")
+    if (lines.length() < 10 or lines[0] != "DSKO_LM_V1") {
+        return (empty, error("dsko_lm_load: invalid header"))
+    }
+    int vocab = 0
+    int dim = 0
+    int nl = 0
+    int deg = 0
+    int adam_t = 0
+    vocab, err = _dsko_parse_int_kv(lines[1], "vocab")
+    if (err != none) { return (empty, err) }
+    dim, err = _dsko_parse_int_kv(lines[2], "dim")
+    if (err != none) { return (empty, err) }
+    nl, err = _dsko_parse_int_kv(lines[3], "num_layers")
+    if (err != none) { return (empty, err) }
+    deg, err = _dsko_parse_int_kv(lines[4], "degree")
+    if (err != none) { return (empty, err) }
+    adam_t, err = _dsko_parse_int_kv(lines[5], "adam_t")
+    if (err != none) { return (empty, err) }
+
+    list<float> ssm_logit = []
+    list<float> ssm_gate = []
+    list<float> emb = []
+    list<float> out_bias = []
+    ssm_logit, err = _dsko_parse_vec_line(lines[6])
+    if (err != none) { return (empty, err) }
+    ssm_gate, err = _dsko_parse_vec_line(lines[7])
+    if (err != none) { return (empty, err) }
+    emb, err = _dsko_parse_vec_line(lines[8])
+    if (err != none) { return (empty, err) }
+    out_bias, err = _dsko_parse_vec_line(lines[9])
+    if (err != none) { return (empty, err) }
+
+    DskoLM lm = dsko_lm_new(vocab, dim, nl, deg, 1)
+    lm.adam_t = adam_t
+    lm.backbone.adam_t = adam_t
+    lm.ssm_logit = ssm_logit
+    lm.ssm_gate = ssm_gate
+    lm.emb = emb
+    lm.out_bias = out_bias
+
+    int idx = 10
+    int l = 0
+    while (l < nl) {
+        if (idx + 3 >= lines.length()) {
+            return (empty, error("dsko_lm_load: truncated layer data"))
+        }
+        list<float> dp = []
+        list<float> cf = []
+        list<float> al = []
+        dp, err = _dsko_parse_vec_line(lines[idx + 1])
+        if (err != none) { return (empty, err) }
+        cf, err = _dsko_parse_vec_line(lines[idx + 2])
+        if (err != none) { return (empty, err) }
+        al, err = _dsko_parse_vec_line(lines[idx + 3])
+        if (err != none) { return (empty, err) }
+        lm.backbone.layers[l].d_pre = dp
+        lm.backbone.layers[l].coeffs = cf
+        lm.backbone.layers[l].alpha = al
+        idx += 4
+        l += 1
+    }
+    return (lm, none)
+}
+

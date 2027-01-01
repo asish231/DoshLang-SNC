@@ -6,6 +6,7 @@
 
 use std.test
 use std.math
+use std.file
 use dsko.dsko
 
 fn _dsko_t_abs(float x) -> float {
@@ -205,4 +206,108 @@ fn main() {
     ) / 3.0
 
     assert_true(final_loss * 20.0 < init_loss)
+
+    // ------------------------------------------------------------------------
+    // Test 4: Cosine LR Schedule bounds & monotonicity
+    // ------------------------------------------------------------------------
+    float base_lr = 0.05
+    float min_lr = 0.005
+    float lr0 = dsko_cosine_lr(base_lr, min_lr, 0, 100)
+    float lr25 = dsko_cosine_lr(base_lr, min_lr, 25, 100)
+    float lr50 = dsko_cosine_lr(base_lr, min_lr, 50, 100)
+    float lr75 = dsko_cosine_lr(base_lr, min_lr, 75, 100)
+    float lr100 = dsko_cosine_lr(base_lr, min_lr, 100, 100)
+    assert_true(_dsko_t_abs(lr0 - base_lr) < 1e-12)
+    assert_true(_dsko_t_abs(lr100 - min_lr) < 1e-12)
+    assert_true(_dsko_t_abs(lr50 - 0.5 * (base_lr + min_lr)) < 1e-12)
+    assert_true(lr0 > lr25 and lr25 > lr50 and lr50 > lr75 and lr75 > lr100)
+    assert_true(_dsko_t_abs(dsko_cosine_lr(base_lr, min_lr, 150, 100) - min_lr) < 1e-12)
+    assert_true(_dsko_t_abs(dsko_cosine_lr(base_lr, min_lr, -5, 100) - base_lr) < 1e-12)
+
+    // ------------------------------------------------------------------------
+    // Test 5: DskoNet AdamW with decoupled weight decay & grad clipping
+    // ------------------------------------------------------------------------
+    DskoNet net_aw = dsko_net_new(16, 2, 4, 202)
+    float aw_init = dsko_mse_loss(dsko_net_forward(net_aw, s0), y0)
+    int aw_ep = 0
+    while (aw_ep < 80) {
+        float aw_lr = dsko_cosine_lr(0.05, 0.005, aw_ep, 80)
+        float aw_l = dsko_net_train_step_adamw(net_aw, s0, y0, aw_lr, 0.01, 1.0)
+        if (aw_l < -1.0) { assert_true(false) }
+        aw_ep += 1
+    }
+    float aw_final = dsko_mse_loss(dsko_net_forward(net_aw, s0), y0)
+    assert_true(aw_final * 10.0 < aw_init)
+    assert_eq_int(net_aw.adam_t, 80)
+
+    // ------------------------------------------------------------------------
+    // Test 6: DskoNet checkpoint save / load round-trip exactness
+    // ------------------------------------------------------------------------
+    str tmp_net_path = "/tmp/dsko_test_net.dsko"
+    error se = dsko_net_save(net_aw, tmp_net_path)
+    assert_true(se == none)
+    DskoNet loaded_net = dsko_net_new(0, 0, 0, 0)
+    error le = none
+    loaded_net, le = dsko_net_load(tmp_net_path)
+    assert_true(le == none)
+    assert_eq_int(loaded_net.dim, net_aw.dim)
+    assert_eq_int(loaded_net.num_layers, net_aw.num_layers)
+    assert_eq_int(loaded_net.degree, net_aw.degree)
+    assert_eq_int(loaded_net.adam_t, net_aw.adam_t)
+
+    float max_diff = 0.0
+    int l = 0
+    while (l < net_aw.num_layers) {
+        int j = 0
+        while (j < net_aw.dim) {
+            float d1 = _dsko_t_abs(loaded_net.layers[l].d_pre[j] - net_aw.layers[l].d_pre[j])
+            float d2 = _dsko_t_abs(loaded_net.layers[l].alpha[j] - net_aw.layers[l].alpha[j])
+            if (d1 > max_diff) { max_diff = d1 }
+            if (d2 > max_diff) { max_diff = d2 }
+            j += 1
+        }
+        j = 0
+        while (j < net_aw.layers[l].coeffs.length()) {
+            float d3 = _dsko_t_abs(loaded_net.layers[l].coeffs[j] - net_aw.layers[l].coeffs[j])
+            if (d3 > max_diff) { max_diff = d3 }
+            j += 1
+        }
+        l += 1
+    }
+    assert_true(max_diff < 1e-10)
+    list<float> out_orig = dsko_net_forward(net_aw, s0)
+    list<float> out_load = dsko_net_forward(loaded_net, s0)
+    float out_diff = 0.0
+    i = 0
+    while (i < out_orig.length()) {
+        float od = _dsko_t_abs(out_orig[i] - out_load[i])
+        if (od > out_diff) { out_diff = od }
+        i += 1
+    }
+    assert_true(out_diff < 1e-10)
+    error de = remove_if_exists(tmp_net_path)
+    assert_true(de == none)
+
+    // ------------------------------------------------------------------------
+    // Test 7: DskoLM Zero-Matrix BPTT + AdamW training on a mini sequence
+    // ------------------------------------------------------------------------
+    DskoLM lm_model = dsko_lm_new(8, 16, 2, 4, 77)
+    list<int> tok_in = [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6]
+    list<int> tok_tg = [1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 7]
+    list<float> ev0 = dsko_lm_eval(lm_model, tok_in, tok_tg)
+    float lm_init = ev0[0]
+    int step = 0
+    while (step < 60) {
+        float lr_s = dsko_cosine_lr(0.05, 0.005, step, 60)
+        list<float> tr = dsko_lm_train_step_adamw(lm_model, tok_in, tok_tg, lr_s, 0.01, 1.0)
+        if (tr[0] < 0.0) { assert_true(false) }
+        step += 1
+    }
+    list<float> ev1 = dsko_lm_eval(lm_model, tok_in, tok_tg)
+    float lm_final = ev1[0]
+    assert_true(lm_final < lm_init * 0.25)
+    assert_true(ev1[1] > 0.85)
+    list<int> gen = dsko_lm_generate(lm_model, [0, 1, 2], 4, 0.0, 99)
+    assert_eq_int(gen.length(), 4)
 }
+
