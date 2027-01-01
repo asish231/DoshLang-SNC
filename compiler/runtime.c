@@ -13175,6 +13175,286 @@ void sn_fwht_f64(void *px, int64_t n) {
     }
 }
 
+
+/* ============================================================================
+ * Layer-0 T-MAC Packed Ternary LUT Kernel (AVX-512BW / AVX2 / Scalar)
+ * Zero hardware FP multiplications in the inner loop: 2-trit nibble-pair LUTs
+ * via vpshufb (4 weights per byte, 32x smaller than FP64, 16x smaller than FP32).
+ * ============================================================================ */
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static int g_sn_has_avx512bw = -1;
+static int sn_detect_avx512bw(void) {
+    int v = __atomic_load_n(&g_sn_has_avx512bw, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    v = (__builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) ? 1 : 0;
+    __atomic_store_n(&g_sn_has_avx512bw, v, __ATOMIC_RELEASE);
+    return v;
+}
+#endif
+
+/* Pack row-major int8_t weights w_i8[m * k] in {-1, 0, +1} (k % 4 == 0) into
+ * 32-row-tiled T-MAC nibble pairs: ((m + 31) / 32) * 32 * (k / 4) bytes.
+ * For each 32-row tile i0 and k-group g in [0 .. k/4 - 1], stores 32 bytes:
+ *   lo nibble = (w[4g]+1)*3 + (w[4g+1]+1) in [0..8]
+ *   hi nibble = (w[4g+2]+1)*3 + (w[4g+3]+1) in [0..8]
+ */
+void sn_tmac_pack_ternary(void *pw_i8, void *pw_packed, int64_t m, int64_t k) {
+    if (!pw_i8 || !pw_packed || m <= 0 || k <= 0 || (k & 3) != 0) return;
+    const int8_t *W = (const int8_t *)pw_i8;
+    uint8_t *Wp = (uint8_t *)pw_packed;
+    int64_t g4 = k >> 2;
+    for (int64_t i0 = 0; i0 < m; i0 += 32) {
+        int64_t tile_idx = i0 >> 5;
+        uint8_t *tile = Wp + (size_t)tile_idx * (size_t)g4 * 32;
+        for (int64_t g = 0; g < g4; g++) {
+            uint8_t *dst = tile + (size_t)g * 32;
+            for (int64_t r = 0; r < 32; r++) {
+                int64_t row = i0 + r;
+                if (row < m) {
+                    const int8_t *w = W + (size_t)row * (size_t)k + (size_t)(g << 2);
+                    int w0 = (w[0] > 0) ? 1 : ((w[0] < 0) ? -1 : 0);
+                    int w1 = (w[1] > 0) ? 1 : ((w[1] < 0) ? -1 : 0);
+                    int w2 = (w[2] > 0) ? 1 : ((w[2] < 0) ? -1 : 0);
+                    int w3 = (w[3] > 0) ? 1 : ((w[3] < 0) ? -1 : 0);
+                    uint8_t lo = (uint8_t)((w0 + 1) * 3 + (w1 + 1));
+                    uint8_t hi = (uint8_t)((w2 + 1) * 3 + (w3 + 1));
+                    dst[r] = (uint8_t)((hi << 4) | lo);
+                } else {
+                    /* (0, 0) -> idx 4 for both nibbles */
+                    dst[r] = (uint8_t)((4u << 4) | 4u);
+                }
+            }
+        }
+    }
+}
+
+static void sn_tmac_build_lut_block(const int8_t *xq, int64_t g4_count, int8_t *lut_lo, int8_t *lut_hi) {
+    for (int64_t g = 0; g < g4_count; g++) {
+        int a0 = (int)xq[g * 4 + 0];
+        int a1 = (int)xq[g * 4 + 1];
+        int a2 = (int)xq[g * 4 + 2];
+        int a3 = (int)xq[g * 4 + 3];
+        int8_t *l0 = lut_lo + (size_t)g * 16;
+        int8_t *l1 = lut_hi + (size_t)g * 16;
+        l0[0] = (int8_t)(-a0 - a1); l1[0] = (int8_t)(-a2 - a3);
+        l0[1] = (int8_t)(-a0);      l1[1] = (int8_t)(-a2);
+        l0[2] = (int8_t)(-a0 + a1); l1[2] = (int8_t)(-a2 + a3);
+        l0[3] = (int8_t)(-a1);      l1[3] = (int8_t)(-a3);
+        l0[4] = 0;                  l1[4] = 0;
+        l0[5] = (int8_t)(a1);       l1[5] = (int8_t)(a3);
+        l0[6] = (int8_t)(a0 - a1);  l1[6] = (int8_t)(a2 - a3);
+        l0[7] = (int8_t)(a0);       l1[7] = (int8_t)(a2);
+        l0[8] = (int8_t)(a0 + a1);  l1[8] = (int8_t)(a2 + a3);
+        for (int z = 9; z < 16; z++) { l0[z] = 0; l1[z] = 0; }
+    }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((__target__("avx512bw,avx512vl")))
+static void sn_tmac_tile_avx512bw(
+    const uint8_t *tile, int64_t g_start, int64_t g_end,
+    const int8_t *lut_lo, const int8_t *lut_hi, int32_t *acc32
+) {
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    __m512i sum32_lo = _mm512_loadu_si512((const void *)(acc32 + 0));
+    __m512i sum32_hi = _mm512_loadu_si512((const void *)(acc32 + 16));
+
+    int64_t g = g_start;
+    while (g < g_end) {
+        int64_t chunk_end = g + 64;
+        if (chunk_end > g_end) chunk_end = g_end;
+
+        __m512i acc16_lo = _mm512_setzero_si512(); /* two 16xi16 halves for rows 0..15 */
+        __m512i acc16_hi = _mm512_setzero_si512(); /* two 16xi16 halves for rows 16..31 */
+
+        for (; g + 1 < chunk_end; g += 2) {
+            /* Broadcast lut[g] into low 256b and lut[g+1] into high 256b */
+            __m256i t0a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_lo + (size_t)(g - g_start) * 16)));
+            __m256i t0b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_lo + (size_t)(g + 1 - g_start) * 16)));
+            __m512i t0 = _mm512_inserti64x4(_mm512_castsi256_si512(t0a), t0b, 1);
+
+            __m256i t1a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_hi + (size_t)(g - g_start) * 16)));
+            __m256i t1b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_hi + (size_t)(g + 1 - g_start) * 16)));
+            __m512i t1 = _mm512_inserti64x4(_mm512_castsi256_si512(t1a), t1b, 1);
+
+            /* 64 contiguous bytes: bytes 0..31 = rows 0..31 for group g; bytes 32..63 = rows 0..31 for group g+1 */
+            __m512i packed = _mm512_loadu_si512((const void *)(tile + (size_t)g * 32));
+            __m512i idx_lo = _mm512_and_si512(packed, mask0f);
+            __m512i idx_hi = _mm512_and_si512(_mm512_srli_epi16(packed, 4), mask0f);
+
+            __m512i v0 = _mm512_shuffle_epi8(t0, idx_lo);
+            __m512i v1 = _mm512_shuffle_epi8(t1, idx_hi);
+
+            /* Extract 16-byte row halves: low128 of lane0 (rows 0..15, g) and lane1 (rows 0..15, g+1) */
+            __m256i v0_g0 = _mm512_castsi512_si256(v0);
+            __m256i v0_g1 = _mm512_extracti64x4_epi64(v0, 1);
+            __m256i v1_g0 = _mm512_castsi512_si256(v1);
+            __m256i v1_g1 = _mm512_extracti64x4_epi64(v1, 1);
+
+            __m256i r0_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_castsi256_si128(v0_g0)), _mm256_castsi256_si128(v0_g1), 1);
+            __m256i r1_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_castsi256_si128(v1_g0)), _mm256_castsi256_si128(v1_g1), 1);
+            __m256i r0_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_extracti128_si256(v0_g0, 1)), _mm256_extracti128_si256(v0_g1, 1), 1);
+            __m256i r1_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_extracti128_si256(v1_g0, 1)), _mm256_extracti128_si256(v1_g1, 1), 1);
+
+            acc16_lo = _mm512_add_epi16(acc16_lo, _mm512_add_epi16(_mm512_cvtepi8_epi16(r0_lo), _mm512_cvtepi8_epi16(r1_lo)));
+            acc16_hi = _mm512_add_epi16(acc16_hi, _mm512_add_epi16(_mm512_cvtepi8_epi16(r0_hi), _mm512_cvtepi8_epi16(r1_hi)));
+        }
+
+        /* Fold 512b acc16 (g_even + g_odd halves) into 32-bit accumulators */
+        __m256i a_lo_0 = _mm512_castsi512_si256(acc16_lo);
+        __m256i a_lo_1 = _mm512_extracti64x4_epi64(acc16_lo, 1);
+        __m256i a_hi_0 = _mm512_castsi512_si256(acc16_hi);
+        __m256i a_hi_1 = _mm512_extracti64x4_epi64(acc16_hi, 1);
+
+        sum32_lo = _mm512_add_epi32(sum32_lo, _mm512_add_epi32(_mm512_cvtepi16_epi32(a_lo_0), _mm512_cvtepi16_epi32(a_lo_1)));
+        sum32_hi = _mm512_add_epi32(sum32_hi, _mm512_add_epi32(_mm512_cvtepi16_epi32(a_hi_0), _mm512_cvtepi16_epi32(a_hi_1)));
+
+        /* Tail odd group if chunk_end - g == 1 */
+        if (g < chunk_end) {
+            const uint8_t *p = tile + (size_t)g * 32;
+            const int8_t *l0 = lut_lo + (size_t)(g - g_start) * 16;
+            const int8_t *l1 = lut_hi + (size_t)(g - g_start) * 16;
+            int32_t tmp_lo[16], tmp_hi[16];
+            _mm512_storeu_si512((void *)tmp_lo, sum32_lo);
+            _mm512_storeu_si512((void *)tmp_hi, sum32_hi);
+            for (int r = 0; r < 16; r++) {
+                tmp_lo[r] += (int32_t)l0[p[r] & 0x0F] + (int32_t)l1[p[r] >> 4];
+                tmp_hi[r] += (int32_t)l0[p[r + 16] & 0x0F] + (int32_t)l1[p[r + 16] >> 4];
+            }
+            sum32_lo = _mm512_loadu_si512((const void *)tmp_lo);
+            sum32_hi = _mm512_loadu_si512((const void *)tmp_hi);
+            g++;
+        }
+    }
+    _mm512_storeu_si512((void *)(acc32 + 0), sum32_lo);
+    _mm512_storeu_si512((void *)(acc32 + 16), sum32_hi);
+}
+
+__attribute__((__target__("avx2")))
+static void sn_tmac_tile_avx2(
+    const uint8_t *tile, int64_t g_start, int64_t g_end,
+    const int8_t *lut_lo, const int8_t *lut_hi, int32_t *acc32
+) {
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    int64_t g = g_start;
+    while (g < g_end) {
+        int64_t chunk_end = g + 64;
+        if (chunk_end > g_end) chunk_end = g_end;
+        __m256i acc_lo = _mm256_setzero_si256();
+        __m256i acc_hi = _mm256_setzero_si256();
+        for (; g < chunk_end; g++) {
+            __m256i t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_lo + (size_t)(g - g_start) * 16)));
+            __m256i t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_hi + (size_t)(g - g_start) * 16)));
+            __m256i packed = _mm256_loadu_si256((const __m256i *)(tile + (size_t)g * 32));
+            __m256i idx_lo = _mm256_and_si256(packed, mask0f);
+            __m256i idx_hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0f);
+            __m256i v0 = _mm256_shuffle_epi8(t0, idx_lo);
+            __m256i v1 = _mm256_shuffle_epi8(t1, idx_hi);
+            acc_lo = _mm256_add_epi16(acc_lo, _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(_mm256_castsi256_si128(v0)),
+                _mm256_cvtepi8_epi16(_mm256_castsi256_si128(v1))));
+            acc_hi = _mm256_add_epi16(acc_hi, _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(_mm256_extracti128_si256(v0, 1)),
+                _mm256_cvtepi8_epi16(_mm256_extracti128_si256(v1, 1))));
+        }
+        int16_t tmp0[16], tmp1[16];
+        _mm256_storeu_si256((__m256i *)tmp0, acc_lo);
+        _mm256_storeu_si256((__m256i *)tmp1, acc_hi);
+        for (int r = 0; r < 16; r++) {
+            acc32[r] += (int32_t)tmp0[r];
+            acc32[r + 16] += (int32_t)tmp1[r];
+        }
+    }
+}
+#endif
+
+static void sn_tmac_tile_scalar(
+    const uint8_t *tile, int64_t g_start, int64_t g_end,
+    const int8_t *lut_lo, const int8_t *lut_hi, int32_t *acc32
+) {
+    for (int64_t g = g_start; g < g_end; g++) {
+        const uint8_t *p = tile + (size_t)g * 32;
+        const int8_t *l0 = lut_lo + (size_t)(g - g_start) * 16;
+        const int8_t *l1 = lut_hi + (size_t)(g - g_start) * 16;
+        for (int r = 0; r < 32; r++) {
+            acc32[r] += (int32_t)l0[p[r] & 0x0F] + (int32_t)l1[p[r] >> 4];
+        }
+    }
+}
+
+/* Zero-alloc, zero-FP-multiply packed ternary GEMV: y[0..m-1] = scale * W_packed * x[0..k-1] */
+void sn_tmac_gemv_f64(void *pw_packed, void *px, void *py, int64_t m, int64_t k, double scale) {
+    if (!pw_packed || !px || !py || m <= 0 || k <= 0 || (k & 3) != 0) return;
+    const uint8_t *Wp = (const uint8_t *)pw_packed;
+    const double *x = (const double *)px;
+    double *y = (double *)py;
+
+    int64_t g4_total = k >> 2;
+    for (int64_t i = 0; i < m; i++) y[i] = 0.0;
+
+    /* Zero-heap stack buffers: process K in blocks of up to 4096 elements (1024 g4 groups = 36 KiB stack) */
+    enum { K_BLK_MAX = 4096, G4_BLK_MAX = 1024 };
+    int8_t xq[K_BLK_MAX];
+    int8_t lut_lo[G4_BLK_MAX * 16];
+    int8_t lut_hi[G4_BLK_MAX * 16];
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    int has_512bw = sn_detect_avx512bw();
+    int simd_lvl = sn_detect_simd_level();
+#endif
+
+    for (int64_t k0 = 0; k0 < k; k0 += K_BLK_MAX) {
+        int64_t k_len = k - k0;
+        if (k_len > K_BLK_MAX) k_len = K_BLK_MAX;
+        int64_t g_start = k0 >> 2;
+        int64_t g_count = k_len >> 2;
+        int64_t g_end = g_start + g_count;
+
+        double max_abs = 0.0;
+        for (int64_t j = 0; j < k_len; j++) {
+            double v = x[k0 + j];
+            if (v < 0.0) v = -v;
+            if (v > max_abs) max_abs = v;
+        }
+        if (max_abs < 1e-30) continue;
+        double x_scale = max_abs / 60.0;
+        double inv_scale = 60.0 / max_abs;
+        for (int64_t j = 0; j < k_len; j++) {
+            double scaled_v = x[k0 + j] * inv_scale;
+            long q = (long)(scaled_v >= 0.0 ? (scaled_v + 0.5) : (scaled_v - 0.5));
+            if (q > 60) q = 60;
+            if (q < -60) q = -60;
+            xq[j] = (int8_t)q;
+        }
+
+        sn_tmac_build_lut_block(xq, g_count, lut_lo, lut_hi);
+        double out_scale = x_scale * scale;
+
+        for (int64_t i0 = 0; i0 < m; i0 += 32) {
+            int32_t acc32[32];
+            memset(acc32, 0, sizeof(acc32));
+            const uint8_t *tile = Wp + (size_t)(i0 >> 5) * (size_t)g4_total * 32;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+            if (has_512bw) {
+                sn_tmac_tile_avx512bw(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+            } else if (simd_lvl >= 1) {
+                sn_tmac_tile_avx2(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+            } else {
+                sn_tmac_tile_scalar(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+            }
+#else
+            sn_tmac_tile_scalar(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+#endif
+            int64_t r_lim = m - i0;
+            if (r_lim > 32) r_lim = 32;
+            for (int64_t r = 0; r < r_lim; r++) {
+                y[i0 + r] += (double)acc32[r] * out_scale;
+            }
+        }
+    }
+}
+
 static int64_t sn_ntt_mod_pow(int64_t base, int64_t exp, int64_t mod) {
     int64_t res = 1;
     base %= mod;

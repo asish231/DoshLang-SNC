@@ -189,6 +189,8 @@ impl Checker<'_> {
                     || n == "ptr_store_f64"
                     || n == "gemm_f64"
                     || n == "fwht_f64"
+                    || n == "tmac_pack_ternary"
+                    || n == "tmac_gemv_f64"
                     || n == "ntt_conv_i64"
                     || n == "ptr_load_str"
                     || n == "ptr_store_str"
@@ -1608,7 +1610,7 @@ impl Checker<'_> {
             "ptr_load_str" => Type::Str,
             "ptr_store" | "ptr_store_byte" | "ptr_store_str" | "ptr_free" => Type::Void,
             "ptr_store_f64" => Type::Void,
-            "gemm_f64" | "fwht_f64" | "ntt_conv_i64" => Type::Void,
+            "gemm_f64" | "fwht_f64" | "ntt_conv_i64" | "tmac_pack_ternary" | "tmac_gemv_f64" => Type::Void,
             "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64"
             | "wasm_mem_size" | "wasm_mem_grow" => Type::Int,
             "raw_load_ptr" | "wasm_heap_base" | "raw_tls_lanes" | "str_data_ptr"

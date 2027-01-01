@@ -1347,6 +1347,24 @@ impl Cx<'_> {
                 self.line(&format!("call void @sn_fwht_f64(ptr {px}, i64 {nn})"));
                 ("0".into(), Type::Void)
             }
+            "tmac_pack_ternary" => {
+                let pw = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pp = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let m = vs.get(2).map(|x| x.0.clone()).unwrap_or("0".into());
+                let k = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_tmac_pack_ternary(ptr {pw}, ptr {pp}, i64 {m}, i64 {k})"));
+                ("0".into(), Type::Void)
+            }
+            "tmac_gemv_f64" => {
+                let pp = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let px = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let py = self.as_ptr(vs.get(2).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(2).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let m = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                let k = vs.get(4).map(|x| x.0.clone()).unwrap_or("0".into());
+                let sc = vs.get(5).map(|x| x.0.clone()).unwrap_or("1.0".into());
+                self.line(&format!("call void @sn_tmac_gemv_f64(ptr {pp}, ptr {px}, ptr {py}, i64 {m}, i64 {k}, double {sc})"));
+                ("0".into(), Type::Void)
+            }
             "ntt_conv_i64" => {
                 let pa = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
                 let pb = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));

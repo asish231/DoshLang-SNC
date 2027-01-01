@@ -171,5 +171,82 @@ fn main() {
     list<float> pout2 = gated_deltanet_query(parity, e0)
     assert_true(pout2[0] > 0.999)
 
+    
+    // 6. Layer-0 SIMD `tmac_pack_ternary` + `tmac_gemv_f64` Parity (tail rows m=19, k=64 + multi-tile m=96, k=256)
+    int sm = 96
+    int sk = 256
+    list<int> sq = []
+    int si = 0
+    while (si < sm * sk) {
+        int m3 = (si * 7 + 3) % 3
+        sq.push(m3 - 1)
+        si = si + 1
+    }
+    list<float> sx = []
+    int sj = 0
+    while (sj < sk) {
+        // Exact multiples of 1/60 so int8 activation quantization is lossless for strict parity test
+        int qi = ((sj * 13 + 5) % 121) - 60
+        float fv = cast(qi, float) / 60.0
+        sx.push(fv)
+        sj = sj + 1
+    }
+    float s_scale = 0.75
+    list<float> sy_simd = tmac_lut_gemv_simd(sm, sk, sq, sx, s_scale)
+    assert_true(sy_simd.length() == sm)
+    float max_simd_err = 0.0
+    int sr = 0
+    while (sr < sm) {
+        float ref_s = 0.0
+        int sc = 0
+        while (sc < sk) {
+            ref_s = ref_s + cast(sq[sr * sk + sc], float) * sx[sc]
+            sc = sc + 1
+        }
+        ref_s = ref_s * s_scale
+        float e_s = sy_simd[sr] - ref_s
+        if (e_s < 0.0) { e_s = 0.0 - e_s }
+        if (e_s > max_simd_err) { max_simd_err = e_s }
+        sr = sr + 1
+    }
+    assert_true(max_simd_err < 0.000001)
+
+    // Non-multiple-of-32 tail test (m = 19, k = 64)
+    int tm = 19
+    int tk = 64
+    list<int> tq = []
+    int ti = 0
+    while (ti < tm * tk) {
+        tq.push(((ti * 5 + 1) % 3) - 1)
+        ti = ti + 1
+    }
+    list<float> tx = []
+    int tj = 0
+    while (tj < tk) {
+        int qi = ((tj * 11 + 2) % 121) - 60
+        tx.push(cast(qi, float) / 60.0)
+        tj = tj + 1
+    }
+    float one_tx = 1.0
+    tx[0] = one_tx
+    list<float> ty_simd = tmac_lut_gemv_simd(tm, tk, tq, tx, 1.25)
+    assert_true(ty_simd.length() == tm)
+    float max_tail_err = 0.0
+    int tr = 0
+    while (tr < tm) {
+        float ref_t = 0.0
+        int tc = 0
+        while (tc < tk) {
+            ref_t = ref_t + cast(tq[tr * tk + tc], float) * tx[tc]
+            tc = tc + 1
+        }
+        ref_t = ref_t * 1.25
+        float e_t = ty_simd[tr] - ref_t
+        if (e_t < 0.0) { e_t = 0.0 - e_t }
+        if (e_t > max_tail_err) { max_tail_err = e_t }
+        tr = tr + 1
+    }
+    assert_true(max_tail_err < 0.000001)
+
     print("ALL R-TH-Delta tests PASSED!")
 }

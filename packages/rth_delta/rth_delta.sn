@@ -177,6 +177,55 @@ fn tmac_lut_gemv(int rows, int cols, list<int> w_bytes, list<float> x, float sca
     return y
 }
 
+
+// Layer-0 SIMD T-MAC LUT projection via native `tmac_pack_ternary` + `tmac_gemv_f64`
+// Uses AVX-512BW / AVX2 vpshufb inside a zero-GC `region` arena (zero heap allocations, zero FP multiplies).
+// `q_trits` is a row-major list<int> of length rows * cols with entries in {-1, 0, +1} (cols % 4 == 0).
+fn tmac_lut_gemv_simd(int rows, int cols, list<int> q_trits, list<float> x, float scale) -> list<float> {
+    list<float> y = []
+    if (rows <= 0 or cols <= 0) {
+        return y
+    }
+    int padded_rows = ((rows + 31) / 32) * 32
+    int packed_bytes = padded_rows * (cols / 4)
+    region {
+        ptr w_i8 = lane_alloc(0, rows * cols)
+        ptr w_pk = lane_alloc(0, packed_bytes)
+        ptr x_buf = lane_alloc(0, cols * 8)
+        ptr y_buf = lane_alloc(0, rows * 8)
+
+        int i = 0
+        int total_w = rows * cols
+        while (i < total_w) {
+            int tv = q_trits[i]
+            int b = tv
+            if (b < 0) {
+                b = 256 + b
+            }
+            ptr_store_byte(w_i8, i, b)
+            i = i + 1
+        }
+
+        int j = 0
+        while (j < cols) {
+            float xv = x[j]
+            ptr_store_f64(x_buf, j * 8, xv)
+            j = j + 1
+        }
+
+        tmac_pack_ternary(w_i8, w_pk, rows, cols)
+        tmac_gemv_f64(w_pk, x_buf, y_buf, rows, cols, scale)
+
+        int r = 0
+        while (r < rows) {
+            float yv = ptr_load_f64(y_buf, r * 8)
+            y.push(yv)
+            r = r + 1
+        }
+    }
+    return y
+}
+
 // L2-normalize a vector in place / return unit vector
 fn l2_normalize(list<float> v) -> list<float> {
     int n = v.length()
