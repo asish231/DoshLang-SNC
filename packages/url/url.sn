@@ -118,6 +118,14 @@ blueprint Url {
         return sb_to_str(sb)
     }
 
+    fn hostname() -> str {
+        int n = self.host.length()
+        if (n >= 2 and self.host.slice(0, 1) == "[" and self.host.slice(n - 1, n) == "]") {
+            return self.host.slice(1, n - 1).lower()
+        }
+        return self.host.lower()
+    }
+
     fn effective_port() -> int {
         if (self.port >= 0) {
             return self.port

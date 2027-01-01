@@ -11236,8 +11236,7 @@ void sn_sha256(const void *data, int64_t len, unsigned char out[32]) {
     uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
     const unsigned char *p = (const unsigned char *)data;
-    int64_t total = len + 1;
-    int64_t padded = ((total + 8) / 64 + 1) * 64;
+    int64_t padded = ((len + 9 + 63) / 64) * 64;
     unsigned char *msg = (unsigned char *)xmalloc((size_t)padded);
     memcpy(msg, p, (size_t)len);
     msg[len] = 0x80;
@@ -11305,8 +11304,7 @@ static const int MD5_R[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12
 void sn_md5(const void *data, int64_t len, unsigned char out[16]) {
     uint32_t h[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
     const unsigned char *p = (const unsigned char *)data;
-    int64_t total = len + 1;
-    int64_t padded = ((total + 8) / 64 + 1) * 64;
+    int64_t padded = ((len + 9 + 63) / 64) * 64;
     unsigned char *msg = (unsigned char *)xmalloc((size_t)padded);
     memcpy(msg, p, (size_t)len);
     msg[len] = 0x80;
