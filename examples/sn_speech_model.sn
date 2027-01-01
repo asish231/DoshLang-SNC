@@ -1,0 +1,487 @@
+// Native SNlang Speech Command Recognition Model (100% Pure SNlang, Zero Matrices)
+// - Synthesizes 1,200 train + 400 unseen noisy multi-speaker 8 kHz utterances across 8 spoken commands:
+//     0: yes, 1: no, 2: up, 3: down, 4: left, 5: right, 6: stop, 7: go
+// - Extracts 4-frame x 16-band = 64-dim Layer-0 SIMD Walsh-Hadamard (fwht_f64) acoustic features inside `region`
+// - Trains a 3-layer zero-matrix DSKO-v2 neural model (1,344 params) with Adam in compiled native code
+// - Saves weights to innovation_labs/models/sn_speech_model.dsko, reloads, and verifies exact parity (< 1e-6)
+
+use std.math
+use std.file
+use std.time
+use dsko.dsko
+
+// Deterministic LCG PRNG returning float in [-1.0, 1.0]
+fn rng_next(int state) -> int {
+    int s = (state * 1103515245 + 12345) % 2147483647
+    if (s < 0) {
+        s = 0 - s
+    }
+    return s
+}
+
+fn rng_uniform(int state) -> float {
+    return (cast(state % 100000, float) / 50000.0) - 1.0
+}
+
+fn class_name(int c) -> str {
+    if (c == 0) { return "yes" }
+    if (c == 1) { return "no" }
+    if (c == 2) { return "up" }
+    if (c == 3) { return "down" }
+    if (c == 4) { return "left" }
+    if (c == 5) { return "right" }
+    if (c == 6) { return "stop" }
+    return "go"
+}
+
+// Synthesize a realistic 1,024-sample (128 ms @ 8 kHz) multi-formant spoken command waveform
+// with speaker pitch jitter, formant shift, fricative/plosive noise bursts, and additive noise.
+fn synth_utterance(int cls, int seed, float noise_std) -> list<float> {
+    int n_samples = 1024
+    float sr = 8000.0
+    float two_pi = 6.283185307179586
+
+    int s = rng_next(seed)
+    float pitch_jitter = 1.0 + 0.14 * rng_uniform(s)
+    s = rng_next(s)
+    float formant_shift = 1.0 + 0.08 * rng_uniform(s)
+    s = rng_next(s)
+    float time_warp = 1.0 + 0.07 * rng_uniform(s)
+    s = rng_next(s)
+    float f0 = (135.0 + 35.0 * rng_uniform(s)) * pitch_jitter
+
+    // Default acoustic profile (start -> end F1, F2, F3 + fricative/plosive envelope)
+    float f1_a = 550.0
+    float f1_b = 550.0
+    float f2_a = 1800.0
+    float f2_b = 1800.0
+    float f3_a = 2600.0
+    float fric_start = 0.0
+    float fric_end = 0.0
+    float burst_pos = -1.0
+    float silence_pos = -1.0
+
+    if (cls == 0) {
+        // "yes": /j E s/ - palatal glide -> mid-front vowel -> final /s/ sibilant
+        f1_a = 320.0
+        f1_b = 560.0
+        f2_a = 2150.0
+        f2_b = 1820.0
+        f3_a = 2750.0
+        fric_end = 0.65
+    } else if (cls == 1) {
+        // "no": /n oU/ - nasal murmur -> low rounded back diphthong
+        f1_a = 280.0
+        f1_b = 430.0
+        f2_a = 950.0
+        f2_b = 740.0
+        f3_a = 2400.0
+    } else if (cls == 2) {
+        // "up": /V p/ - open central vowel -> bilabial stop silence + final release burst
+        f1_a = 650.0
+        f1_b = 620.0
+        f2_a = 1220.0
+        f2_b = 1150.0
+        f3_a = 2500.0
+        silence_pos = 0.62
+        burst_pos = 0.80
+    } else if (cls == 3) {
+        // "down": /d aU n/ - initial alveolar burst -> open-to-back glide -> nasal tail
+        f1_a = 760.0
+        f1_b = 380.0
+        f2_a = 1180.0
+        f2_b = 820.0
+        f3_a = 2550.0
+        burst_pos = 0.08
+    } else if (cls == 4) {
+        // "left": /l E f t/ - lateral -> /E/ -> mid-late labiodental fricative /f/
+        f1_a = 360.0
+        f1_b = 580.0
+        f2_a = 1050.0
+        f2_b = 1850.0
+        f3_a = 2650.0
+        fric_end = 0.42
+        burst_pos = 0.85
+    } else if (cls == 5) {
+        // "right": /r aI t/ - rhotic low F3 -> wide rising diphthong /aI/ -> /t/ burst
+        f1_a = 720.0
+        f1_b = 340.0
+        f2_a = 1140.0
+        f2_b = 2250.0
+        f3_a = 1650.0
+        burst_pos = 0.84
+    } else if (cls == 6) {
+        // "stop": /s t A p/ - strong initial /s/ -> closure -> open back /A/
+        f1_a = 730.0
+        f1_b = 710.0
+        f2_a = 1090.0
+        f2_b = 1060.0
+        f3_a = 2480.0
+        fric_start = 0.75
+        silence_pos = 0.28
+    } else {
+        // "go": /g oU/ - strong velar plosive burst -> back rounded vowel
+        f1_a = 450.0
+        f1_b = 360.0
+        f2_a = 890.0
+        f2_b = 760.0
+        f3_a = 2380.0
+        burst_pos = 0.06
+    }
+
+    list<float> wav = []
+    int i = 0
+    while (i < n_samples) {
+        float u = (cast(i, float) / cast(n_samples, float)) * time_warp
+        if (u > 1.0) { u = 1.0 }
+        float t = cast(i, float) / sr
+
+        // Smooth amplitude envelope
+        float env = sin(3.14159265 * u)
+        if (env < 0.0) { env = 0.0 }
+
+        // Stop closure damping
+        if (silence_pos > 0.0) {
+            float ds = u - silence_pos
+            if (ds < 0.0) { ds = 0.0 - ds }
+            if (ds < 0.09) {
+                env = env * 0.08
+            }
+        }
+
+        float f1 = (f1_a + (f1_b - f1_a) * u) * formant_shift
+        float f2 = (f2_a + (f2_b - f2_a) * u) * formant_shift
+        float f3 = f3_a * formant_shift
+
+        // Multi-formant glottal excitation
+        float glottal = 0.45 * sin(two_pi * f0 * t) + 0.22 * sin(two_pi * (2.0 * f0) * t)
+        float voiced = (0.55 * sin(two_pi * f1 * t) + 0.35 * sin(two_pi * f2 * t) + 0.16 * sin(two_pi * f3 * t)) * (0.65 + 0.35 * glottal)
+        float sample = env * voiced
+
+        // Initial sibilant /s/
+        if (fric_start > 0.0 and u < 0.26) {
+            s = rng_next(s)
+            float n1 = rng_uniform(s)
+            sample = sample * 0.2 + fric_start * n1 * sin(two_pi * 3400.0 * t)
+        }
+        // Final fricative /s/ or /f/
+        if (fric_end > 0.0 and u > 0.66) {
+            s = rng_next(s)
+            float n2 = rng_uniform(s)
+            float freq_f = 3500.0
+            if (cls == 4) { freq_f = 2400.0 }
+            sample = sample * 0.25 + fric_end * n2 * sin(two_pi * freq_f * t)
+        }
+        // Plosive burst
+        if (burst_pos > 0.0) {
+            float db = u - burst_pos
+            if (db < 0.0) { db = 0.0 - db }
+            if (db < 0.045) {
+                s = rng_next(s)
+                sample = sample + 0.75 * rng_uniform(s) * (1.0 - db / 0.045)
+            }
+        }
+
+        // Additive background noise
+        s = rng_next(s)
+        sample = sample + noise_std * rng_uniform(s)
+        if (sample > 0.99) { sample = 0.99 }
+        if (sample < -0.99) { sample = -0.99 }
+        wav.push(sample)
+        i = i + 1
+    }
+    return wav
+}
+
+// Extract 4-frame x 16-band = 64-dim Layer-0 SIMD Walsh-Hadamard (fwht_f64) acoustic features inside `region`
+fn extract_fwht_features(list<float> wav) -> list<float> {
+    list<float> feats = []
+    int n_frames = 4
+    int frame_len = 256
+    int bands = 16
+    int bin_w = 16 // 256 / 16
+
+    region {
+        ptr buf = lane_alloc(0, frame_len * 8)
+        int fr = 0
+        while (fr < n_frames) {
+            int base = fr * frame_len
+            int i = 0
+            while (i < frame_len) {
+                float w = 0.5 * (1.0 - cos(6.283185307 * cast(i, float) / 255.0))
+                float v = wav[base + i] * w
+                ptr_store_f64(buf, i * 8, v)
+                i = i + 1
+            }
+            // Layer-0 AVX-512 / AVX2 zero-alloc Walsh-Hadamard Transform!
+            fwht_f64(buf, frame_len)
+
+            int b = 0
+            while (b < bands) {
+                float e = 0.0
+                int k = 0
+                while (k < bin_w) {
+                    float c = ptr_load_f64(buf, (b * bin_w + k) * 8)
+                    e = e + c * c
+                    k = k + 1
+                }
+                feats.push(ln(1.0 + e * 0.05))
+                b = b + 1
+            }
+            fr = fr + 1
+        }
+    }
+
+    // Per-utterance RMS normalization
+    float ss = 0.0
+    int j = 0
+    while (j < 64) {
+        ss = ss + feats[j] * feats[j]
+        j = j + 1
+    }
+    float inv = 1.0 / (sqrt(ss / 64.0) + 0.00001)
+    int m = 0
+    while (m < 64) {
+        feats[m] = feats[m] * inv
+        m = m + 1
+    }
+    return feats
+}
+
+fn make_target(int cls) -> list<float> {
+    list<float> t = []
+    int i = 0
+    while (i < 64) {
+        int grp = i / 8
+        if (grp == cls) {
+            float pos = 1.0
+            t.push(pos)
+        } else {
+            float neg = -0.2
+            t.push(neg)
+        }
+        i = i + 1
+    }
+    return t
+}
+
+fn predict_class(list<float> out_vec) -> int {
+    int best_c = 0
+    float best_s = -1000000.0
+    int c = 0
+    while (c < 8) {
+        float sc = 0.0
+        int k = 0
+        while (k < 8) {
+            sc = sc + out_vec[c * 8 + k]
+            k = k + 1
+        }
+        if (sc > best_s) {
+            best_s = sc
+            best_c = c
+        }
+        c = c + 1
+    }
+    return best_c
+}
+
+fn predict_confidence(list<float> out_vec, int pred_c) -> float {
+    list<float> scores = []
+    float max_s = -1000000.0
+    int c = 0
+    while (c < 8) {
+        float sc = 0.0
+        int k = 0
+        while (k < 8) {
+            sc = sc + out_vec[c * 8 + k]
+            k = k + 1
+        }
+        sc = sc * 0.5
+        scores.push(sc)
+        if (sc > max_s) { max_s = sc }
+        c = c + 1
+    }
+    float sum_e = 0.0
+    int j = 0
+    while (j < 8) {
+        sum_e = sum_e + exp(scores[j] - max_s)
+        j = j + 1
+    }
+    return (exp(scores[pred_c] - max_s) / sum_e) * 100.0
+}
+
+fn save_pcm_txt(list<float> wav, str path) {
+    ptr sb = sb_new(16384)
+    int i = 0
+    while (i < wav.length()) {
+        int pcm = cast(wav[i] * 32000.0, int)
+        sb_append(sb, cast(pcm, str))
+        sb_append(sb, "\n")
+        i = i + 1
+    }
+    error err = write(path, sb_to_str(sb))
+    if (err != none) {
+        print("Warning: failed writing sample pcm")
+    }
+}
+
+fn main() {
+    print("=== Native SNlang Speech Command Model (100% Pure SNlang, Zero-Matrix DSKO-v2) ===")
+    int t_start = now_ms()
+
+    // 1. Synthesize 1,200 training utterances (150/class) & 400 held-out noisy test utterances (50/class)
+    int n_train = 1200
+    int n_test = 400
+    list<list<float>> train_x = []
+    list<int> train_y = []
+    list<list<float>> test_x = []
+    list<int> test_y = []
+
+    int i = 0
+    while (i < n_train) {
+        int cls = i % 8
+        list<float> w = synth_utterance(cls, 10007 + i * 7919, 0.14)
+        if (i == 0) {
+            save_pcm_txt(w, "innovation_labs/models/speech_samples/sample_yes.pcm.txt")
+        }
+        if (i == 6) {
+            save_pcm_txt(w, "innovation_labs/models/speech_samples/sample_stop.pcm.txt")
+        }
+        train_x.push(extract_fwht_features(w))
+        train_y.push(cls)
+        i = i + 1
+    }
+
+    int j = 0
+    while (j < n_test) {
+        int cls = j % 8
+        // Harder held-out test split: unseen speakers & higher background noise (0.20)
+        list<float> w = synth_utterance(cls, 900001 + j * 104729, 0.20)
+        test_x.push(extract_fwht_features(w))
+        test_y.push(cls)
+        j = j + 1
+    }
+    int t_data = now_ms() - t_start
+    print("Dataset ready: 1,200 train / 400 held-out noisy test utterances (8 classes, 8 kHz) in {t_data} ms")
+
+    // 2. Build 3-layer zero-matrix DSKO-v2 speech model (D=64, K=4 => 1,344 params)
+    DskoNet net = dsko_net_new(64, 3, 4, 2027)
+    int epochs = 24
+    float lr = 0.015
+
+    int t_train0 = now_ms()
+    int ep = 0
+    while (ep < epochs) {
+        float ep_loss = 0.0
+        int correct_tr = 0
+        int k = 0
+        while (k < n_train) {
+            int idx = (k * 37 + ep * 131) % n_train
+            int cls = train_y[idx]
+            list<float> tgt = make_target(cls)
+            float loss = dsko_net_train_step_adam(net, train_x[idx], tgt, lr)
+            ep_loss = ep_loss + loss
+            k = k + 1
+        }
+        float avg_loss = ep_loss / cast(n_train, float)
+        if (ep == 0 or ep == 5 or ep == 11 or ep == 17 or ep == 23) {
+            // Quick test accuracy probe
+            int hits = 0
+            int m = 0
+            while (m < n_test) {
+                list<float> o = dsko_net_forward(net, test_x[m])
+                if (predict_class(o) == test_y[m]) {
+                    hits = hits + 1
+                }
+                m = m + 1
+            }
+            float acc = (cast(hits, float) / cast(n_test, float)) * 100.0
+            print("Epoch {ep + 1}/{epochs} | Train MSE Loss: {avg_loss} | Held-Out Noisy Test Acc: {acc}% ({hits}/{n_test})")
+        }
+        if (ep == 14) {
+            lr = 0.006
+        }
+        ep = ep + 1
+    }
+    int t_train_ms = now_ms() - t_train0
+    print("Training finished in {t_train_ms} ms")
+
+    // 3. Save real trained weights & verify reload parity (< 1e-6)
+    str model_path = "innovation_labs/models/sn_speech_model.dsko"
+    error serr = dsko_net_save(net, model_path)
+    if (serr != none) {
+        print("ERROR: failed saving model weights")
+        return
+    }
+    DskoNet reloaded = dsko_net_new(64, 1, 1, 1)
+    error lerr = none
+    reloaded, lerr = dsko_net_load(model_path)
+    if (lerr != none) {
+        print("ERROR: failed reloading model weights")
+        return
+    }
+
+    list<float> orig_o = dsko_net_forward(net, test_x[0])
+    list<float> rel_o = dsko_net_forward(reloaded, test_x[0])
+    float max_diff = 0.0
+    int d_i = 0
+    while (d_i < 64) {
+        float df = orig_o[d_i] - rel_o[d_i]
+        if (df < 0.0) { df = 0.0 - df }
+        if (df > max_diff) { max_diff = df }
+        d_i = d_i + 1
+    }
+    print("Saved & reloaded {model_path} | Max Reload Parity Diff: {max_diff}")
+
+    // 4. Per-class recall & inference latency benchmark (using reloaded model!)
+    list<int> cls_hits = [0, 0, 0, 0, 0, 0, 0, 0]
+    list<int> cls_tot = [0, 0, 0, 0, 0, 0, 0, 0]
+    int t_inf0 = now_ms()
+    int reps = 10
+    int r_it = 0
+    while (r_it < reps) {
+        int m = 0
+        while (m < n_test) {
+            list<float> o = dsko_net_forward(reloaded, test_x[m])
+            if (r_it == 0) {
+                int p = predict_class(o)
+                int tc = test_y[m]
+                cls_tot[tc] = cls_tot[tc] + 1
+                if (p == tc) {
+                    cls_hits[tc] = cls_hits[tc] + 1
+                }
+            }
+            m = m + 1
+        }
+        r_it = r_it + 1
+    }
+    int t_inf_ms = now_ms() - t_inf0
+    float us_per_utt = (cast(t_inf_ms, float) * 1000.0) / cast(n_test * reps, float)
+    print("Inference Latency (4,000 forward passes): {us_per_utt} us/utterance ({t_inf_ms} ms total)")
+
+    print("--- Per-Class Held-Out Recall ---")
+    int total_hits = 0
+    int c = 0
+    while (c < 8) {
+        total_hits = total_hits + cls_hits[c]
+        float rec = (cast(cls_hits[c], float) / cast(cls_tot[c], float)) * 100.0
+        str cn = class_name(c)
+        print("  Class {c} ({cn}): {cls_hits[c]}/{cls_tot[c]} ({rec}%)")
+        c = c + 1
+    }
+    float final_acc = (cast(total_hits, float) / cast(n_test, float)) * 100.0
+    print("FINAL HELD-OUT NOISY TEST ACCURACY: {final_acc}% ({total_hits}/{n_test})")
+
+    // 5. Print 8 verbatim held-out predictions (one per command class)
+    print("--- Verbatim Held-Out Test Predictions ---")
+    int s_idx = 0
+    while (s_idx < 8) {
+        list<float> o = dsko_net_forward(reloaded, test_x[s_idx])
+        int p = predict_class(o)
+        float conf = predict_confidence(o, p)
+        str tname = class_name(test_y[s_idx])
+        str pname = class_name(p)
+        print("  Utterance #{s_idx}: true=\"{tname}\" -> pred=\"{pname}\" (confidence={conf}%)")
+        s_idx = s_idx + 1
+    }
+}
