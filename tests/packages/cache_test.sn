@@ -1,0 +1,154 @@
+// Unit test suite for `packages/cache/cache.sn`
+
+use std.test
+use cache.cache
+
+fn main() {
+    // 1. Basic empty cache & hit_rate() with 0 accesses
+    LruCache c = new_lru_cache(3)
+    assert_eq_int(c.capacity(), 3)
+    assert_eq_int(c.len(), 0)
+    assert_false(c.has("a"))
+    assert_eq_str(c.get("a", "MISS"), "MISS")
+    assert_eq_int(c.misses, 1)
+    assert_eq_int(c.hits, 0)
+    assert_true(c.hit_rate() == 0.0)
+
+    // 2. Put, update, get promotion, and LRU eviction order
+    c.clear()
+    assert_eq_int(c.misses, 0)
+    assert_eq_int(c.hits, 0)
+    assert_eq_int(c.evictions, 0)
+
+    c.put("k1", "v1")
+    c.put("k2", "v2")
+    c.put("k3", "v3")
+    assert_eq_int(c.len(), 3)
+
+    list<str> mru1 = c.keys_mru()
+    assert_eq_int(mru1.length(), 3)
+    assert_eq_str(mru1[0], "k3")
+    assert_eq_str(mru1[1], "k2")
+    assert_eq_str(mru1[2], "k1")
+
+    // `has()` is non-promoting
+    assert_true(c.has("k1"))
+    list<str> mru_has = c.keys_mru()
+    assert_eq_str(mru_has[2], "k1")
+
+    // `get("k1")` promotes k1 to MRU head, making k2 the LRU tail
+    assert_eq_str(c.get("k1", "MISS"), "v1")
+    list<str> mru2 = c.keys_mru()
+    assert_eq_str(mru2[0], "k1")
+    assert_eq_str(mru2[1], "k3")
+    assert_eq_str(mru2[2], "k2")
+
+    // Inserting k4 evicts k2 (LRU tail), NOT k1
+    c.put("k4", "v4")
+    assert_eq_int(c.len(), 3)
+    assert_eq_int(c.evictions, 1)
+    assert_false(c.has("k2"))
+    assert_true(c.has("k1"))
+    assert_true(c.has("k3"))
+    assert_true(c.has("k4"))
+
+    // Update existing key promotes it without increasing size or evicting
+    c.put("k3", "v3-new")
+    assert_eq_int(c.len(), 3)
+    assert_eq_int(c.evictions, 1)
+    assert_eq_str(c.get("k3", "MISS"), "v3-new")
+    list<str> mru3 = c.keys_mru()
+    assert_eq_str(mru3[0], "k3")
+    assert_eq_str(mru3[1], "k4")
+    assert_eq_str(mru3[2], "k1")
+
+    // 3. Delete and free_slots reuse
+    assert_true(c.delete("k4"))
+    assert_false(c.delete("k4"))
+    assert_eq_int(c.len(), 2)
+    assert_eq_int(c.free_slots.length(), 1)
+    c.put("k5", "v5")
+    assert_eq_int(c.len(), 3)
+    assert_eq_int(c.free_slots.length(), 0)
+    assert_eq_str(c.get("k5", "MISS"), "v5")
+
+    // 4. Stats & region scratchpad
+    // So far since clear(): hits = k1(1) + k3(2) + k5(3) = 3, misses = 0, evictions = 1
+    assert_eq_str(c.get("absent", "MISS"), "MISS")
+    assert_eq_int(c.hits, 3)
+    assert_eq_int(c.misses, 1)
+    assert_true(c.hit_rate() == 0.75)
+
+    list<int> stats = cache_stats_region(c)
+    assert_eq_int(stats.length(), 4)
+    assert_eq_int(stats[0], 3)
+    assert_eq_int(stats[1], 3)
+    assert_eq_int(stats[2], 1)
+    assert_eq_int(stats[3], 1)
+
+    // 5. Checked constructor with compile-time verified contract
+    LruCache tc = new_lru_cache_checked(4)
+    assert_eq_int(tc.capacity(), 4)
+    tc.put_ttl("short", "s", 1000, 50)
+    tc.put_ttl("mid", "m", 1000, 200)
+    tc.put_ttl("long", "l", 1000, 500)
+    tc.put("perm", "p")
+
+    // Before expiry
+    assert_eq_str(tc.get_at("short", 1049, "EXP"), "s")
+    // Lazy expiry on get_at
+    assert_eq_str(tc.get_at("short", 1050, "EXP"), "EXP")
+    assert_false(tc.has("short"))
+    assert_eq_int(tc.len(), 3)
+    assert_eq_int(tc.evictions, 1)
+
+    // Bulk purge_expired at t=1250 removes "mid" only
+    int purged = tc.purge_expired(1250)
+    assert_eq_int(purged, 1)
+    assert_false(tc.has("mid"))
+    assert_true(tc.has("long"))
+    assert_true(tc.has("perm"))
+    assert_eq_int(tc.len(), 2)
+    assert_eq_int(tc.evictions, 2)
+
+    // Permanent entry survives far-future purge
+    int purged2 = tc.purge_expired(99999999)
+    assert_eq_int(purged2, 1)
+    assert_false(tc.has("long"))
+    assert_true(tc.has("perm"))
+    assert_eq_int(tc.len(), 1)
+
+    // 6. clear() resets state cleanly
+    tc.clear()
+    assert_eq_int(tc.len(), 0)
+    assert_eq_int(tc.keys_mru().length(), 0)
+    assert_eq_int(tc.hits, 0)
+    assert_eq_int(tc.misses, 0)
+    assert_eq_int(tc.evictions, 0)
+    assert_true(tc.hit_rate() == 0.0)
+
+    // 7. Sequential batch hash (< 2048 keys)
+    list<str> small_keys = ["alpha", "beta", "alpha", "gamma"]
+    list<int> small_hashes = cache_batch_hash_keys(small_keys)
+    assert_eq_int(small_hashes.length(), 4)
+    assert_eq_int(small_hashes[0], small_hashes[2])
+    assert_true(small_hashes[0] >= 0)
+    assert_true(small_hashes[1] >= 0)
+
+    // 8. Parallel `wave` + `wave_stream_*` batch hash (2048 keys)
+    list<str> big_keys = []
+    int i = 0
+    while (i < 2048) {
+        big_keys.push("user:" + cast(i % 256, str))
+        i = i + 1
+    }
+    list<int> big_hashes = cache_batch_hash_keys(big_keys)
+    assert_eq_int(big_hashes.length(), 2048)
+    // Verify deterministic cross-tile equality (same key in tile 0 and tile 7)
+    int j = 0
+    while (j < 256) {
+        assert_eq_int(big_hashes[j], big_hashes[j + 1792])
+        assert_true(big_hashes[j] >= 0)
+        j = j + 1
+    }
+}

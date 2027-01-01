@@ -1,0 +1,937 @@
+// Byte-level compiled Thompson NFA (PikeVM-style) regular expression engine.
+// Supports:
+//   Literals, '.' (any non-newline byte), '^' / '$' anchors
+//   Quantifiers: '*', '+', '?'
+//   Character classes: [abc], [^abc], [a-z0-9_] (with escapes inside classes)
+//   Shorthand escapes: \d, \D, \w, \W, \s, \S
+//   Literal escapes: \., \*, \+, \?, \\, \[, \], \(, \), \^, \$, \n, \r, \t, \|, \-
+//   Alternation '|' and non-capturing grouping '(...)'
+//   SNlang-native @pure byte helpers and 4-worker nursery batch matching.
+
+// NFA opcodes
+fn OP_LIT() -> int { return 1 }
+fn OP_ANY() -> int { return 2 }
+fn OP_CLASS() -> int { return 3 }
+fn OP_SHORTHAND() -> int { return 4 }
+fn OP_BOL() -> int { return 5 }
+fn OP_EOL() -> int { return 6 }
+fn OP_SPLIT() -> int { return 7 }
+fn OP_JMP() -> int { return 8 }
+fn OP_MATCH() -> int { return 9 }
+
+// Shorthand codes
+fn SH_DIGIT() -> int { return 1 }
+fn SH_NDIGIT() -> int { return 2 }
+fn SH_WORD() -> int { return 3 }
+fn SH_NWORD() -> int { return 4 }
+fn SH_SPACE() -> int { return 5 }
+fn SH_NSPACE() -> int { return 6 }
+
+blueprint Regex {
+    int start_pc
+    list<int> ops
+    list<int> arg1s
+    list<int> out1s
+    list<int> out2s
+    list<int> cls_neg
+    list<int> cls_start
+    list<int> cls_len
+    list<int> cls_items
+    str pattern
+}
+
+blueprint RegexMatch {
+    bool matched
+    int start
+    int end
+    str text
+}
+
+fn empty_regex() -> Regex {
+    list<int> z1 = []
+    list<int> z2 = []
+    list<int> z3 = []
+    list<int> z4 = []
+    list<int> z5 = []
+    list<int> z6 = []
+    list<int> z7 = []
+    list<int> z8 = []
+    new Regex r(
+        start_pc: 0,
+        ops: z1,
+        arg1s: z2,
+        out1s: z3,
+        out2s: z4,
+        cls_neg: z5,
+        cls_start: z6,
+        cls_len: z7,
+        cls_items: z8,
+        pattern: ""
+    )
+    return r
+}
+
+fn no_match() -> RegexMatch {
+    new RegexMatch m(
+        matched: false,
+        start: -1,
+        end: -1,
+        text: ""
+    )
+    return m
+}
+
+// ---- @pure byte classification helpers ----
+
+@pure
+fn is_digit_byte(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn is_word_byte(int b) -> bool {
+    if (b >= 48 and b <= 57) { return true }
+    if (b >= 65 and b <= 90) { return true }
+    if (b >= 97 and b <= 122) { return true }
+    if (b == 95) { return true }
+    return false
+}
+
+@pure
+fn is_space_byte(int b) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
+}
+
+@pure
+fn match_shorthand(int code, int b) -> bool {
+    if (code == 1) { return is_digit_byte(b) }
+    if (code == 2) { return not is_digit_byte(b) }
+    if (code == 3) { return is_word_byte(b) }
+    if (code == 4) { return not is_word_byte(b) }
+    if (code == 5) { return is_space_byte(b) }
+    if (code == 6) { return not is_space_byte(b) }
+    return false
+}
+
+fn match_char_class_id(int cid, int b, list<int> cls_neg, list<int> cls_start, list<int> cls_len, list<int> cls_items) -> bool {
+    int neg = cls_neg[cid]
+    int st = cls_start[cid]
+    int count = cls_len[cid]
+    bool found = false
+    int i = 0
+    while (i < count) {
+        int lo = cls_items[st + i * 2]
+        int hi = cls_items[st + i * 2 + 1]
+        if (lo < 0) {
+            if (match_shorthand(0 - lo, b)) {
+                found = true
+                stop
+            }
+        } else {
+            if (b >= lo and b <= hi) {
+                found = true
+                stop
+            }
+        }
+        i += 1
+    }
+    if (neg == 1) {
+        return not found
+    }
+    return found
+}
+
+// ---- NFA compiler state ----
+
+blueprint Compiler {
+    ptr pba
+    int plen
+    int pos
+    list<int> ops
+    list<int> arg1s
+    list<int> out1s
+    list<int> out2s
+    list<int> cls_neg
+    list<int> cls_start
+    list<int> cls_len
+    list<int> cls_items
+    bool has_err
+    str err_msg
+}
+
+fn emit_node(Compiler c, int op, int arg1, int o1, int o2) -> int {
+    int idx = c.ops.length()
+    c.ops.push(op)
+    c.arg1s.push(arg1)
+    c.out1s.push(o1)
+    c.out2s.push(o2)
+    return idx
+}
+
+fn fail_compile(Compiler c, str msg) {
+    if (not c.has_err) {
+        c.has_err = true
+        c.err_msg = msg
+    }
+}
+
+fn shorthand_for_escape(int eb) -> int {
+    if (eb == 100) { return 1 } // 'd'
+    if (eb == 68) { return 2 }  // 'D'
+    if (eb == 119) { return 3 } // 'w'
+    if (eb == 87) { return 4 }  // 'W'
+    if (eb == 115) { return 5 } // 's'
+    if (eb == 83) { return 6 }  // 'S'
+    return 0
+}
+
+fn escaped_byte_value(int eb) -> int {
+    if (eb == 110) { return 10 } // \n
+    if (eb == 114) { return 13 } // \r
+    if (eb == 116) { return 9 }  // \t
+    return eb
+}
+
+// Parse a character class starting right after '['.
+// Returns class_id (or -1 on error).
+fn parse_char_class(Compiler c) -> int {
+    int neg = 0
+    if (c.pos < c.plen and bytearray_get(c.pba, c.pos) == 94) { // '^'
+        neg = 1
+        c.pos += 1
+    }
+    int st = c.cls_items.length()
+    int count = 0
+    bool first = true
+    bool closed_ok = false
+    while (c.pos < c.plen) {
+        int b = bytearray_get(c.pba, c.pos)
+        if (b == 93 and not first) { // ']'
+            c.pos += 1
+            closed_ok = true
+            stop
+        }
+        first = false
+        if (b == 92) { // '\'
+            c.pos += 1
+            if (c.pos >= c.plen) {
+                fail_compile(c, "compile_regex: trailing backslash in character class")
+                return -1
+            }
+            int eb = bytearray_get(c.pba, c.pos)
+            c.pos += 1
+            int sh = shorthand_for_escape(eb)
+            if (sh > 0) {
+                c.cls_items.push(0 - sh)
+                c.cls_items.push(0)
+                count += 1
+                skip
+            }
+            int lv = escaped_byte_value(eb)
+            // Check for range like \n-\r
+            if (c.pos + 1 < c.plen and bytearray_get(c.pba, c.pos) == 45 and bytearray_get(c.pba, c.pos + 1) != 93) {
+                c.pos += 1 // consume '-'
+                int hb = bytearray_get(c.pba, c.pos)
+                c.pos += 1
+                int hv = hb
+                if (hb == 92) {
+                    if (c.pos >= c.plen) {
+                        fail_compile(c, "compile_regex: trailing backslash in character class range")
+                        return -1
+                    }
+                    hv = escaped_byte_value(bytearray_get(c.pba, c.pos))
+                    c.pos += 1
+                }
+                c.cls_items.push(lv)
+                c.cls_items.push(hv)
+                count += 1
+            } else {
+                c.cls_items.push(lv)
+                c.cls_items.push(lv)
+                count += 1
+            }
+        } else {
+            c.pos += 1
+            // Check for range a-z (only if '-' is followed by something other than ']')
+            if (c.pos + 1 < c.plen and bytearray_get(c.pba, c.pos) == 45 and bytearray_get(c.pba, c.pos + 1) != 93) {
+                c.pos += 1 // consume '-'
+                int hb = bytearray_get(c.pba, c.pos)
+                c.pos += 1
+                int hv = hb
+                if (hb == 92) {
+                    if (c.pos >= c.plen) {
+                        fail_compile(c, "compile_regex: trailing backslash in character class range")
+                        return -1
+                    }
+                    hv = escaped_byte_value(bytearray_get(c.pba, c.pos))
+                    c.pos += 1
+                }
+                c.cls_items.push(b)
+                c.cls_items.push(hv)
+                count += 1
+            } else {
+                c.cls_items.push(b)
+                c.cls_items.push(b)
+                count += 1
+            }
+        }
+    }
+    if (not closed_ok) {
+        fail_compile(c, "compile_regex: unclosed character class '['")
+        return -1
+    }
+    int cid = c.cls_neg.length()
+    c.cls_neg.push(neg)
+    c.cls_start.push(st)
+    c.cls_len.push(count)
+    return cid
+}
+
+// Parse an atom, returning (frag_start, frag_end).
+// Every fragment has a single entry start and a single exit end with out1s[end] == -1.
+fn parse_atom(Compiler c) -> (int, int) {
+    if (c.pos >= c.plen) {
+        int e = emit_node(c, 8, 0, -1, -1)
+        return (e, e)
+    }
+    int b = bytearray_get(c.pba, c.pos)
+    if (b == 40) { // '('
+        c.pos += 1
+        int gs = 0
+        int ge = 0
+        gs, ge = parse_alt(c)
+        if (c.has_err) { return (0, 0) }
+        if (c.pos >= c.plen or bytearray_get(c.pba, c.pos) != 41) {
+            fail_compile(c, "compile_regex: unclosed group '('")
+            return (0, 0)
+        }
+        c.pos += 1
+        return (gs, ge)
+    }
+    if (b == 91) { // '['
+        c.pos += 1
+        int cid = parse_char_class(c)
+        if (c.has_err) { return (0, 0) }
+        int s = emit_node(c, 3, cid, -1, -1)
+        return (s, s)
+    }
+    if (b == 92) { // '\'
+        c.pos += 1
+        if (c.pos >= c.plen) {
+            fail_compile(c, "compile_regex: trailing backslash")
+            return (0, 0)
+        }
+        int eb = bytearray_get(c.pba, c.pos)
+        c.pos += 1
+        int sh = shorthand_for_escape(eb)
+        if (sh > 0) {
+            int s = emit_node(c, 4, sh, -1, -1)
+            return (s, s)
+        }
+        int lv = escaped_byte_value(eb)
+        int s = emit_node(c, 1, lv, -1, -1)
+        return (s, s)
+    }
+    if (b == 46) { // '.'
+        c.pos += 1
+        int s = emit_node(c, 2, 0, -1, -1)
+        return (s, s)
+    }
+    if (b == 94) { // '^'
+        c.pos += 1
+        int s = emit_node(c, 5, 0, -1, -1)
+        return (s, s)
+    }
+    if (b == 36) { // '$'
+        c.pos += 1
+        int s = emit_node(c, 6, 0, -1, -1)
+        return (s, s)
+    }
+    if (b == 42 or b == 43 or b == 63) { // '*', '+', '?'
+        fail_compile(c, "compile_regex: nothing to repeat")
+        return (0, 0)
+    }
+    c.pos += 1
+    int s = emit_node(c, 1, b, -1, -1)
+    return (s, s)
+}
+
+fn parse_repeat(Compiler c) -> (int, int) {
+    int a_s = 0
+    int a_e = 0
+    a_s, a_e = parse_atom(c)
+    if (c.has_err) { return (0, 0) }
+    if (c.pos < c.plen) {
+        int q = bytearray_get(c.pba, c.pos)
+        if (q == 42) { // '*'
+            c.pos += 1
+            int e = emit_node(c, 8, 0, -1, -1)
+            int s = emit_node(c, 7, 0, a_s, e)
+            c.out1s[a_e] = s
+            return (s, e)
+        }
+        if (q == 43) { // '+'
+            c.pos += 1
+            int e = emit_node(c, 8, 0, -1, -1)
+            int s = emit_node(c, 7, 0, a_s, e)
+            c.out1s[a_e] = s
+            return (a_s, e)
+        }
+        if (q == 63) { // '?'
+            c.pos += 1
+            int e = emit_node(c, 8, 0, -1, -1)
+            int s = emit_node(c, 7, 0, a_s, e)
+            c.out1s[a_e] = e
+            return (s, e)
+        }
+    }
+    return (a_s, a_e)
+}
+
+fn parse_concat(Compiler c) -> (int, int) {
+    bool has_any = false
+    int cur_s = 0
+    int cur_e = 0
+    while (c.pos < c.plen) {
+        int b = bytearray_get(c.pba, c.pos)
+        if (b == 124 or b == 41) { // '|' or ')'
+            stop
+        }
+        int fs = 0
+        int fe = 0
+        fs, fe = parse_repeat(c)
+        if (c.has_err) { return (0, 0) }
+        if (not has_any) {
+            cur_s = fs
+            cur_e = fe
+            has_any = true
+        } else {
+            c.out1s[cur_e] = fs
+            cur_e = fe
+        }
+    }
+    if (not has_any) {
+        int e = emit_node(c, 8, 0, -1, -1)
+        return (e, e)
+    }
+    return (cur_s, cur_e)
+}
+
+fn parse_alt(Compiler c) -> (int, int) {
+    int ls = 0
+    int le = 0
+    ls, le = parse_concat(c)
+    if (c.has_err) { return (0, 0) }
+    while (c.pos < c.plen and bytearray_get(c.pba, c.pos) == 124) { // '|'
+        c.pos += 1
+        int rs = 0
+        int re_end = 0
+        rs, re_end = parse_concat(c)
+        if (c.has_err) { return (0, 0) }
+        int e = emit_node(c, 8, 0, -1, -1)
+        int s = emit_node(c, 7, 0, ls, rs)
+        c.out1s[le] = e
+        c.out1s[re_end] = e
+        ls = s
+        le = e
+    }
+    return (ls, le)
+}
+
+// Compile a regular expression pattern into a reusable Regex blueprint.
+fn compile_regex(str pattern) -> (Regex, error) {
+    int plen = pattern.length()
+    ptr pba = bytearray_new(plen)
+    bytearray_append_str(pba, pattern)
+    list<int> o1 = []
+    list<int> o2 = []
+    list<int> o3 = []
+    list<int> o4 = []
+    list<int> c1 = []
+    list<int> c2 = []
+    list<int> c3 = []
+    list<int> c4 = []
+    new Compiler c(
+        pba: pba,
+        plen: plen,
+        pos: 0,
+        ops: o1,
+        arg1s: o2,
+        out1s: o3,
+        out2s: o4,
+        cls_neg: c1,
+        cls_start: c2,
+        cls_len: c3,
+        cls_items: c4,
+        has_err: false,
+        err_msg: ""
+    )
+    int rs = 0
+    int re_end = 0
+    rs, re_end = parse_alt(c)
+    if (c.has_err) {
+        return (empty_regex(), error(c.err_msg))
+    }
+    if (c.pos < c.plen) {
+        if (bytearray_get(c.pba, c.pos) == 41) {
+            return (empty_regex(), error("compile_regex: unmatched ')'"))
+        }
+        return (empty_regex(), error("compile_regex: unexpected trailing characters"))
+    }
+    int m = emit_node(c, 9, 0, -1, -1)
+    c.out1s[re_end] = m
+    new Regex compiled(
+        start_pc: rs,
+        ops: c.ops,
+        arg1s: c.arg1s,
+        out1s: c.out1s,
+        out2s: c.out2s,
+        cls_neg: c.cls_neg,
+        cls_start: c.cls_start,
+        cls_len: c.cls_len,
+        cls_items: c.cls_items,
+        pattern: pattern
+    )
+    return (compiled, none)
+}
+
+// ---- Thompson NFA Simulator ----
+
+fn add_nfa_state(
+    int pc,
+    int pos,
+    int tlen,
+    int gen,
+    list<int> states,
+    list<int> visited,
+    list<int> ops,
+    list<int> out1s,
+    list<int> out2s
+) -> bool {
+    bool matched_here = false
+    list<int> stack = []
+    stack.push(pc)
+    while (stack.length() > 0) {
+        int last = stack.length() - 1
+        int cur = stack[last]
+        stack.pop()
+        if (cur < 0) { skip }
+        if (visited[cur] == gen) { skip }
+        visited[cur] = gen
+        int op = ops[cur]
+        if (op == 8) { // OP_JMP
+            stack.push(out1s[cur])
+        } else if (op == 7) { // OP_SPLIT
+            stack.push(out2s[cur])
+            stack.push(out1s[cur])
+        } else if (op == 5) { // OP_BOL
+            if (pos == 0) {
+                stack.push(out1s[cur])
+            }
+        } else if (op == 6) { // OP_EOL
+            if (pos == tlen) {
+                stack.push(out1s[cur])
+            }
+        } else if (op == 9) { // OP_MATCH
+            matched_here = true
+        } else {
+            states.push(cur)
+        }
+    }
+    return matched_here
+}
+
+// Run greedy NFA starting at exact position `start_pos`.
+// Returns end offset >= start_pos if matched, or -1 if no match.
+// If `stop_on_first` is true, returns as soon as any match is found.
+fn nfa_run_from(
+    int start_pos,
+    ptr tba,
+    int tlen,
+    bool stop_on_first,
+    int start_pc,
+    list<int> ops,
+    list<int> arg1s,
+    list<int> out1s,
+    list<int> out2s,
+    list<int> cls_neg,
+    list<int> cls_start,
+    list<int> cls_len,
+    list<int> cls_items
+) -> int {
+    int nstates = ops.length()
+    list<int> visited = []
+    int vi = 0
+    while (vi < nstates) {
+        visited.push(0)
+        vi += 1
+    }
+    list<int> curr = []
+    list<int> nxt = []
+    int gen = 1
+    int best_end = -1
+    if (add_nfa_state(start_pc, start_pos, tlen, gen, curr, visited, ops, out1s, out2s)) {
+        best_end = start_pos
+        if (stop_on_first) {
+            return best_end
+        }
+    }
+    int pos = start_pos
+    while (pos < tlen and curr.length() > 0) {
+        int b = bytearray_get(tba, pos)
+        gen += 1
+        int ci = 0
+        int cl = curr.length()
+        while (ci < cl) {
+            int pc = curr[ci]
+            int op = ops[pc]
+            bool ok = false
+            if (op == 1) { // OP_LIT
+                ok = (b == arg1s[pc])
+            } else if (op == 2) { // OP_ANY
+                ok = (b != 10)
+            } else if (op == 3) { // OP_CLASS
+                ok = match_char_class_id(arg1s[pc], b, cls_neg, cls_start, cls_len, cls_items)
+            } else if (op == 4) { // OP_SHORTHAND
+                ok = match_shorthand(arg1s[pc], b)
+            }
+            if (ok) {
+                if (add_nfa_state(out1s[pc], pos + 1, tlen, gen, nxt, visited, ops, out1s, out2s)) {
+                    best_end = pos + 1
+                    if (stop_on_first) {
+                        return best_end
+                    }
+                }
+            }
+            ci += 1
+        }
+        // Swap curr and nxt without allocating new lists
+        list<int> tmp = curr
+        curr = nxt
+        nxt = tmp
+        while (nxt.length() > 0) {
+            nxt.pop()
+        }
+        pos += 1
+    }
+    return best_end
+}
+
+fn nfa_is_match_raw(
+    str text,
+    int start_pc,
+    list<int> ops,
+    list<int> arg1s,
+    list<int> out1s,
+    list<int> out2s,
+    list<int> cls_neg,
+    list<int> cls_start,
+    list<int> cls_len,
+    list<int> cls_items
+) -> bool {
+    int tlen = text.length()
+    ptr tba = bytearray_new(tlen)
+    bytearray_append_str(tba, text)
+    int s = 0
+    while (s <= tlen) {
+        int res = nfa_run_from(s, tba, tlen, true, start_pc, ops, arg1s, out1s, out2s, cls_neg, cls_start, cls_len, cls_items)
+        if (res >= 0) {
+            return true
+        }
+        s += 1
+    }
+    return false
+}
+
+// ---- Public APIs ----
+
+fn regex_is_match(Regex re, str text) -> bool {
+    return nfa_is_match_raw(
+        text,
+        re.start_pc,
+        re.ops,
+        re.arg1s,
+        re.out1s,
+        re.out2s,
+        re.cls_neg,
+        re.cls_start,
+        re.cls_len,
+        re.cls_items
+    )
+}
+
+fn regex_match_str(str pattern, str text) -> (bool, error) {
+    Regex r = empty_regex()
+    error err = none
+    r, err = compile_regex(pattern)
+    if (err != none) {
+        return (false, err)
+    }
+    return (regex_is_match(r, text), none)
+}
+
+fn regex_find_from(Regex re, ptr tba, int tlen, str text, int from_pos) -> RegexMatch {
+    int s = from_pos
+    while (s <= tlen) {
+        int end_pos = nfa_run_from(
+            s,
+            tba,
+            tlen,
+            false,
+            re.start_pc,
+            re.ops,
+            re.arg1s,
+            re.out1s,
+            re.out2s,
+            re.cls_neg,
+            re.cls_start,
+            re.cls_len,
+            re.cls_items
+        )
+        if (end_pos >= 0) {
+            new RegexMatch m(
+                matched: true,
+                start: s,
+                end: end_pos,
+                text: text.slice(s, end_pos)
+            )
+            return m
+        }
+        s += 1
+    }
+    return no_match()
+}
+
+fn regex_find(Regex re, str text) -> RegexMatch {
+    int tlen = text.length()
+    ptr tba = bytearray_new(tlen)
+    bytearray_append_str(tba, text)
+    return regex_find_from(re, tba, tlen, text, 0)
+}
+
+fn regex_find_all(Regex re, str text) -> list<RegexMatch> {
+    list<RegexMatch> results = []
+    int tlen = text.length()
+    ptr tba = bytearray_new(tlen)
+    bytearray_append_str(tba, text)
+    int pos = 0
+    while (pos <= tlen) {
+        RegexMatch m = regex_find_from(re, tba, tlen, text, pos)
+        if (not m.matched) {
+            stop
+        }
+        results.push(m)
+        if (m.end > m.start) {
+            pos = m.end
+        } else {
+            pos = m.start + 1
+        }
+    }
+    return results
+}
+
+fn regex_replace_all(Regex re, str text, str replacement) -> str {
+    int tlen = text.length()
+    ptr tba = bytearray_new(tlen)
+    bytearray_append_str(tba, text)
+    ptr sb = sb_new(tlen)
+    int copy_pos = 0
+    int search_pos = 0
+    while (search_pos <= tlen) {
+        RegexMatch m = regex_find_from(re, tba, tlen, text, search_pos)
+        if (not m.matched) {
+            stop
+        }
+        int k = copy_pos
+        while (k < m.start) {
+            sb_append_byte(sb, bytearray_get(tba, k))
+            k += 1
+        }
+        sb_append(sb, replacement)
+        copy_pos = m.end
+        if (m.end > m.start) {
+            search_pos = m.end
+        } else {
+            if (m.start < tlen) {
+                sb_append_byte(sb, bytearray_get(tba, m.start))
+                copy_pos = m.start + 1
+            }
+            search_pos = m.start + 1
+        }
+    }
+    while (copy_pos < tlen) {
+        sb_append_byte(sb, bytearray_get(tba, copy_pos))
+        copy_pos += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn regex_split(Regex re, str text) -> list<str> {
+    list<str> parts = []
+    int tlen = text.length()
+    ptr tba = bytearray_new(tlen)
+    bytearray_append_str(tba, text)
+    int prev = 0
+    int search_pos = 0
+    while (search_pos <= tlen) {
+        RegexMatch m = regex_find_from(re, tba, tlen, text, search_pos)
+        if (not m.matched) {
+            stop
+        }
+        parts.push(text.slice(prev, m.start))
+        prev = m.end
+        if (m.end > m.start) {
+            search_pos = m.end
+        } else {
+            search_pos = m.start + 1
+        }
+    }
+    parts.push(text.slice(prev, tlen))
+    return parts
+}
+
+// ---- Parallel Batch APIs (4-worker nursery, lock-free immutable NFA tables) ----
+
+fn regex_match_batch(Regex re, list<str> inputs) -> list<bool> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    // Extract immutable NFA tables before spawn to satisfy [E0603] and stay lock-free.
+    int start_pc = re.start_pc
+    list<int> ops = re.ops
+    list<int> arg1s = re.arg1s
+    list<int> out1s = re.out1s
+    list<int> out2s = re.out2s
+    list<int> cls_neg = re.cls_neg
+    list<int> cls_start = re.cls_start
+    list<int> cls_len = re.cls_len
+    list<int> cls_items = re.cls_items
+
+    if (n < 8) {
+        list<bool> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(nfa_is_match_raw(inputs[i], start_pc, ops, arg1s, out1s, out2s, cls_neg, cls_start, cls_len, cls_items))
+            i += 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<bool>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi += 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<bool> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(nfa_is_match_raw(inputs[i], start_pc, ops, arg1s, out1s, out2s, cls_neg, cls_start, cls_len, cls_items))
+                    i += 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w += 1
+        }
+    }
+
+    list<bool> out = []
+    int b = 0
+    while (b < workers) {
+        list<bool> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j += 1
+        }
+        b += 1
+    }
+    return out
+}
+
+fn regex_filter_batch(Regex re, list<str> inputs) -> list<str> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    // Extract immutable NFA tables before spawn to satisfy [E0603] and stay lock-free.
+    int start_pc = re.start_pc
+    list<int> ops = re.ops
+    list<int> arg1s = re.arg1s
+    list<int> out1s = re.out1s
+    list<int> out2s = re.out2s
+    list<int> cls_neg = re.cls_neg
+    list<int> cls_start = re.cls_start
+    list<int> cls_len = re.cls_len
+    list<int> cls_items = re.cls_items
+
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            str item = inputs[i]
+            if (nfa_is_match_raw(item, start_pc, ops, arg1s, out1s, out2s, cls_neg, cls_start, cls_len, cls_items)) {
+                seq.push(item)
+            }
+            i += 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi += 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    str item = inputs[i]
+                    if (nfa_is_match_raw(item, start_pc, ops, arg1s, out1s, out2s, cls_neg, cls_start, cls_len, cls_items)) {
+                        local.push(item)
+                    }
+                    i += 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w += 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j += 1
+        }
+        b += 1
+    }
+    return out
+}

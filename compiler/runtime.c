@@ -658,36 +658,240 @@ static void gc_unlock(void) { pthread_mutex_unlock(&g_gc_mu); }
 static GcStackRange g_gc_threads[GC_MAX_THREADS];
 static int64_t g_gc_nthreads;
 
-static int gc_index_of(const void *p) {
-    /* Linear scan: the heap is small enough that this beats a hash table
-       for the object counts SNlang programs actually reach. */
-    for (int64_t i = 0; i < g_gc_count; i++) {
-        if (g_gc_objs[i].p == p) return (int)i;
+/* O(1) open-addressed pointer hash table (ptr -> index in g_gc_objs[])
+ * and per-thread allocation tracking batch buffer to eliminate global
+ * g_gc_mu contention across nursery/spawn workers. */
+typedef struct GcHtSlot {
+    void *p;
+    int64_t idx;
+} GcHtSlot;
+
+#define GC_HT_TOMB ((void *)(uintptr_t)1)
+static GcHtSlot *g_gc_ht = NULL;
+static int64_t g_gc_ht_cap = 0;
+static int64_t g_gc_ht_used = 0;
+
+static inline uint64_t gc_ptr_hash(const void *p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x >>= 4;
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x;
+}
+
+static void gc_ht_rebuild(int64_t new_cap) {
+    if (new_cap < 2048) new_cap = 2048;
+    GcHtSlot *nt = (GcHtSlot *)calloc((size_t)new_cap, sizeof(GcHtSlot));
+    if (!nt) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
     }
-    return -1;
+    uint64_t mask = (uint64_t)(new_cap - 1);
+    for (int64_t i = 0; i < g_gc_count; i++) {
+        void *p = g_gc_objs[i].p;
+        uint64_t h = gc_ptr_hash(p) & mask;
+        while (nt[h].p != NULL) {
+            h = (h + 1) & mask;
+        }
+        nt[h].p = p;
+        nt[h].idx = i;
+    }
+    free(g_gc_ht);
+    g_gc_ht = nt;
+    g_gc_ht_cap = new_cap;
+    g_gc_ht_used = g_gc_count;
+}
+
+static void gc_ht_ensure_cap(int64_t extra) {
+    if (g_gc_ht_cap == 0 || (g_gc_ht_used + extra) * 10 >= g_gc_ht_cap * 6) {
+        int64_t ncap = g_gc_ht_cap ? g_gc_ht_cap : 2048;
+        int64_t need = g_gc_count + extra;
+        while (ncap < 2048 || need * 10 >= ncap * 5) {
+            ncap *= 2;
+        }
+        gc_ht_rebuild(ncap);
+    }
+}
+
+static inline void gc_ht_insert(void *p, int64_t idx) {
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    int64_t first_tomb = -1;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) {
+            if (first_tomb >= 0) {
+                g_gc_ht[first_tomb].p = p;
+                g_gc_ht[first_tomb].idx = idx;
+            } else {
+                g_gc_ht[h].p = p;
+                g_gc_ht[h].idx = idx;
+                g_gc_ht_used++;
+            }
+            return;
+        }
+        if (cur == p) {
+            g_gc_ht[h].idx = idx;
+            return;
+        }
+        if (cur == GC_HT_TOMB && first_tomb < 0) {
+            first_tomb = (int64_t)h;
+        }
+        h = (h + 1) & mask;
+    }
+}
+
+static inline void gc_ht_remove(const void *p) {
+    if (g_gc_ht_cap == 0) return;
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) return;
+        if (cur == p) {
+            g_gc_ht[h].p = GC_HT_TOMB;
+            g_gc_ht[h].idx = -1;
+            return;
+        }
+        h = (h + 1) & mask;
+    }
+}
+
+static inline void gc_ht_update(const void *p, int64_t new_idx) {
+    if (g_gc_ht_cap == 0) return;
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) return;
+        if (cur == p) {
+            g_gc_ht[h].idx = new_idx;
+            return;
+        }
+        h = (h + 1) & mask;
+    }
+}
+
+static inline int gc_index_of(const void *p) {
+    if (!p || p == GC_HT_TOMB || g_gc_ht_cap == 0) return -1;
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) return -1;
+        if (cur == p) return (int)g_gc_ht[h].idx;
+        h = (h + 1) & mask;
+    }
+}
+
+/* Thread-local pending-track buffer: absorbs short-lived temporaries
+ * completely lock-free and batches surviving allocations 128 at a time. */
+#define GC_TL_CAP 128
+typedef struct GcTlEntry {
+    void *p;
+    int64_t size;
+} GcTlEntry;
+
+typedef struct GcTlBuf {
+    GcTlEntry entries[GC_TL_CAP];
+    int64_t count;
+} GcTlBuf;
+
+static SN_TLS GcTlBuf t_gc_buf;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static void gc_tl_flush_locked(void) {
+    int64_t n = t_gc_buf.count;
+    if (n <= 0) return;
+    if (g_gc_count + n > g_gc_cap) {
+        int64_t ncap = g_gc_cap ? g_gc_cap * 2 : 1024;
+        while (ncap < g_gc_count + n) ncap *= 2;
+        g_gc_objs = (GcObj *)realloc(g_gc_objs, (size_t)ncap * sizeof(GcObj));
+        g_gc_cap = ncap;
+    }
+    gc_ht_ensure_cap(n);
+    for (int64_t i = 0; i < n; i++) {
+        void *p = t_gc_buf.entries[i].p;
+        int64_t idx = g_gc_count++;
+        g_gc_objs[idx].p = p;
+        g_gc_objs[idx].size = t_gc_buf.entries[i].size;
+        g_gc_objs[idx].marked = 0;
+        gc_ht_insert(p, idx);
+    }
+    t_gc_buf.count = 0;
+}
+
+static inline void gc_tl_flush(void) {
+    if (t_gc_buf.count > 0) {
+        gc_lock();
+        gc_tl_flush_locked();
+        gc_unlock();
+    }
+}
+
+static inline int64_t gc_alloc_since_inc(void) {
+#ifdef _WIN32
+    return (int64_t)InterlockedIncrement64((volatile LONG64 *)&g_gc_alloc_since);
+#else
+    return __atomic_add_fetch(&g_gc_alloc_since, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline int64_t gc_alloc_since_load(void) {
+#ifdef _WIN32
+    return (int64_t)InterlockedCompareExchange64((volatile LONG64 *)&g_gc_alloc_since, 0, 0);
+#else
+    return __atomic_load_n(&g_gc_alloc_since, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline void gc_alloc_since_reset(void) {
+#ifdef _WIN32
+    InterlockedExchange64((volatile LONG64 *)&g_gc_alloc_since, 0);
+#else
+    __atomic_store_n(&g_gc_alloc_since, 0, __ATOMIC_RELAXED);
+#endif
 }
 
 static void gc_track(void *p, int64_t size) {
     if (!p) return;
-    gc_lock();
-    if (g_gc_count == g_gc_cap) {
-        int64_t ncap = g_gc_cap ? g_gc_cap * 2 : 1024;
-        g_gc_objs = (GcObj *)realloc(g_gc_objs, (size_t)ncap * sizeof(GcObj));
-        g_gc_cap = ncap;
+    if (t_gc_buf.count >= GC_TL_CAP) {
+        gc_tl_flush();
     }
-    g_gc_objs[g_gc_count].p = p;
-    g_gc_objs[g_gc_count].size = size;
-    g_gc_objs[g_gc_count].marked = 0;
-    g_gc_count++;
-    gc_unlock();
+    int64_t c = t_gc_buf.count++;
+    t_gc_buf.entries[c].p = p;
+    t_gc_buf.entries[c].size = size;
 }
 
 static void gc_untrack(void *p) {
+    if (!p) return;
+    /* Fast path: LIFO scan of this thread's unflushed tracking buffer (lock-free). */
+    for (int64_t k = t_gc_buf.count - 1; k >= 0; k--) {
+        if (t_gc_buf.entries[k].p == p) {
+            int64_t last = --t_gc_buf.count;
+            if (k < last) {
+                t_gc_buf.entries[k] = t_gc_buf.entries[last];
+            }
+            return;
+        }
+    }
     gc_lock();
     int i = gc_index_of(p);
     if (i >= 0) {
-        g_gc_objs[i] = g_gc_objs[g_gc_count - 1];
-        g_gc_count--;
+        gc_ht_remove(p);
+        int64_t last = g_gc_count - 1;
+        if (i < last) {
+            g_gc_objs[i] = g_gc_objs[last];
+            gc_ht_update(g_gc_objs[i].p, i);
+        }
+        g_gc_count = last;
     }
     gc_unlock();
 }
@@ -701,7 +905,7 @@ void sn_gc_collect(void);
    sn_gc_poll() instead (loop back edges, scheduler idle, reactor idle). */
 static void gc_alloc(void *p, int64_t size) {
     gc_track(p, size);
-    g_gc_alloc_since++;
+    gc_alloc_since_inc();
 }
 
 /* Exact stack bounds for the calling thread, or 0 if unavailable. */
@@ -1018,7 +1222,12 @@ static void gc_mark_dstack(void);
 /* Runs a full collection. Safe only when g_active_threads == 1. */
 void sn_gc_collect(void) {
     gc_lock();
-    if (g_gc_running || g_active_threads > 1 || g_gc_count == 0) {
+    if (g_gc_running || g_active_threads > 1) {
+        gc_unlock();
+        return;
+    }
+    gc_tl_flush_locked();
+    if (g_gc_count == 0) {
         gc_unlock();
         return;
     }
@@ -1027,8 +1236,12 @@ void sn_gc_collect(void) {
     /* Roots for this thread: everything from the current stack pointer up to
        the thread's registered stack top. Locals of every live frame are
        inside that range. */
+#if defined(__GNUC__) || defined(__clang__)
+    void *sp = __builtin_frame_address(0);
+#else
     volatile char anchor = 0;
     void *sp = (void *)&anchor;
+#endif
     void *me = sn_thread_self();
     void *top = NULL;
     for (int64_t t = 0; t < g_gc_nthreads; t++) {
@@ -1069,6 +1282,16 @@ void sn_gc_collect(void) {
         }
     }
     g_gc_count = w;
+    if (g_gc_ht_cap > 0) {
+        if (w == 0) {
+            memset(g_gc_ht, 0, (size_t)g_gc_ht_cap * sizeof(GcHtSlot));
+            g_gc_ht_used = 0;
+        } else {
+            int64_t ncap = 2048;
+            while (w * 10 >= ncap * 5) ncap *= 2;
+            gc_ht_rebuild(ncap);
+        }
+    }
 
     g_gc_running = 0;
     gc_unlock();
@@ -1096,9 +1319,14 @@ void sn_gc_collect_roots(void) {
         gc_unlock();
         return;
     }
+    gc_tl_flush_locked();
     g_gc_running = 1;
+#if defined(__GNUC__) || defined(__clang__)
+    void *sp = __builtin_frame_address(0);
+#else
     volatile char anchor = 0;
     void *sp = (void *)&anchor;
+#endif
     void *me = sn_thread_self();
     void *top = NULL;
     for (int64_t t = 0; t < g_gc_nthreads; t++) {
@@ -1131,6 +1359,16 @@ void sn_gc_collect_roots(void) {
         }
     }
     g_gc_count = w;
+    if (g_gc_ht_cap > 0) {
+        if (w == 0) {
+            memset(g_gc_ht, 0, (size_t)g_gc_ht_cap * sizeof(GcHtSlot));
+            g_gc_ht_used = 0;
+        } else {
+            int64_t ncap = 2048;
+            while (w * 10 >= ncap * 5) ncap *= 2;
+            gc_ht_rebuild(ncap);
+        }
+    }
     g_gc_running = 0;
     gc_unlock();
 }
@@ -1138,14 +1376,20 @@ void sn_gc_collect_roots(void) {
 /* Called from a safe point: no object is half-built, and every live value is
    either in a stack slot or reachable from a root. */
 void sn_gc_poll(void) {
-    if (g_gc_alloc_since >= g_gc_threshold) {
-        g_gc_alloc_since = 0;
+    if (gc_alloc_since_load() >= g_gc_threshold) {
+        gc_alloc_since_reset();
         sn_gc_collect();
     }
 }
 
 /* Diagnostics for tests and the debugger. */
-int64_t sn_gc_object_count(void) { return g_gc_count; }
+int64_t sn_gc_object_count(void) {
+    gc_lock();
+    gc_tl_flush_locked();
+    int64_t n = g_gc_count;
+    gc_unlock();
+    return n;
+}
 void sn_gc_set_threshold(int64_t n) { g_gc_threshold = n > 0 ? n : 4096; }
 void sn_gc_enter(void) {
     gc_lock();
@@ -1154,6 +1398,7 @@ void sn_gc_enter(void) {
 }
 void sn_gc_leave(void) {
     gc_lock();
+    gc_tl_flush_locked();
     g_active_threads--;
     void *owner = sn_thread_self();
     for (int64_t i = 0; i < g_gc_nthreads; i++) {
@@ -1608,10 +1853,14 @@ int64_t sn_enum_eq(void *a, void *b) {
     int64_t *sa = (int64_t *)a;
     int64_t *sb = (int64_t *)b;
     if (sa[2] != sb[2]) return 0;
+    gc_lock();
+    gc_tl_flush_locked();
     int idx_a = gc_index_of(a);
     int idx_b = gc_index_of(b);
-    if (idx_a < 0 || idx_b < 0) return 0;
-    if (g_gc_objs[idx_a].size != g_gc_objs[idx_b].size) return 0;
+    if (idx_a < 0 || idx_b < 0 || g_gc_objs[idx_a].size != g_gc_objs[idx_b].size) {
+        gc_unlock();
+        return 0;
+    }
     int64_t nslots = g_gc_objs[idx_a].size / 8;
     for (int64_t i = 3; i < nslots; i++) {
         if (sa[i] != sb[i]) {
@@ -1624,9 +1873,11 @@ int64_t sn_enum_eq(void *a, void *b) {
                     if (sn_str_eq((void *)ha, (void *)hb)) continue;
                 }
             }
+            gc_unlock();
             return 0;
         }
     }
+    gc_unlock();
     return 1;
 }
 
@@ -1785,8 +2036,20 @@ void sn_printn_none(void) { printf("none"); }
    list remain valid across arbitrary .push() calls (Goose / SN-Strata invariant). */
 #define SN_LIST_SLAB_BYTES (256ULL * 1024ULL * 1024ULL)
 static uint8_t *g_list_slab_base = NULL;
-static uint8_t *g_list_slab_top = NULL;
 static uint8_t *g_list_slab_limit = NULL;
+#ifndef _WIN32
+static pthread_once_t g_list_slab_once = PTHREAD_ONCE_INIT;
+static size_t g_list_slab_off = 0;
+
+static void list_slab_init(void) {
+    uint8_t *mem = (uint8_t *)mmap(NULL, (size_t)SN_LIST_SLAB_BYTES,
+                                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem != MAP_FAILED) {
+        g_list_slab_limit = mem + SN_LIST_SLAB_BYTES;
+        __atomic_store_n(&g_list_slab_base, mem, __ATOMIC_RELEASE);
+    }
+}
+#endif
 
 static int64_t *list_alloc_backing(size_t initial_cap) {
     /* Each list gets a 512 KB virtual-address window (65,536 elements) from the
@@ -1796,28 +2059,31 @@ static int64_t *list_alloc_backing(size_t initial_cap) {
     size_t window_elems = 65536;
     size_t window_bytes = window_elems * sizeof(int64_t);
 #ifndef _WIN32
-    if (!g_list_slab_base) {
-        uint8_t *mem = (uint8_t *)mmap(NULL, (size_t)SN_LIST_SLAB_BYTES,
-                                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (mem != MAP_FAILED) {
-            g_list_slab_base = mem;
-            g_list_slab_top = mem;
-            g_list_slab_limit = mem + SN_LIST_SLAB_BYTES;
+    pthread_once(&g_list_slab_once, list_slab_init);
+    uint8_t *base = __atomic_load_n(&g_list_slab_base, __ATOMIC_ACQUIRE);
+    if (base) {
+        size_t off = __atomic_load_n(&g_list_slab_off, __ATOMIC_RELAXED);
+        if (off + window_bytes <= (size_t)SN_LIST_SLAB_BYTES) {
+            off = __atomic_fetch_add(&g_list_slab_off, window_bytes, __ATOMIC_RELAXED);
+            if (off + window_bytes <= (size_t)SN_LIST_SLAB_BYTES) {
+                return (int64_t *)(base + off);
+            }
         }
-    }
-    if (g_list_slab_top && g_list_slab_top + window_bytes <= g_list_slab_limit) {
-        int64_t *p = (int64_t *)g_list_slab_top;
-        g_list_slab_top += window_bytes;
-        return p;
     }
 #endif
     return (int64_t *)xmalloc(sizeof(int64_t) * initial_cap);
 }
 
 static int list_is_slab_backed(List *l) {
-    if (!g_list_slab_base || !l || !l->items) return 0;
+    if (!l || !l->items) return 0;
+#ifndef _WIN32
+    uint8_t *base = __atomic_load_n(&g_list_slab_base, __ATOMIC_ACQUIRE);
+#else
+    uint8_t *base = g_list_slab_base;
+#endif
+    if (!base) return 0;
     uint8_t *p = (uint8_t *)l->items;
-    return p >= g_list_slab_base && p < g_list_slab_limit;
+    return p >= base && p < g_list_slab_limit;
 }
 
 /* SWARM RABBIT HOLE — Wave 12 (Impl-Q): the lane-aware items pool —
@@ -3651,7 +3917,12 @@ static void *sn_bytearray_new_fwd(int64_t cap) {
 static int g_sfc_dispatch = -1; /* -1 unresolved, 0 software, 1 BMI2 */
 
 static int sn_sfc_bmi2_ready(void) {
+#ifndef _WIN32
+    int cached = __atomic_load_n(&g_sfc_dispatch, __ATOMIC_RELAXED);
+    if (cached >= 0) return cached;
+#else
     if (g_sfc_dispatch >= 0) return g_sfc_dispatch;
+#endif
     int bmi2 = 0;
 #if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
     int cpuInfo[4] = {0};
@@ -3675,7 +3946,11 @@ static int sn_sfc_bmi2_ready(void) {
             }
         }
     }
+#ifndef _WIN32
+    __atomic_store_n(&g_sfc_dispatch, bmi2, __ATOMIC_RELAXED);
+#else
     g_sfc_dispatch = bmi2;
+#endif
     return bmi2;
 }
 
@@ -7740,6 +8015,7 @@ void *sn_chan_new(void) {
 void sn_chan_notify(void);
 
 int64_t sn_chan_send(void *p, int64_t v) {
+    gc_tl_flush();
     Chan *c = (Chan *)p;
     if (!c) return 0;
 #ifdef _WIN32
@@ -7857,6 +8133,7 @@ void sn_lock_acq(void *p) {
 }
 
 void sn_lock_rel(void *p) {
+    gc_tl_flush();
     Lock *l = (Lock *)p;
 #ifdef _WIN32
     LeaveCriticalSection(&l->mu);
@@ -8329,6 +8606,7 @@ static void *spawn_tramp(void *p) {
 }
 
 void sn_spawn(void (*fn)(void *), void *arg) {
+    gc_tl_flush();
     SpawnJob *j = (SpawnJob *)xmalloc(sizeof(SpawnJob));
     j->fn = fn;
     j->arg = arg;
@@ -11175,37 +11453,45 @@ void sn_hmac_sha256(const void *key, int64_t keylen, const void *msg, int64_t ms
 
 /* ---- CRC-32 (IEEE) ---- */
 
-int64_t sn_crc32(const void *data, int64_t len) {
-    static uint32_t table[256];
-    static int init = 0;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        init = 1;
+static uint32_t g_crc32_table[256];
+#ifndef _WIN32
+static pthread_once_t g_crc32_once = PTHREAD_ONCE_INIT;
+#else
+static volatile long g_crc32_inited = 0;
+#endif
+
+static void sn_crc32_init_table(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        g_crc32_table[i] = c;
     }
+}
+
+static inline void sn_crc32_ensure_table(void) {
+#ifndef _WIN32
+    pthread_once(&g_crc32_once, sn_crc32_init_table);
+#else
+    if (!g_crc32_inited) {
+        sn_crc32_init_table();
+        g_crc32_inited = 1;
+    }
+#endif
+}
+
+int64_t sn_crc32(const void *data, int64_t len) {
+    sn_crc32_ensure_table();
     const unsigned char *p = (const unsigned char *)data;
     uint32_t crc = 0xffffffffu;
-    for (int64_t i = 0; i < len; i++) crc = table[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
+    for (int64_t i = 0; i < len; i++) crc = g_crc32_table[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
     return (int64_t)(crc ^ 0xffffffffu);
 }
 
 int64_t sn_crc32_update(int64_t crc, const void *data, int64_t len) {
-    static uint32_t table[256];
-    static int init = 0;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        init = 1;
-    }
+    sn_crc32_ensure_table();
     const unsigned char *p = (const unsigned char *)data;
     uint32_t c = (uint32_t)crc ^ 0xffffffffu;
-    for (int64_t i = 0; i < len; i++) c = table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    for (int64_t i = 0; i < len; i++) c = g_crc32_table[(c ^ p[i]) & 0xff] ^ (c >> 8);
     return (int64_t)(c ^ 0xffffffffu);
 }
 
@@ -11855,6 +12141,7 @@ static int sn_go_try_run_one(void) { return 0; }
 #endif /* POSIX pool internals */
 
 void sn_go_spawn(void (*fn)(void *), void *arg) {
+    gc_tl_flush();
 #ifndef _WIN32
     go_pool_init();
     __atomic_fetch_add(&g_go_pending, 1, __ATOMIC_RELAXED);

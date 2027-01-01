@@ -1,0 +1,175 @@
+use datetime.datetime
+use std.test
+
+fn main() {
+    // 1. Unix epoch 1970-01-01T00:00:00Z == 0
+    DateTime epoch = datetime_from_unix(0)
+    assert_eq_int(epoch.year, 1970)
+    assert_eq_int(epoch.month, 1)
+    assert_eq_int(epoch.day, 1)
+    assert_eq_int(epoch.hour, 0)
+    assert_eq_int(epoch.minute, 0)
+    assert_eq_int(epoch.second, 0)
+    assert_eq_int(epoch.tz_offset_sec, 0)
+    assert_eq_int(epoch.to_unix(), 0)
+    assert_eq_str(epoch.to_iso8601(), "1970-01-01T00:00:00Z")
+    assert_eq_str(epoch.date_str(), "1970-01-01")
+    assert_eq_str(epoch.time_str(), "00:00:00")
+    assert_eq_int(epoch.weekday(), 4) // Thursday
+    assert_eq_int(epoch.day_of_year(), 1)
+
+    // 2. Pre-1970 negative timestamps
+    DateTime neg1 = datetime_from_unix(-1)
+    assert_eq_int(neg1.year, 1969)
+    assert_eq_int(neg1.month, 12)
+    assert_eq_int(neg1.day, 31)
+    assert_eq_int(neg1.hour, 23)
+    assert_eq_int(neg1.minute, 59)
+    assert_eq_int(neg1.second, 59)
+    assert_eq_int(neg1.to_unix(), -1)
+    assert_eq_str(neg1.to_iso8601(), "1969-12-31T23:59:59Z")
+    assert_eq_int(neg1.weekday(), 3) // Wednesday
+    assert_eq_int(neg1.day_of_year(), 365)
+
+    DateTime neg_old = datetime_from_unix(-2208988800) // 1900-01-01T00:00:00Z
+    assert_eq_int(neg_old.year, 1900)
+    assert_eq_int(neg_old.month, 1)
+    assert_eq_int(neg_old.day, 1)
+    assert_eq_int(neg_old.to_unix(), -2208988800)
+    assert_eq_int(neg_old.weekday(), 1) // Monday
+
+    // 3. Leap year rules and days_in_month
+    assert_true(is_leap_year(2000))
+    assert_true(is_leap_year(2024))
+    assert_false(is_leap_year(1900))
+    assert_false(is_leap_year(2025))
+    assert_eq_int(days_in_month(2024, 2), 29)
+    assert_eq_int(days_in_month(2025, 2), 28)
+    assert_eq_int(days_in_month(2000, 2), 29)
+    assert_eq_int(days_in_month(1900, 2), 28)
+    assert_eq_int(days_in_month(2026, 4), 30)
+    assert_eq_int(days_in_month(2026, 12), 31)
+    assert_eq_int(days_in_month(2026, 13), 0)
+
+    // 4. Round-trips across decades
+    list<int> epochs = [-2208988800, -86400, -1, 0, 86400, 946684800, 951782400, 1709164800, 1798761599, 2524608000]
+    int ei = 0
+    while (ei < epochs.length()) {
+        int e = epochs[ei]
+        DateTime rt = datetime_from_unix(e)
+        assert_eq_int(rt.to_unix(), e)
+        ei = ei + 1
+    }
+
+    // 5. weekday & day_of_year on leap & non-leap years
+    DateTime leap_end, error le_err = parse_iso8601("2024-12-31T00:00:00Z")
+    assert_ok(le_err)
+    assert_eq_int(leap_end.day_of_year(), 366)
+    assert_eq_int(leap_end.weekday(), 2) // Tuesday
+
+    DateTime non_leap_end, error nle_err = parse_iso8601("2025-12-31T00:00:00Z")
+    assert_ok(nle_err)
+    assert_eq_int(non_leap_end.day_of_year(), 365)
+    assert_eq_int(non_leap_end.weekday(), 3) // Wednesday
+
+    DateTime leap_day, error ld_err = parse_iso8601("2024-02-29")
+    assert_ok(ld_err)
+    assert_eq_int(leap_day.day_of_year(), 60)
+    assert_eq_int(leap_day.weekday(), 4) // Thursday
+
+    // 6. add_seconds / add_days / diff_seconds
+    DateTime added = epoch.add_seconds(90061)
+    assert_eq_str(added.to_iso8601(), "1970-01-02T01:01:01Z")
+    assert_eq_int(added.diff_seconds(epoch), 90061)
+    DateTime next_day = epoch.add_days(365)
+    assert_eq_str(next_day.date_str(), "1971-01-01")
+    DateTime prev_day = epoch.add_days(-1)
+    assert_eq_str(prev_day.date_str(), "1969-12-31")
+    assert_eq_int(prev_day.diff_seconds(epoch), -86400)
+
+    // 7. parse_iso8601 with Z, +05:30, -08:00, .123Z, space separator, and to_utc()
+    DateTime pz, error ez = parse_iso8601("2026-12-31T23:59:59Z")
+    assert_ok(ez)
+    assert_eq_str(pz.to_iso8601(), "2026-12-31T23:59:59Z")
+    assert_eq_int(pz.to_unix(), 1798761599)
+
+    DateTime pis, error eis = parse_iso8601("2026-01-01T05:30:00+05:30")
+    assert_ok(eis)
+    assert_eq_int(pis.tz_offset_sec, 19800)
+    assert_eq_str(pis.to_iso8601(), "2026-01-01T05:30:00+05:30")
+    DateTime pis_utc = pis.to_utc()
+    assert_eq_str(pis_utc.to_iso8601(), "2026-01-01T00:00:00Z")
+    assert_eq_int(pis.diff_seconds(pis_utc), 0)
+
+    DateTime ppst, error epst = parse_iso8601("2026-01-01T00:00:00-08:00")
+    assert_ok(epst)
+    assert_eq_int(ppst.tz_offset_sec, -28800)
+    assert_eq_str(ppst.to_iso8601(), "2026-01-01T00:00:00-08:00")
+    assert_eq_str(ppst.to_utc().to_iso8601(), "2026-01-01T08:00:00Z")
+
+    DateTime pfrac, error efrac = parse_iso8601("2026-06-15T12:34:56.123Z")
+    assert_ok(efrac)
+    assert_eq_str(pfrac.to_iso8601(), "2026-06-15T12:34:56Z")
+
+    DateTime pspace, error espace = parse_iso8601("2026-06-15 12:34:56")
+    assert_ok(espace)
+    assert_eq_str(pspace.to_iso8601(), "2026-06-15T12:34:56Z")
+
+    // 8. Invalid dates rejected strictly
+    DateTime b1, error eb1 = parse_iso8601("2025-02-29")
+    assert_err(eb1)
+    assert_eq_int(b1.year, 1970)
+
+    DateTime b2, error eb2 = parse_iso8601("2026-13-01T00:00:00Z")
+    assert_err(eb2)
+
+    DateTime b3, error eb3 = parse_iso8601("2026-01-01T25:00:00Z")
+    assert_err(eb3)
+
+    DateTime b4, error eb4 = parse_iso8601("1900-02-29")
+    assert_err(eb4)
+
+    DateTime b5, error eb5 = parse_iso8601("2026-04-31")
+    assert_err(eb5)
+
+    DateTime b6, error eb6 = parse_iso8601("bad")
+    assert_err(eb6)
+
+    // 9. Compile-time checked constructor
+    DateTime chk = datetime_new_checked(2026, 12, 31, 23, 59, 59)
+    assert_eq_str(chk.to_iso8601(), "2026-12-31T23:59:59Z")
+
+    // 10. datetime_now_utc sanity
+    DateTime now_dt = datetime_now_utc()
+    assert_true(now_dt.to_unix() > 1700000000)
+
+    // 11. parse_iso8601_batch with 24+ timestamps exercising nursery workers
+    list<str> inputs = []
+    int m = 1
+    while (m <= 12) {
+        new DateTime tmp(2024, m, 15, m, m * 2, m * 3, 0)
+        inputs.push(tmp.to_iso8601())
+        m = m + 1
+    }
+    int m2 = 1
+    while (m2 <= 12) {
+        new DateTime tmp2(2026, m2, 20, m2, m2 + 10, m2 + 20, 0)
+        inputs.push(tmp2.to_iso8601())
+        m2 = m2 + 1
+    }
+    assert_eq_int(inputs.length(), 24)
+    list<DateTime> parsed = parse_iso8601_batch(inputs)
+    assert_eq_int(parsed.length(), 24)
+    int k = 0
+    while (k < 24) {
+        assert_eq_str(parsed[k].to_iso8601(), inputs[k])
+        k = k + 1
+    }
+
+    // Sequential fast-path (< 8)
+    list<str> small = ["2024-02-29T00:00:00Z", "1969-12-31T23:59:59Z"]
+    list<DateTime> small_out = parse_iso8601_batch(small)
+    assert_eq_int(small_out.length(), 2)
+    assert_eq_str(small_out[0].to_iso8601(), "2024-02-29T00:00:00Z")
+    assert_eq_int(small_out[1].to_unix(), -1)
+}

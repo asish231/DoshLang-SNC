@@ -1,0 +1,440 @@
+// Heavily optimized ISO-8601 / RFC 3339 date & time engine for SNlang.
+// Uses Howard Hinnant's O(1) proleptic Gregorian calendar algorithms,
+// zero-slice byte-loop parsing/formatting, compile-time verified contracts,
+// and structured `nursery` batch concurrency.
+
+use std.time
+
+@pure
+fn _dt_floor_div(int a, int b) -> int {
+    int q = a / b
+    int r = a % b
+    if (r != 0 and ((r < 0) != (b < 0))) {
+        q = q - 1
+    }
+    return q
+}
+
+@pure
+fn _dt_is_digit(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn _dt_parse_2(ptr ba, int pos) -> int {
+    int d0 = bytearray_get(ba, pos)
+    int d1 = bytearray_get(ba, pos + 1)
+    if (not _dt_is_digit(d0) or not _dt_is_digit(d1)) {
+        return -1
+    }
+    return (d0 - 48) * 10 + (d1 - 48)
+}
+
+@pure
+fn _dt_parse_4(ptr ba, int pos) -> int {
+    int d0 = bytearray_get(ba, pos)
+    int d1 = bytearray_get(ba, pos + 1)
+    int d2 = bytearray_get(ba, pos + 2)
+    int d3 = bytearray_get(ba, pos + 3)
+    if (not _dt_is_digit(d0) or not _dt_is_digit(d1) or not _dt_is_digit(d2) or not _dt_is_digit(d3)) {
+        return -1
+    }
+    return (d0 - 48) * 1000 + (d1 - 48) * 100 + (d2 - 48) * 10 + (d3 - 48)
+}
+
+fn _dt_append_2(ptr sb, int val) {
+    sb_append_byte(sb, 48 + (val / 10))
+    sb_append_byte(sb, 48 + (val % 10))
+}
+
+fn _dt_append_4(ptr sb, int val) {
+    int y = val
+    if (y < 0) {
+        sb_append_byte(sb, 45)
+        y = -y
+    }
+    int d0 = y / 1000
+    int r0 = y % 1000
+    int d1 = r0 / 100
+    int r1 = r0 % 100
+    int d2 = r1 / 10
+    int d3 = r1 % 10
+    sb_append_byte(sb, 48 + d0)
+    sb_append_byte(sb, 48 + d1)
+    sb_append_byte(sb, 48 + d2)
+    sb_append_byte(sb, 48 + d3)
+}
+
+@pure
+fn is_leap_year(int year) -> bool {
+    return (year % 4 == 0) and ((year % 100 != 0) or (year % 400 == 0))
+}
+
+@pure
+fn days_in_month(int year, int month) -> int {
+    if (month == 2) {
+        if (is_leap_year(year)) {
+            return 29
+        }
+        return 28
+    }
+    if (month == 4 or month == 6 or month == 9 or month == 11) {
+        return 30
+    }
+    if (month >= 1 and month <= 12) {
+        return 31
+    }
+    return 0
+}
+
+// Howard Hinnant's O(1) civil-to-days algorithm (proleptic Gregorian).
+// Returns days since Unix epoch 1970-01-01 (negative for pre-1970 dates).
+@pure
+fn days_from_civil(int y, int m, int d) -> int {
+    int yy = y
+    if (m <= 2) {
+        yy = yy - 1
+    }
+    int era = _dt_floor_div(yy, 400)
+    int yoe = yy - era * 400
+    int mp = m + 9
+    if (m > 2) {
+        mp = m - 3
+    }
+    int doy = (153 * mp + 2) / 5 + d - 1
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// Howard Hinnant's O(1) days-to-civil algorithm (proleptic Gregorian).
+// Returns [year, month, day] for days since Unix epoch 1970-01-01.
+@pure
+fn civil_from_days(int z) -> list<int> {
+    int zz = z + 719468
+    int era = _dt_floor_div(zz, 146097)
+    int doe = zz - era * 146097
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    int y = yoe + era * 400
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    int mp = (5 * doy + 2) / 153
+    int d = doy - (153 * mp + 2) / 5 + 1
+    int m = mp + 3
+    if (mp >= 10) {
+        m = mp - 9
+    }
+    if (m <= 2) {
+        y = y + 1
+    }
+    return [y, m, d]
+}
+
+blueprint DateTime {
+    int year = 1970
+    int month = 1
+    int day = 1
+    int hour = 0
+    int minute = 0
+    int second = 0
+    int tz_offset_sec = 0
+
+    fn create(int year, int month, int day, int hour, int minute, int second, int tz_offset_sec) {
+        self.year = year
+        self.month = month
+        self.day = day
+        self.hour = hour
+        self.minute = minute
+        self.second = second
+        self.tz_offset_sec = tz_offset_sec
+    }
+
+    fn to_unix() -> int {
+        int days = days_from_civil(self.year, self.month, self.day)
+        return days * 86400 + self.hour * 3600 + self.minute * 60 + self.second - self.tz_offset_sec
+    }
+
+    fn date_str() -> str {
+        ptr sb = sb_new(10)
+        _dt_append_4(sb, self.year)
+        sb_append_byte(sb, 45)
+        _dt_append_2(sb, self.month)
+        sb_append_byte(sb, 45)
+        _dt_append_2(sb, self.day)
+        return sb_to_str(sb)
+    }
+
+    fn time_str() -> str {
+        ptr sb = sb_new(8)
+        _dt_append_2(sb, self.hour)
+        sb_append_byte(sb, 58)
+        _dt_append_2(sb, self.minute)
+        sb_append_byte(sb, 58)
+        _dt_append_2(sb, self.second)
+        return sb_to_str(sb)
+    }
+
+    fn to_iso8601() -> str {
+        ptr sb = sb_new(25)
+        _dt_append_4(sb, self.year)
+        sb_append_byte(sb, 45)
+        _dt_append_2(sb, self.month)
+        sb_append_byte(sb, 45)
+        _dt_append_2(sb, self.day)
+        sb_append_byte(sb, 84)
+        _dt_append_2(sb, self.hour)
+        sb_append_byte(sb, 58)
+        _dt_append_2(sb, self.minute)
+        sb_append_byte(sb, 58)
+        _dt_append_2(sb, self.second)
+        if (self.tz_offset_sec == 0) {
+            sb_append_byte(sb, 90)
+        } else {
+            int off = self.tz_offset_sec
+            if (off < 0) {
+                sb_append_byte(sb, 45)
+                off = -off
+            } else {
+                sb_append_byte(sb, 43)
+            }
+            int oh = off / 3600
+            int om = (off % 3600) / 60
+            _dt_append_2(sb, oh)
+            sb_append_byte(sb, 58)
+            _dt_append_2(sb, om)
+        }
+        return sb_to_str(sb)
+    }
+
+    // 0 = Sunday .. 6 = Saturday. 1970-01-01 (day 0) was Thursday (4).
+    fn weekday() -> int {
+        int days = days_from_civil(self.year, self.month, self.day)
+        int w = (days + 4) % 7
+        if (w < 0) {
+            w = w + 7
+        }
+        return w
+    }
+
+    // Ordinal day of year (1..366).
+    fn day_of_year() -> int {
+        return days_from_civil(self.year, self.month, self.day) - days_from_civil(self.year, 1, 1) + 1
+    }
+
+    fn add_seconds(int secs) -> DateTime {
+        DateTime shifted = datetime_from_unix(self.to_unix() + secs + self.tz_offset_sec)
+        new DateTime res(shifted.year, shifted.month, shifted.day, shifted.hour, shifted.minute, shifted.second, self.tz_offset_sec)
+        return res
+    }
+
+    fn add_days(int days) -> DateTime {
+        return self.add_seconds(days * 86400)
+    }
+
+    fn diff_seconds(DateTime other) -> int {
+        return self.to_unix() - other.to_unix()
+    }
+
+    fn to_utc() -> DateTime {
+        return datetime_from_unix(self.to_unix())
+    }
+}
+
+fn datetime_from_unix(int epoch_sec) -> DateTime {
+    int days = _dt_floor_div(epoch_sec, 86400)
+    int sod = epoch_sec - days * 86400
+    int hour = sod / 3600
+    int rem = sod % 3600
+    int minute = rem / 60
+    int second = rem % 60
+    list<int> ymd = civil_from_days(days)
+    new DateTime dt(ymd[0], ymd[1], ymd[2], hour, minute, second, 0)
+    return dt
+}
+
+fn datetime_new_checked(int year, int month, int day, int hour, int minute, int second) -> DateTime requires(1 <= month <= 12 and 1 <= day <= 31 and 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59) {
+    new DateTime dt(year, month, day, hour, minute, second, 0)
+    return dt
+}
+
+fn _dt_zero() -> DateTime {
+    new DateTime dt(1970, 1, 1, 0, 0, 0, 0)
+    return dt
+}
+
+fn parse_iso8601(str s) -> (DateTime, error) {
+    int n = s.length()
+    if (n < 10) {
+        return (_dt_zero(), error("parse_iso8601: input too short"))
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+
+    int year = _dt_parse_4(ba, 0)
+    if (year < 0 or bytearray_get(ba, 4) != 45) {
+        return (_dt_zero(), error("parse_iso8601: invalid year"))
+    }
+    int month = _dt_parse_2(ba, 5)
+    if (month < 1 or month > 12 or bytearray_get(ba, 7) != 45) {
+        return (_dt_zero(), error("parse_iso8601: invalid month"))
+    }
+    int day = _dt_parse_2(ba, 8)
+    int max_day = days_in_month(year, month)
+    if (day < 1 or day > max_day) {
+        return (_dt_zero(), error("parse_iso8601: invalid day"))
+    }
+
+    if (n == 10) {
+        new DateTime ddt(year, month, day, 0, 0, 0, 0)
+        return (ddt, none)
+    }
+
+    int sep = bytearray_get(ba, 10)
+    if (sep != 84 and sep != 116 and sep != 32) {
+        return (_dt_zero(), error("parse_iso8601: expected T or space separator"))
+    }
+
+    if (n < 19) {
+        return (_dt_zero(), error("parse_iso8601: truncated time component"))
+    }
+
+    int hour = _dt_parse_2(ba, 11)
+    if (hour < 0 or hour > 23 or bytearray_get(ba, 13) != 58) {
+        return (_dt_zero(), error("parse_iso8601: invalid hour"))
+    }
+    int minute = _dt_parse_2(ba, 14)
+    if (minute < 0 or minute > 59 or bytearray_get(ba, 16) != 58) {
+        return (_dt_zero(), error("parse_iso8601: invalid minute"))
+    }
+    int second = _dt_parse_2(ba, 17)
+    if (second < 0 or second > 59) {
+        return (_dt_zero(), error("parse_iso8601: invalid second"))
+    }
+
+    int pos = 19
+    // Optional fractional seconds (.123...)
+    if (pos < n and bytearray_get(ba, pos) == 46) {
+        pos = pos + 1
+        int frac_start = pos
+        while (pos < n and _dt_is_digit(bytearray_get(ba, pos))) {
+            pos = pos + 1
+        }
+        if (pos == frac_start) {
+            return (_dt_zero(), error("parse_iso8601: empty fractional seconds"))
+        }
+    }
+
+    int tz_offset_sec = 0
+    if (pos < n) {
+        int tz_ch = bytearray_get(ba, pos)
+        if (tz_ch == 90 or tz_ch == 122) {
+            pos = pos + 1
+        } else if (tz_ch == 43 or tz_ch == 45) {
+            int sign = 1
+            if (tz_ch == 45) {
+                sign = -1
+            }
+            pos = pos + 1
+            if (pos + 5 == n and bytearray_get(ba, pos + 2) == 58) {
+                int oh = _dt_parse_2(ba, pos)
+                int om = _dt_parse_2(ba, pos + 3)
+                if (oh < 0 or oh > 23 or om < 0 or om > 59) {
+                    return (_dt_zero(), error("parse_iso8601: invalid timezone offset"))
+                }
+                tz_offset_sec = sign * (oh * 3600 + om * 60)
+                pos = pos + 5
+            } else if (pos + 4 == n) {
+                int oh2 = _dt_parse_2(ba, pos)
+                int om2 = _dt_parse_2(ba, pos + 2)
+                if (oh2 < 0 or oh2 > 23 or om2 < 0 or om2 > 59) {
+                    return (_dt_zero(), error("parse_iso8601: invalid timezone offset"))
+                }
+                tz_offset_sec = sign * (oh2 * 3600 + om2 * 60)
+                pos = pos + 4
+            } else {
+                return (_dt_zero(), error("parse_iso8601: invalid timezone offset format"))
+            }
+        } else {
+            return (_dt_zero(), error("parse_iso8601: unexpected trailing characters"))
+        }
+    }
+
+    if (pos != n) {
+        return (_dt_zero(), error("parse_iso8601: unexpected trailing characters"))
+    }
+
+    new DateTime dt(year, month, day, hour, minute, second, tz_offset_sec)
+    return (dt, none)
+}
+
+fn datetime_now_utc() -> DateTime {
+    return datetime_from_unix(_dt_floor_div(now_ms(), 1000))
+}
+
+// Parallel batch ISO-8601 / RFC 3339 parser using 4-worker chunked `nursery`.
+// Preserves exact input order; sequential fast-path for n < 8.
+fn parse_iso8601_batch(list<str> inputs) -> list<DateTime> {
+    int n = inputs.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<DateTime> seq = []
+        int i = 0
+        while (i < n) {
+            DateTime dt, error err = parse_iso8601(inputs[i])
+            if (err != none) {
+                seq.push(_dt_zero())
+            } else {
+                seq.push(dt)
+            }
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<DateTime>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<DateTime> local = []
+                int i = lo
+                while (i < hi) {
+                    DateTime pdt, error perr = parse_iso8601(inputs[i])
+                    if (perr != none) {
+                        local.push(_dt_zero())
+                    } else {
+                        local.push(pdt)
+                    }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<DateTime> out = []
+    int b = 0
+    while (b < workers) {
+        list<DateTime> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
