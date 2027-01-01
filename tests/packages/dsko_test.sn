@@ -1,0 +1,152 @@
+// Unit test suite for `packages/dsko/dsko.sn`
+// Verifies:
+//   1. Exact finite-difference gradient check (< 1e-5) for coeffs, alpha, and dx
+//   2. End-to-end training loop dropping MSE loss by > 10x on a nonlinear coupled task
+
+use std.test
+use std.math
+use dsko.dsko
+
+fn _dsko_t_abs(float x) -> float {
+    if (x < 0.0) { return 0.0 - x }
+    return x
+}
+
+fn main() {
+    // ------------------------------------------------------------------------
+    // Test 1: Finite-Difference Gradient Check (N=8, degree K=3)
+    // ------------------------------------------------------------------------
+    int n = 8
+    int deg = 3
+    int stride = deg + 1
+    int total_c = n * stride
+
+    DskoLayer layer = dsko_layer_new(n, deg, 0.75, 0.25)
+
+    list<float> x = []
+    list<float> target = []
+    int i = 0
+    while (i < n) {
+        float xi = sin(cast(i + 1, float) * 0.7) * 0.6
+        float ti = cos(cast(i + 1, float) * 0.9) * 0.5
+        x.push(xi)
+        target.push(ti)
+        i += 1
+    }
+
+    list<float> pred0 = dsko_forward(layer, x)
+    assert_eq_int(pred0.length(), n)
+
+    float inv_n = 2.0 / cast(n, float)
+    list<float> dy = []
+    list<float> g_alpha = []
+    list<float> dx = []
+    i = 0
+    while (i < n) {
+        dy.push((pred0[i] - target[i]) * inv_n)
+        g_alpha.push(0.0)
+        dx.push(0.0)
+        i += 1
+    }
+    list<float> g_coeffs = []
+    i = 0
+    while (i < total_c) {
+        g_coeffs.push(0.0)
+        i += 1
+    }
+
+    dsko_backward_into(layer, x, dy, g_coeffs, g_alpha, dx)
+
+    float eps = 1e-6
+    float max_c_err = 0.0
+    i = 0
+    while (i < total_c) {
+        float orig = layer.coeffs[i]
+        layer.coeffs[i] = orig + eps
+        float lp = dsko_mse_loss(dsko_forward(layer, x), target)
+        layer.coeffs[i] = orig - eps
+        float lm = dsko_mse_loss(dsko_forward(layer, x), target)
+        layer.coeffs[i] = orig
+        float num_g = (lp - lm) / (2.0 * eps)
+        float err = _dsko_t_abs(num_g - g_coeffs[i])
+        if (err > max_c_err) { max_c_err = err }
+        i += 1
+    }
+    assert_true(max_c_err < 1e-5)
+
+    float max_a_err = 0.0
+    i = 0
+    while (i < n) {
+        float orig = layer.alpha[i]
+        layer.alpha[i] = orig + eps
+        float lp = dsko_mse_loss(dsko_forward(layer, x), target)
+        layer.alpha[i] = orig - eps
+        float lm = dsko_mse_loss(dsko_forward(layer, x), target)
+        layer.alpha[i] = orig
+        float num_g = (lp - lm) / (2.0 * eps)
+        float err = _dsko_t_abs(num_g - g_alpha[i])
+        if (err > max_a_err) { max_a_err = err }
+        i += 1
+    }
+    assert_true(max_a_err < 1e-5)
+
+    float max_x_err = 0.0
+    i = 0
+    while (i < n) {
+        float orig = x[i]
+        x[i] = orig + eps
+        float lp = dsko_mse_loss(dsko_forward(layer, x), target)
+        x[i] = orig - eps
+        float lm = dsko_mse_loss(dsko_forward(layer, x), target)
+        x[i] = orig
+        float num_g = (lp - lm) / (2.0 * eps)
+        float err = _dsko_t_abs(num_g - dx[i])
+        if (err > max_x_err) { max_x_err = err }
+        i += 1
+    }
+    assert_true(max_x_err < 1e-5)
+
+    // ------------------------------------------------------------------------
+    // Test 2: End-to-End Training Loop (MSE Loss Drops by > 10x)
+    // ------------------------------------------------------------------------
+    int dim = 16
+    int tdeg = 4
+    DskoLayer net = dsko_layer_new(dim, tdeg, 0.5, 0.05)
+
+    // Build 4 coupled nonlinear spectral input/target pairs
+    list<float> s0 = []
+    list<float> y0 = []
+    list<float> s1 = []
+    list<float> y1 = []
+    i = 0
+    while (i < dim) {
+        float a = sin(cast(i + 1, float) * 0.45) * 0.7
+        float b = cos(cast(i + 1, float) * 0.80) * 0.7
+        s0.push(a)
+        y0.push(tanh(1.5 * a) + 0.35 * a * a - 0.15)
+        s1.push(b)
+        y1.push(tanh(1.5 * b) - 0.35 * b * b + 0.15)
+        i += 1
+    }
+
+    float init_loss = 0.5 * (
+        dsko_mse_loss(dsko_forward(net, s0), y0) +
+        dsko_mse_loss(dsko_forward(net, s1), y1)
+    )
+
+    int ep = 0
+    while (ep < 120) {
+        float l0 = dsko_train_step(net, s0, y0, 0.8)
+        float l1 = dsko_train_step(net, s1, y1, 0.8)
+        float ignored = l0 + l1
+        if (ignored < -1.0) { assert_true(false) }
+        ep += 1
+    }
+
+    float final_loss = 0.5 * (
+        dsko_mse_loss(dsko_forward(net, s0), y0) +
+        dsko_mse_loss(dsko_forward(net, s1), y1)
+    )
+
+    assert_true(final_loss * 10.0 < init_loss)
+}
