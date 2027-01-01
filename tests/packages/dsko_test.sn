@@ -1,7 +1,8 @@
-// Unit test suite for `packages/dsko/dsko.sn`
+// Unit test suite for DSKO-v2 (`packages/dsko/dsko.sn`)
 // Verifies:
-//   1. Exact finite-difference gradient check (< 1e-5) for coeffs, alpha, and dx
-//   2. End-to-end training loop dropping MSE loss by > 10x on a nonlinear coupled task
+//   1. Strict finite-difference gradient check (< 1e-6) on N=16 for d_pre, coeffs, alpha, and dx
+//   2. Non-power-of-2 rejection and K=0 / K=1 boundary cases
+//   3. Multi-layer DskoNet Adam training on non-Walsh nonlinear regression (loss drops > 20x)
 
 use std.test
 use std.math
@@ -14,36 +15,39 @@ fn _dsko_t_abs(float x) -> float {
 
 fn main() {
     // ------------------------------------------------------------------------
-    // Test 1: Finite-Difference Gradient Check (N=8, degree K=3)
+    // Test 1: Strict Finite-Difference Gradient Check (N=16, degree K=4)
     // ------------------------------------------------------------------------
-    int n = 8
-    int deg = 3
+    int n = 16
+    int deg = 4
     int stride = deg + 1
     int total_c = n * stride
 
-    DskoLayer layer = dsko_layer_new(n, deg, 0.75, 0.25)
+    DskoLayer layer = dsko_layer_new(n, deg, 0.75, 0.25, 42)
 
     list<float> x = []
     list<float> target = []
     int i = 0
     while (i < n) {
-        float xi = sin(cast(i + 1, float) * 0.7) * 0.6
-        float ti = cos(cast(i + 1, float) * 0.9) * 0.5
+        float xi = sin(cast(i + 1, float) * 0.73) * 1.1
+        float ti = cos(cast(i + 1, float) * 0.91) * 0.6
         x.push(xi)
         target.push(ti)
         i += 1
     }
 
-    list<float> pred0 = dsko_forward(layer, x)
+    DskoCache cache = dsko_cache_new()
+    list<float> pred0 = dsko_forward_cache(layer, x, cache)
     assert_eq_int(pred0.length(), n)
 
     float inv_n = 2.0 / cast(n, float)
     list<float> dy = []
+    list<float> g_dpre = []
     list<float> g_alpha = []
     list<float> dx = []
     i = 0
     while (i < n) {
         dy.push((pred0[i] - target[i]) * inv_n)
+        g_dpre.push(0.0)
         g_alpha.push(0.0)
         dx.push(0.0)
         i += 1
@@ -55,9 +59,28 @@ fn main() {
         i += 1
     }
 
-    dsko_backward_into(layer, x, dy, g_coeffs, g_alpha, dx)
+    dsko_backward_cached(layer, cache, dy, g_dpre, g_coeffs, g_alpha, dx)
 
     float eps = 1e-6
+
+    // d_pre
+    float max_d_err = 0.0
+    i = 0
+    while (i < n) {
+        float orig = layer.d_pre[i]
+        layer.d_pre[i] = orig + eps
+        float lp = dsko_mse_loss(dsko_forward(layer, x), target)
+        layer.d_pre[i] = orig - eps
+        float lm = dsko_mse_loss(dsko_forward(layer, x), target)
+        layer.d_pre[i] = orig
+        float num_g = (lp - lm) / (2.0 * eps)
+        float err = _dsko_t_abs(num_g - g_dpre[i])
+        if (err > max_d_err) { max_d_err = err }
+        i += 1
+    }
+    assert_true(max_d_err < 1e-6)
+
+    // coeffs
     float max_c_err = 0.0
     i = 0
     while (i < total_c) {
@@ -72,8 +95,9 @@ fn main() {
         if (err > max_c_err) { max_c_err = err }
         i += 1
     }
-    assert_true(max_c_err < 1e-5)
+    assert_true(max_c_err < 1e-6)
 
+    // alpha
     float max_a_err = 0.0
     i = 0
     while (i < n) {
@@ -88,8 +112,9 @@ fn main() {
         if (err > max_a_err) { max_a_err = err }
         i += 1
     }
-    assert_true(max_a_err < 1e-5)
+    assert_true(max_a_err < 1e-6)
 
+    // dx
     float max_x_err = 0.0
     i = 0
     while (i < n) {
@@ -104,49 +129,80 @@ fn main() {
         if (err > max_x_err) { max_x_err = err }
         i += 1
     }
-    assert_true(max_x_err < 1e-5)
+    assert_true(max_x_err < 1e-6)
 
     // ------------------------------------------------------------------------
-    // Test 2: End-to-End Training Loop (MSE Loss Drops by > 10x)
+    // Test 2: Edge Cases (non-power-of-2 rejection, K=0, K=1)
+    // ------------------------------------------------------------------------
+    DskoLayer bad_layer = dsko_layer_new(12, 2, 0.5, 0.1, 7)
+    assert_eq_int(bad_layer.dim, 0)
+    list<float> bad_out = dsko_forward(bad_layer, x)
+    assert_eq_int(bad_out.length(), 0)
+
+    DskoLayer k0_layer = dsko_layer_new(8, 0, 0.5, 0.1, 11)
+    DskoLayer k1_layer = dsko_layer_new(8, 1, 0.5, 0.1, 13)
+    list<float> x8 = []
+    i = 0
+    while (i < 8) {
+        x8.push(sin(cast(i + 1, float) * 0.4))
+        i += 1
+    }
+    assert_eq_int(dsko_forward(k0_layer, x8).length(), 8)
+    assert_eq_int(dsko_forward(k1_layer, x8).length(), 8)
+
+    // ------------------------------------------------------------------------
+    // Test 3: Multi-Layer DskoNet Adam Training (non-Walsh nonlinear regression)
     // ------------------------------------------------------------------------
     int dim = 16
     int tdeg = 4
-    DskoLayer net = dsko_layer_new(dim, tdeg, 0.5, 0.05)
+    DskoNet net = dsko_net_new(dim, 3, tdeg, 101)
 
-    // Build 4 coupled nonlinear spectral input/target pairs
     list<float> s0 = []
     list<float> y0 = []
     list<float> s1 = []
     list<float> y1 = []
+    list<float> s2 = []
+    list<float> y2 = []
     i = 0
     while (i < dim) {
-        float a = sin(cast(i + 1, float) * 0.45) * 0.7
-        float b = cos(cast(i + 1, float) * 0.80) * 0.7
+        float fi = cast(i + 1, float)
+        float a = sin(fi * 0.37) * 0.8 + cos(fi * 1.13) * 0.3
+        float b = cos(fi * 0.61) * 0.8 - sin(fi * 0.89) * 0.3
+        float c = sin(fi * 1.07 + 0.5) * 0.7
         s0.push(a)
-        y0.push(tanh(1.5 * a) + 0.35 * a * a - 0.15)
         s1.push(b)
-        y1.push(tanh(1.5 * b) - 0.35 * b * b + 0.15)
+        s2.push(c)
+        // Non-Walsh coupled nonlinear target using shifted neighbor interactions
+        float a_prev = sin(cast(i, float) * 0.37) * 0.8
+        float b_prev = cos(cast(i, float) * 0.61) * 0.8
+        float c_prev = sin(cast(i, float) * 1.07 + 0.5) * 0.7
+        y0.push(sin(1.2 * a) + 0.4 * a * a_prev - 0.1)
+        y1.push(cos(1.1 * b) * 0.5 + 0.35 * tanh(b + b_prev))
+        y2.push(tanh(1.4 * c) + 0.3 * c_prev * c_prev - 0.2)
         i += 1
     }
 
-    float init_loss = 0.5 * (
-        dsko_mse_loss(dsko_forward(net, s0), y0) +
-        dsko_mse_loss(dsko_forward(net, s1), y1)
-    )
+    float init_loss = (
+        dsko_mse_loss(dsko_net_forward(net, s0), y0) +
+        dsko_mse_loss(dsko_net_forward(net, s1), y1) +
+        dsko_mse_loss(dsko_net_forward(net, s2), y2)
+    ) / 3.0
 
     int ep = 0
     while (ep < 120) {
-        float l0 = dsko_train_step(net, s0, y0, 0.8)
-        float l1 = dsko_train_step(net, s1, y1, 0.8)
-        float ignored = l0 + l1
-        if (ignored < -1.0) { assert_true(false) }
+        float l0 = dsko_net_train_step_adam(net, s0, y0, 0.04)
+        float l1 = dsko_net_train_step_adam(net, s1, y1, 0.04)
+        float l2 = dsko_net_train_step_adam(net, s2, y2, 0.04)
+        float chk = l0 + l1 + l2
+        if (chk < -1.0) { assert_true(false) }
         ep += 1
     }
 
-    float final_loss = 0.5 * (
-        dsko_mse_loss(dsko_forward(net, s0), y0) +
-        dsko_mse_loss(dsko_forward(net, s1), y1)
-    )
+    float final_loss = (
+        dsko_mse_loss(dsko_net_forward(net, s0), y0) +
+        dsko_mse_loss(dsko_net_forward(net, s1), y1) +
+        dsko_mse_loss(dsko_net_forward(net, s2), y2)
+    ) / 3.0
 
-    assert_true(final_loss * 10.0 < init_loss)
+    assert_true(final_loss * 20.0 < init_loss)
 }

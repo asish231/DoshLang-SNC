@@ -1,20 +1,43 @@
-// Dyadic Spectral-Kolmogorov Operator (DSKO) — Zero-Matrix Neural Network Package
+// Dyadic Spectral-Kolmogorov Operator v2 (DSKO-v2) — Zero-Matrix Neural Network Package
 //
 // Each layer computes:
-//   z   = (1 / sqrt(N)) * H_N * x          (O(N log N), 0 multiplies via fwht_f64)
-//   u_i = tanh(z_i)                        (maps spectral domain strictly to (-1, 1))
-//   v_i = sum_{k=0}^{K} c_{i,k} T_k(u_i)   (1D Chebyshev functional map per mode)
-//   y   = (1 / sqrt(N)) * H_N * v + alpha * x
+//   x_norm = RMSNorm(x)                           (prevents tanh saturation at large N)
+//   z      = (1 / sqrt(N)) * H_N * (d_pre * x_norm) (non-uniform d_pre kills H_N^2 = I_N)
+//   u_i    = tanh(z_i)                            (strictly in (-1, 1))
+//   v_i    = sum_{k=0}^{K} c_{i,k} T_k(u_i)       (1D Chebyshev functional map per mode)
+//   y      = (1 / sqrt(N)) * H_N * v + alpha * x
 //
-// Total parameters per layer: N * (K + 1) + N = O(N K) — ZERO matrices anywhere.
+// Total parameters per layer: N * (K + 3) — ZERO matrices anywhere.
 
 use std.math
 
 blueprint DskoLayer {
     int dim
     int degree
+    list<float> d_pre
     list<float> coeffs
     list<float> alpha
+}
+
+blueprint DskoCache {
+    list<float> x_in
+    list<float> x_norm
+    list<float> u
+    float rms
+}
+
+blueprint DskoNet {
+    int dim
+    int num_layers
+    int degree
+    int adam_t
+    list<DskoLayer> layers
+    list<list<float>> m_dpre
+    list<list<float>> v_dpre
+    list<list<float>> m_coeffs
+    list<list<float>> v_coeffs
+    list<list<float>> m_alpha
+    list<list<float>> v_alpha
 }
 
 @pure
@@ -34,20 +57,55 @@ fn _dsko_lcg_next(int state) -> int {
     return next_s
 }
 
-// Create a new DskoLayer of width `dim` (power of 2) and Chebyshev degree `degree`.
-// Uses deterministic LCG initialization scaled down by (1 + 0.5*k) for stability.
-fn dsko_layer_new(int dim, int degree, float alpha_init, float coeff_scale) -> DskoLayer {
-    int stride = degree + 1
+@pure
+fn _dsko_zeros(int count) -> list<float> {
+    list<float> zs = []
+    int i = 0
+    while (i < count) {
+        zs.push(0.0)
+        i += 1
+    }
+    return zs
+}
+
+fn dsko_cache_new() -> DskoCache {
+    new DskoCache c()
+    c.x_in = []
+    c.x_norm = []
+    c.u = []
+    c.rms = 1.0
+    return c
+}
+
+// Create a new DSKO-v2 layer of width `dim` (power of 2) and Chebyshev degree `degree`.
+// Non-uniform `d_pre` breaks Walsh-basis commutativity even when `alpha = 0`.
+fn dsko_layer_new(int dim, int degree, float alpha_init, float coeff_scale, int seed) -> DskoLayer {
+    int safe_dim = dim
+    int safe_deg = degree
+    if (safe_dim <= 0 or not _dsko_is_pow2(safe_dim)) {
+        safe_dim = 0
+    }
+    if (safe_deg < 0) {
+        safe_deg = 0
+    }
+    int stride = safe_deg + 1
+    list<float> d_pre = []
     list<float> coeffs = []
     list<float> alpha = []
-    int rng = 123456789 + dim * 31 + degree * 17
+    int rng = (seed * 1664525 + 1013904223 + safe_dim * 31 + safe_deg * 17) & 0x7FFFFFFF
     int i = 0
-    while (i < dim) {
-        alpha.push(alpha_init)
+    while (i < safe_dim) {
+        rng = _dsko_lcg_next(rng)
+        float ud = (cast(rng, float) / 1073741823.5) - 1.0
+        d_pre.push(1.0 + 0.25 * ud)
+
+        rng = _dsko_lcg_next(rng)
+        float ua = (cast(rng, float) / 1073741823.5) - 1.0
+        alpha.push(alpha_init + 0.1 * ua)
+
         int k = 0
         while (k < stride) {
             rng = _dsko_lcg_next(rng)
-            // Uniform in [-1, 1]
             float u = (cast(rng, float) / 1073741823.5) - 1.0
             float s = coeff_scale / (1.0 + 0.5 * cast(k, float))
             coeffs.push(u * s)
@@ -56,8 +114,9 @@ fn dsko_layer_new(int dim, int degree, float alpha_init, float coeff_scale) -> D
         i += 1
     }
     new DskoLayer layer()
-    layer.dim = dim
-    layer.degree = degree
+    layer.dim = safe_dim
+    layer.degree = safe_deg
+    layer.d_pre = d_pre
     layer.coeffs = coeffs
     layer.alpha = alpha
     return layer
@@ -76,26 +135,50 @@ fn _dsko_fwht_norm_inplace(ptr buf, int n) {
     }
 }
 
-// Forward pass of a single DSKO Zero-Matrix layer using Layer-0 SIMD `fwht_f64`
-// inside a zero-GC `region { lane_alloc(0, ...) }` scratchpad.
-fn dsko_forward(DskoLayer layer, list<float> x) -> list<float> {
+// Forward pass of a single DSKO-v2 layer saving intermediates into `cache`
+// so backward avoids recomputing `fwht_f64` and `tanh`.
+fn dsko_forward_cache(DskoLayer layer, list<float> x, DskoCache cache) -> list<float> {
     int n = layer.dim
     int deg = layer.degree
     int stride = deg + 1
     list<float> y = []
-    if (n <= 0 or not _dsko_is_pow2(n) or x.length() != n) {
+    if (n <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return y
+    }
+    if (x.length() != n or layer.d_pre.length() != n or layer.alpha.length() != n) {
+        return y
+    }
+    if (layer.coeffs.length() != n * stride) {
         return y
     }
 
+    float rms_eps = 1e-8
+    float ss = 0.0
+    list<float> x_in = []
+    int i = 0
+    while (i < n) {
+        float xi = x[i]
+        x_in.push(xi)
+        ss = ss + xi * xi
+        i += 1
+    }
+    float rms = sqrt(ss / cast(n, float) + rms_eps)
+    float inv_rms = 1.0 / rms
+
+    list<float> x_norm = []
+    list<float> u_vec = []
+
     region {
         ptr buf = lane_alloc(0, n * 8)
-        int i = 0
+        i = 0
         while (i < n) {
-            ptr_store_f64(buf, i * 8, x[i])
+            float xn = x_in[i] * inv_rms
+            x_norm.push(xn)
+            ptr_store_f64(buf, i * 8, layer.d_pre[i] * xn)
             i += 1
         }
 
-        // z = (1 / sqrt(N)) * H_N * x  (0 multiplications in butterfly)
+        // z = (1 / sqrt(N)) * H_N * (d_pre * x_norm)
         _dsko_fwht_norm_inplace(buf, n)
 
         // u = tanh(z), v_i = sum_{k=0}^K c_{i,k} T_k(u_i)
@@ -103,6 +186,7 @@ fn dsko_forward(DskoLayer layer, list<float> x) -> list<float> {
         while (i < n) {
             float zi = ptr_load_f64(buf, i * 8)
             float u = tanh(zi)
+            u_vec.push(u)
             int base = i * stride
             float t0 = 1.0
             float t1 = u
@@ -128,11 +212,22 @@ fn dsko_forward(DskoLayer layer, list<float> x) -> list<float> {
         i = 0
         while (i < n) {
             float mixed = ptr_load_f64(buf, i * 8)
-            y.push(mixed + layer.alpha[i] * x[i])
+            y.push(mixed + layer.alpha[i] * x_in[i])
             i += 1
         }
     }
+
+    cache.x_in = x_in
+    cache.x_norm = x_norm
+    cache.u = u_vec
+    cache.rms = rms
     return y
+}
+
+// Forward pass of a single DSKO-v2 Zero-Matrix layer using Layer-0 SIMD `fwht_f64`.
+fn dsko_forward(DskoLayer layer, list<float> x) -> list<float> {
+    DskoCache tmp = dsko_cache_new()
+    return dsko_forward_cache(layer, x, tmp)
 }
 
 // Mean Squared Error loss: (1/N) * sum_i (pred[i] - target[i])^2
@@ -152,14 +247,13 @@ fn dsko_mse_loss(list<float> pred, list<float> target) -> float {
     return sum / cast(n, float)
 }
 
-// Compute exact analytical parameter gradients (dL/dcoeffs, dL/dalpha) and
-// input gradient (dL/dx) for a given upstream gradient `dy`, using:
-//   H_N^T = H_N,  tanh'(z) = 1 - u^2,  T_k'(u) = k * U_{k-1}(u)
-// Returns a tuple-like 3-step update: populates `g_coeffs`, `g_alpha`, and `dx`.
-fn dsko_backward_into(
+// Exact analytical backward pass using cached `x_in`, `x_norm`, `u`, and `rms`.
+// Accumulates (`+=`) into `g_dpre`, `g_coeffs`, `g_alpha`; overwrites `dx`.
+fn dsko_backward_cached(
     DskoLayer layer,
-    list<float> x,
+    DskoCache cache,
     list<float> dy,
+    list<float> g_dpre,
     list<float> g_coeffs,
     list<float> g_alpha,
     list<float> dx
@@ -167,38 +261,34 @@ fn dsko_backward_into(
     int n = layer.dim
     int deg = layer.degree
     int stride = deg + 1
-    if (n <= 0 or not _dsko_is_pow2(n) or x.length() != n or dy.length() != n) {
+    int total_c = n * stride
+    if (n <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return
+    }
+    if (dy.length() != n or cache.x_in.length() != n or cache.x_norm.length() != n or cache.u.length() != n) {
+        return
+    }
+    if (g_dpre.length() < n or g_coeffs.length() < total_c or g_alpha.length() < n or dx.length() < n) {
         return
     }
 
     region {
-        ptr buf_u = lane_alloc(0, n * 8)
-        ptr buf_dv = lane_alloc(0, n * 8)
-
-        // Forward spectral pass to cache u = tanh(z)
-        int i = 0
-        while (i < n) {
-            ptr_store_f64(buf_u, i * 8, x[i])
-            ptr_store_f64(buf_dv, i * 8, dy[i])
-            i += 1
-        }
-        _dsko_fwht_norm_inplace(buf_u, n)
-        i = 0
-        while (i < n) {
-            float zi = ptr_load_f64(buf_u, i * 8)
-            ptr_store_f64(buf_u, i * 8, tanh(zi))
-            i += 1
-        }
+        ptr buf = lane_alloc(0, n * 8)
 
         // Since H_N^T = H_N: dv = (1 / sqrt(N)) * H_N * dy
-        _dsko_fwht_norm_inplace(buf_dv, n)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(buf, i * 8, dy[i])
+            i += 1
+        }
+        _dsko_fwht_norm_inplace(buf, n)
 
-        // Accumulate dL/dalpha and dL/dcoeffs; store dz in buf_dv
+        // Accumulate dL/dalpha and dL/dcoeffs; store dz in buf
         i = 0
         while (i < n) {
-            float dv = ptr_load_f64(buf_dv, i * 8)
-            float u = ptr_load_f64(buf_u, i * 8)
-            g_alpha[i] = g_alpha[i] + dy[i] * x[i]
+            float dv = ptr_load_f64(buf, i * 8)
+            float u = cache.u[i]
+            g_alpha[i] = g_alpha[i] + dy[i] * cache.x_in[i]
 
             int base = i * stride
             float t0 = 1.0
@@ -226,65 +316,242 @@ fn dsko_backward_into(
             }
 
             float dz = dv * du * (1.0 - u * u)
-            ptr_store_f64(buf_dv, i * 8, dz)
+            ptr_store_f64(buf, i * 8, dz)
             i += 1
         }
 
-        // Backpropagate through first Hadamard mix: dx = (1/sqrt(N)) H_N dz + alpha * dy
-        _dsko_fwht_norm_inplace(buf_dv, n)
+        // Backprop through first Hadamard mix: gs = (1 / sqrt(N)) * H_N * dz
+        _dsko_fwht_norm_inplace(buf, n)
+
+        // Backprop through d_pre and RMSNorm Jacobian
+        float inv_rms = 1.0 / cache.rms
+        float dot = 0.0
         i = 0
         while (i < n) {
-            float gx = ptr_load_f64(buf_dv, i * 8)
-            dx[i] = gx + layer.alpha[i] * dy[i]
+            float gs = ptr_load_f64(buf, i * 8)
+            float xn = cache.x_norm[i]
+            g_dpre[i] = g_dpre[i] + gs * xn
+            float gxn = gs * layer.d_pre[i]
+            ptr_store_f64(buf, i * 8, gxn)
+            dot = dot + gxn * xn
+            i += 1
+        }
+        float coeff = dot / cast(n, float)
+        i = 0
+        while (i < n) {
+            float gxn = ptr_load_f64(buf, i * 8)
+            float gx_rms = (gxn - coeff * cache.x_norm[i]) * inv_rms
+            dx[i] = gx_rms + layer.alpha[i] * dy[i]
             i += 1
         }
     }
 }
 
-// Perform one exact SGD training step on MSE loss L = (1/N) * sum_i (y_i - target_i)^2.
-// Updates `layer.coeffs` and `layer.alpha` in-place and returns the pre-update MSE loss.
+// Convenience analytical backward wrapper that builds the cache from `x`.
+// Accumulates (`+=`) into `g_dpre`, `g_coeffs`, `g_alpha`; overwrites `dx`.
+fn dsko_backward_into(
+    DskoLayer layer,
+    list<float> x,
+    list<float> dy,
+    list<float> g_dpre,
+    list<float> g_coeffs,
+    list<float> g_alpha,
+    list<float> dx
+) {
+    DskoCache cache = dsko_cache_new()
+    list<float> ignored_y = dsko_forward_cache(layer, x, cache)
+    if (ignored_y.length() != layer.dim) {
+        return
+    }
+    dsko_backward_cached(layer, cache, dy, g_dpre, g_coeffs, g_alpha, dx)
+}
+
+// Perform one exact SGD training step on MSE loss for a single DSKO-v2 layer.
 fn dsko_train_step(DskoLayer layer, list<float> x, list<float> target, float lr) -> float {
     int n = layer.dim
     int deg = layer.degree
     int stride = deg + 1
     int total_c = n * stride
-    if (n <= 0 or not _dsko_is_pow2(n) or x.length() != n or target.length() != n) {
+    if (n <= 0 or deg < 0 or not _dsko_is_pow2(n) or x.length() != n or target.length() != n) {
         return 0.0
     }
 
-    list<float> pred = dsko_forward(layer, x)
+    DskoCache cache = dsko_cache_new()
+    list<float> pred = dsko_forward_cache(layer, x, cache)
     float loss = dsko_mse_loss(pred, target)
     float inv_n = 2.0 / cast(n, float)
 
     list<float> dy = []
-    list<float> g_alpha = []
-    list<float> dx = []
     int i = 0
     while (i < n) {
         dy.push((pred[i] - target[i]) * inv_n)
-        g_alpha.push(0.0)
-        dx.push(0.0)
         i += 1
     }
+    list<float> g_dpre = _dsko_zeros(n)
+    list<float> g_alpha = _dsko_zeros(n)
+    list<float> dx = _dsko_zeros(n)
+    list<float> g_coeffs = _dsko_zeros(total_c)
 
-    list<float> g_coeffs = []
+    dsko_backward_cached(layer, cache, dy, g_dpre, g_coeffs, g_alpha, dx)
+
     i = 0
-    while (i < total_c) {
-        g_coeffs.push(0.0)
+    while (i < n) {
+        layer.d_pre[i] = layer.d_pre[i] - lr * g_dpre[i]
+        layer.alpha[i] = layer.alpha[i] - lr * g_alpha[i]
         i += 1
     }
-
-    dsko_backward_into(layer, x, dy, g_coeffs, g_alpha, dx)
-
     i = 0
     while (i < total_c) {
         layer.coeffs[i] = layer.coeffs[i] - lr * g_coeffs[i]
         i += 1
     }
-    i = 0
-    while (i < n) {
-        layer.alpha[i] = layer.alpha[i] - lr * g_alpha[i]
+    return loss
+}
+
+// ============================================================================
+// Multi-layer DSKO-v2 Network (`DskoNet`) with Built-in Adam Optimizer
+// ============================================================================
+
+fn _dsko_adam_vec(
+    list<float> w,
+    list<float> g,
+    list<float> m,
+    list<float> v,
+    float lr,
+    float b1,
+    float b2,
+    float bc1,
+    float bc2,
+    float eps
+) {
+    int count = w.length()
+    int i = 0
+    while (i < count) {
+        float gi = g[i]
+        float mi = b1 * m[i] + (1.0 - b1) * gi
+        float vi = b2 * v[i] + (1.0 - b2) * gi * gi
+        m[i] = mi
+        v[i] = vi
+        float mh = mi / bc1
+        float vh = vi / bc2
+        w[i] = w[i] - lr * mh / (sqrt(vh) + eps)
         i += 1
+    }
+}
+
+fn dsko_net_new(int dim, int num_layers, int degree, int seed) -> DskoNet {
+    int total_c = dim * (degree + 1)
+    list<DskoLayer> layers = []
+    list<list<float>> m_dpre = []
+    list<list<float>> v_dpre = []
+    list<list<float>> m_coeffs = []
+    list<list<float>> v_coeffs = []
+    list<list<float>> m_alpha = []
+    list<list<float>> v_alpha = []
+
+    int l = 0
+    while (l < num_layers) {
+        DskoLayer layer = dsko_layer_new(dim, degree, 0.5, 0.15, seed + l * 997 + 13)
+        layers.push(layer)
+        m_dpre.push(_dsko_zeros(dim))
+        v_dpre.push(_dsko_zeros(dim))
+        m_coeffs.push(_dsko_zeros(total_c))
+        v_coeffs.push(_dsko_zeros(total_c))
+        m_alpha.push(_dsko_zeros(dim))
+        v_alpha.push(_dsko_zeros(dim))
+        l += 1
+    }
+
+    new DskoNet net()
+    net.dim = dim
+    net.num_layers = num_layers
+    net.degree = degree
+    net.adam_t = 0
+    net.layers = layers
+    net.m_dpre = m_dpre
+    net.v_dpre = v_dpre
+    net.m_coeffs = m_coeffs
+    net.v_coeffs = v_coeffs
+    net.m_alpha = m_alpha
+    net.v_alpha = v_alpha
+    return net
+}
+
+fn dsko_net_forward(DskoNet net, list<float> x) -> list<float> {
+    list<float> h = x
+    int l = 0
+    while (l < net.num_layers) {
+        h = dsko_forward(net.layers[l], h)
+        l += 1
+    }
+    return h
+}
+
+// Run one exact forward+backward+Adam step on MSE loss for the entire DskoNet.
+// Returns pre-update MSE loss.
+fn dsko_net_train_step_adam(DskoNet net, list<float> x, list<float> target, float lr) -> float {
+    int n = net.dim
+    int nl = net.num_layers
+    int deg = net.degree
+    int total_c = n * (deg + 1)
+    if (n <= 0 or nl <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return 0.0
+    }
+    if (x.length() != n or target.length() != n) {
+        return 0.0
+    }
+
+    // Forward pass saving per-layer caches
+    list<DskoCache> caches = []
+    list<float> h = x
+    int l = 0
+    while (l < nl) {
+        DskoCache c = dsko_cache_new()
+        h = dsko_forward_cache(net.layers[l], h, c)
+        caches.push(c)
+        l += 1
+    }
+
+    float loss = dsko_mse_loss(h, target)
+    float inv_n = 2.0 / cast(n, float)
+    list<float> grad = []
+    int i = 0
+    while (i < n) {
+        grad.push((h[i] - target[i]) * inv_n)
+        i += 1
+    }
+
+    // Update Adam timestep and bias-correction factors
+    net.adam_t = net.adam_t + 1
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    float b1t = 1.0
+    float b2t = 1.0
+    int ti = 0
+    while (ti < net.adam_t) {
+        b1t = b1t * b1
+        b2t = b2t * b2
+        ti += 1
+    }
+    float bc1 = 1.0 - b1t
+    float bc2 = 1.0 - b2t
+
+    // Backward pass + per-layer Adam update
+    l = nl - 1
+    while (l >= 0) {
+        list<float> g_dpre = _dsko_zeros(n)
+        list<float> g_coeffs = _dsko_zeros(total_c)
+        list<float> g_alpha = _dsko_zeros(n)
+        list<float> dx = _dsko_zeros(n)
+        dsko_backward_cached(net.layers[l], caches[l], grad, g_dpre, g_coeffs, g_alpha, dx)
+        grad = dx
+
+        DskoLayer lay = net.layers[l]
+        _dsko_adam_vec(lay.d_pre, g_dpre, net.m_dpre[l], net.v_dpre[l], lr, b1, b2, bc1, bc2, eps)
+        _dsko_adam_vec(lay.coeffs, g_coeffs, net.m_coeffs[l], net.v_coeffs[l], lr, b1, b2, bc1, bc2, eps)
+        _dsko_adam_vec(lay.alpha, g_alpha, net.m_alpha[l], net.v_alpha[l], lr, b1, b2, bc1, bc2, eps)
+        l -= 1
     }
 
     return loss
