@@ -1,0 +1,292 @@
+// Pure-SN 750K+ Zero-Matrix DSKO-v3 Sequence Language Model Trainer & Evaluator
+//
+// 100% Pure SNlang (.sn compiled with ./snc -O 2) — NO Python, NO PyTorch, NO C cheats!
+// ZERO N x N weight matrices and ZERO T x T attention matrices!
+//
+// Compile & run:
+//   ./snc examples/dsko_v3_750k_lm.sn -O 2 -o /tmp/dsko_v3_750k_lm && /tmp/dsko_v3_750k_lm
+
+use std.math
+use std.file
+use std.time
+use dsko.dsko
+
+fn _abs_f(float x) -> float {
+    if (x < 0.0) { return 0.0 - x }
+    return x
+}
+
+fn _build_vocab(str text) -> list<int> {
+    list<int> vocab_bytes = []
+    ptr ba = bytearray_new(text.length())
+    bytearray_append_str(ba, text)
+    int n = text.length()
+    int i = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        bool found = false
+        int j = 0
+        while (j < vocab_bytes.length()) {
+            if (vocab_bytes[j] == b) {
+                found = true
+                stop
+            }
+            j += 1
+        }
+        if (not found) {
+            vocab_bytes.push(b)
+        }
+        i += 1
+    }
+    return vocab_bytes
+}
+
+fn _encode_text(str text, list<int> vocab_bytes) -> list<int> {
+    list<int> ids = []
+    ptr ba = bytearray_new(text.length())
+    bytearray_append_str(ba, text)
+    int n = text.length()
+    int v_sz = vocab_bytes.length()
+    int i = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        int tok = 0
+        int j = 0
+        while (j < v_sz) {
+            if (vocab_bytes[j] == b) {
+                tok = j
+                stop
+            }
+            j += 1
+        }
+        ids.push(tok)
+        i += 1
+    }
+    return ids
+}
+
+fn _decode_tokens(list<int> ids, list<int> vocab_bytes) -> str {
+    ptr sb = sb_new(ids.length() + 16)
+    int v_sz = vocab_bytes.length()
+    int i = 0
+    while (i < ids.length()) {
+        int id = ids[i]
+        if (id >= 0 and id < v_sz) {
+            sb_append_byte(sb, vocab_bytes[id])
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn _take_prefix(str s, int limit) -> str {
+    if (s.length() <= limit) { return s }
+    return s.slice(0, limit)
+}
+
+fn _max_param_diff_v3(DskoV3LM a, DskoV3LM b) -> float {
+    float md = 0.0
+    int i = 0
+    while (i < a.emb.length()) {
+        float d = _abs_f(a.emb[i] - b.emb[i])
+        if (d > md) { md = d }
+        i += 1
+    }
+    i = 0
+    while (i < a.out_bias.length()) {
+        float d = _abs_f(a.out_bias[i] - b.out_bias[i])
+        if (d > md) { md = d }
+        i += 1
+    }
+    i = 0
+    while (i < a.mem.a.length()) {
+        float d1 = _abs_f(a.mem.a[i] - b.mem.a[i])
+        float d2 = _abs_f(a.mem.b[i] - b.mem.b[i])
+        float d3 = _abs_f(a.mem.d_k[i] - b.mem.d_k[i])
+        float d4 = _abs_f(a.mem.d_v[i] - b.mem.d_v[i])
+        float d5 = _abs_f(a.mem.g_m[i] - b.mem.g_m[i])
+        if (d1 > md) { md = d1 }
+        if (d2 > md) { md = d2 }
+        if (d3 > md) { md = d3 }
+        if (d4 > md) { md = d4 }
+        if (d5 > md) { md = d5 }
+        i += 1
+    }
+    int l = 0
+    while (l < a.num_layers) {
+        DskoV3Layer la = a.layers[l]
+        DskoV3Layer lb = b.layers[l]
+        i = 0
+        while (i < la.d_pre.length()) {
+            float d1 = _abs_f(la.d_pre[i] - lb.d_pre[i])
+            float d2 = _abs_f(la.gamma[i] - lb.gamma[i])
+            float d3 = _abs_f(la.alpha[i] - lb.alpha[i])
+            float d4 = _abs_f(la.haar_xi[i] - lb.haar_xi[i])
+            if (d1 > md) { md = d1 }
+            if (d2 > md) { md = d2 }
+            if (d3 > md) { md = d3 }
+            if (d4 > md) { md = d4 }
+            i += 1
+        }
+        i = 0
+        while (i < la.coeffs.length()) {
+            float dc = _abs_f(la.coeffs[i] - lb.coeffs[i])
+            if (dc > md) { md = dc }
+            i += 1
+        }
+        l += 1
+    }
+    return md
+}
+
+fn main() {
+    str repo = "/working_dir/c_d06ac21454ecc5d4/DoshLang-SNC"
+    str d_lang = ""
+    str d_mem = ""
+    str d_wave = ""
+    str d_sys = ""
+    error e1 = none
+    error e2 = none
+    error e3 = none
+    error e4 = none
+    d_lang, e1 = read(repo + "/docs/LANGUAGE.md")
+    d_mem, e2 = read(repo + "/docs/MEMORY_SAFETY.md")
+    d_wave, e3 = read(repo + "/docs/WAVE_PARALLEL.md")
+    d_sys, e4 = read(repo + "/docs/SYSTEMS_GUIDE.md")
+    if (e1 != none or e2 != none or e3 != none or e4 != none) {
+        print("ERROR: failed to read corpus docs")
+        return
+    }
+
+    str s_lang = _take_prefix(d_lang, 10000)
+    str s_mem = _take_prefix(d_mem, 8000)
+    str s_wave = d_wave
+    str s_sys = _take_prefix(d_sys, 8000)
+    str corpus = s_lang + "\n" + s_mem + "\n" + s_wave + "\n" + s_sys
+
+    list<int> vocab_bytes = _build_vocab(corpus)
+    list<int> all_ids = _encode_text(corpus, vocab_bytes)
+    int vocab_size = vocab_bytes.length()
+    int total_chars = all_ids.length()
+
+    int split_idx = (total_chars * 90) / 100
+    list<int> train_in = []
+    list<int> train_tg = []
+    list<int> val_in = []
+    list<int> val_tg = []
+
+    int i = 0
+    while (i < split_idx - 1) {
+        train_in.push(all_ids[i])
+        train_tg.push(all_ids[i + 1])
+        i += 1
+    }
+    i = split_idx
+    while (i < total_chars - 1) {
+        val_in.push(all_ids[i])
+        val_tg.push(all_ids[i + 1])
+        i += 1
+    }
+
+    // Zero-Matrix 811K+ Architecture:
+    //   dim = 2048, K = 24, num_layers = 10
+    //   Backbone (~75% of params!): 10 * 2048 * (24 + 5) = 593,920 + 10,240 fw = 604,160
+    //   Tied emb (vocab * 2048) + out_bias (vocab)
+    int dim = 2048
+    int num_layers = 10
+    int degree = 24
+    DskoV3LM lm = dsko_v3_lm_new(vocab_size, dim, num_layers, degree, 2027)
+    int total_params = dsko_v3_lm_param_count(lm)
+    int emb_params = vocab_size * dim
+    int fw_params = dim * 5
+    int bb_params = num_layers * dim * (degree + 5)
+
+    // Fast 512-char validation slice for periodic checkpointing
+    list<int> val_fast_in = []
+    list<int> val_fast_tg = []
+    int vf_len = val_in.length()
+    if (vf_len > 512) { vf_len = 512 }
+    i = 0
+    while (i < vf_len) {
+        val_fast_in.push(val_in[i])
+        val_fast_tg.push(val_tg[i])
+        i += 1
+    }
+
+    print("=== Pure-SN 750K+ Zero-Matrix DSKO-v3 Language Model ===")
+    print("Corpus files: docs/LANGUAGE.md (" + cast(s_lang.length(), str) + "), docs/MEMORY_SAFETY.md (" + cast(s_mem.length(), str) + "), docs/WAVE_PARALLEL.md (" + cast(s_wave.length(), str) + "), docs/SYSTEMS_GUIDE.md (" + cast(s_sys.length(), str) + ")")
+    print("Total chars: " + cast(total_chars, str) + " | Vocab: " + cast(vocab_size, str) + " | Train: " + cast(train_in.length(), str) + " | Val: " + cast(val_in.length(), str) + " (fast_eval=" + cast(vf_len, str) + ")")
+    print("Arch: DskoV3LM(vocab=" + cast(vocab_size, str) + ", dim=" + cast(dim, str) + ", layers=" + cast(num_layers, str) + ", K=" + cast(degree, str) + ")")
+    print("Params: total=" + cast(total_params, str) + " (emb_tied=" + cast(emb_params, str) + ", out_bias=" + cast(vocab_size, str) + ", fast_weight=" + cast(fw_params, str) + ", dsko_v3_backbone=" + cast(bb_params, str) + ") | Dense matrices: 0")
+    print("Backbone ratio: " + cast((bb_params + fw_params) * 100 / total_params, str) + "%")
+
+    // Well-conditioned training config for 2 vCPUs with real convergence
+    int epochs = 6
+    int seq_len = 32
+    int steps_per_epoch = 60
+    float base_lr = 0.003
+    float min_lr = 0.0005
+    float wd_cheb = 0.01
+    float max_grad_norm = 1.0
+
+    int t_start = now_ms()
+    list<float> summary = dsko_v3_lm_train_arena(
+        lm, train_in, train_tg, val_fast_in, val_fast_tg,
+        epochs, seq_len, steps_per_epoch,
+        base_lr, min_lr, wd_cheb, max_grad_norm,
+        1, t_start
+    )
+    int total_ms = now_ms() - t_start
+    print("Arena training finished in " + cast(total_ms, str) + " ms | total_tokens=" + cast(cast(summary[4], int), str))
+    print("Best fast-val: loss=" + cast(summary[0], str) + " ppl=" + cast(exp(summary[0]), str) + " acc=" + cast(summary[1] * 100.0, str) + "%")
+
+    // Save BEST validation checkpoint
+    str model_dir = repo + "/innovation_labs/models"
+    error dir_err = ensure_dir(model_dir)
+    if (dir_err != none) {
+        print("ERROR ensure_dir failed")
+        return
+    }
+    str model_path = model_dir + "/dsko_v3_750k.dsko"
+    error save_err = dsko_v3_lm_save(lm, model_path)
+    if (save_err != none) {
+        print("ERROR save failed")
+        return
+    }
+    print("Saved checkpoint: " + model_path)
+
+    // Reload into a brand-new DskoV3LM instance and verify exact match
+    DskoV3LM reloaded = dsko_v3_lm_new(2, 0, 1, 0, 0)
+    error load_err = none
+    reloaded, load_err = dsko_v3_lm_load(model_path)
+    if (load_err != none) {
+        print("ERROR load failed")
+        return
+    }
+    float diff = _max_param_diff_v3(lm, reloaded)
+    print("Reload verification: max_param_diff=" + cast(diff, str) + " (< 1e-6: " + cast(diff < 1e-6, str) + ")")
+
+    // Full held-out validation eval on reloaded model
+    list<float> full_ev = dsko_v3_lm_eval(reloaded, val_in, val_tg)
+    print("Full held-out val (" + cast(val_in.length(), str) + " chars): loss=" + cast(full_ev[0], str) + " ppl=" + cast(exp(full_ev[0]), str) + " acc=" + cast(full_ev[1] * 100.0, str) + "%")
+
+    // Generate real continuations for 5 prompts from the RELOADED 750K+ pure-SN model
+    print("=== Autoregressive Generation (Reloaded 750K+ Pure-SN DSKO-v3) ===")
+    list<str> prompts = []
+    prompts.push("SNlang is ")
+    prompts.push("Memory safety ")
+    prompts.push("wave (tid in ")
+    prompts.push("region \{ ")
+    prompts.push("fn main() \{ ")
+
+    int p_idx = 0
+    while (p_idx < prompts.length()) {
+        str p_txt = prompts[p_idx]
+        list<int> p_ids = _encode_text(p_txt, vocab_bytes)
+        list<int> gen_ids = dsko_v3_lm_generate(reloaded, p_ids, 64, 0.0, 200 + p_idx * 31)
+        str gen_txt = _decode_tokens(gen_ids, vocab_bytes)
+        print("Prompt " + cast(p_idx + 1, str) + ": \"" + p_txt + "\"")
+        print("  -> \"" + gen_txt + "\"")
+        p_idx += 1
+    }
+}

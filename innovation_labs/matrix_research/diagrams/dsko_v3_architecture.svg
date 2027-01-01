@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="960" height="520" fill="#f8fafc" rx="8"/>
+  <rect x="12" y="12" width="936" height="496" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" rx="8"/>
+
+  <!-- Title Header -->
+  <text x="32" y="42" font-size="17" font-weight="700" fill="#0f172a">DSKO-v3 Multi-Resolution Dyadic Spectral-Plasticity Layer (Zero Matrices)</text>
+  <text x="32" y="61" font-size="11.5" fill="#475569">Hybrid Haar DWT (O(N)) + Walsh-Hadamard (O(N log N)) + Paired-Mode Spectral Gate (i ⊕ 1) + Online Delta-Rule Fast-Weight Memory</text>
+  <line x1="32" y1="72" x2="928" y2="72" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Container Panels -->
+  <!-- Spectral-Kolmogorov Branch Panel -->
+  <rect x="172" y="88" width="668" height="222" fill="#eff6ff" fill-opacity="0.55" stroke="#bfdbfe" stroke-width="1.2" stroke-dasharray="5,3" rx="6"/>
+  <text x="184" y="106" font-size="10.5" font-weight="700" fill="#1e40af" letter-spacing="0.4">MULTI-RESOLUTION SPECTRAL-KOLMOGOROV MIXER  [N(K+6) params/layer, 0 matrices]</text>
+
+  <!-- Fast-Weight Plasticity Branch Panel -->
+  <rect x="172" y="324" width="668" height="122" fill="#f0fdfa" fill-opacity="0.7" stroke="#99f6e4" stroke-width="1.2" stroke-dasharray="5,3" rx="6"/>
+  <text x="184" y="342" font-size="10.5" font-weight="700" fill="#0f766e" letter-spacing="0.4">TEST-TIME DYADIC FAST-WEIGHT MEMORY (ONLINE DELTA-RULE)  [+5N params, O(N) L1d State S_t]</text>
+
+  <!-- Input Node -->
+  <rect x="28" y="218" width="58" height="44" fill="#0f172a" rx="6"/>
+  <text x="57" y="237" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">x_t</text>
+  <text x="57" y="252" font-size="9.5" fill="#cbd5e1" text-anchor="middle">ℝ^N</text>
+
+  <!-- RMSNorm Node -->
+  <rect x="102" y="218" width="56" height="44" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.2" rx="6"/>
+  <text x="130" y="237" font-size="10" font-weight="700" fill="#0f172a" text-anchor="middle">RMS</text>
+  <text x="130" y="251" font-size="9.5" fill="#334155" text-anchor="middle">Norm</text>
+
+  <line x1="86" y1="240" x2="100" y2="240" stroke="#334155" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Residual Skip (Top) -->
+  <path d="M 57 218 L 57 78 L 872 78 L 872 222" fill="none" stroke="#b45309" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <rect x="408" y="69" width="128" height="17" fill="#fef3c7" stroke="#f59e0b" stroke-width="1" rx="4"/>
+  <text x="472" y="81" font-size="9.5" font-weight="600" fill="#92400e" text-anchor="middle">Residual Skip: α ⊙ x_t</text>
+
+  <!-- Branch Fan-out from RMSNorm -->
+  <circle cx="164" cy="240" r="3" fill="#334155"/>
+  <line x1="158" y1="240" x2="164" y2="240" stroke="#334155" stroke-width="1.5"/>
+  <!-- To Global FWHT -->
+  <path d="M 164 240 L 164 152 L 190 152" fill="none" stroke="#1d4ed8" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <!-- To Local Haar -->
+  <path d="M 164 240 L 164 226 L 190 226" fill="none" stroke="#1d4ed8" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <!-- To Fast-Weight Branch -->
+  <path d="M 164 240 L 164 388 L 190 388" fill="none" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arrow-teal)"/>
+
+  <!-- Global FWHT Box -->
+  <rect x="192" y="126" width="124" height="52" fill="#ffffff" stroke="#2563eb" stroke-width="1.4" rx="5"/>
+  <text x="254" y="144" font-size="10.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">Global FWHT</text>
+  <text x="254" y="159" font-size="9.5" fill="#1e40af" text-anchor="middle">H̃_N (d_pre ⊙ x̃_t)</text>
+  <text x="254" y="172" font-size="8.5" fill="#64748b" text-anchor="middle">O(N log N) · AVX-512</text>
+
+  <!-- Local Haar DWT Box -->
+  <rect x="192" y="200" width="124" height="52" fill="#ffffff" stroke="#2563eb" stroke-width="1.4" rx="5"/>
+  <text x="254" y="218" font-size="10.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">Local Haar DWT</text>
+  <text x="254" y="233" font-size="9.5" fill="#1e40af" text-anchor="middle">W_N (d_w ⊙ x̃_t)</text>
+  <text x="254" y="246" font-size="8.5" fill="#64748b" text-anchor="middle">O(N) · multi-scale</text>
+
+  <!-- Learned Basis Mixer -->
+  <rect x="344" y="158" width="96" height="60" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.4" rx="5"/>
+  <text x="392" y="177" font-size="10" font-weight="700" fill="#1e3a8a" text-anchor="middle">Basis Mixer</text>
+  <text x="392" y="192" font-size="9" fill="#1e40af" text-anchor="middle">(1−η)z^(g) + ηz^(w)</text>
+  <text x="392" y="206" font-size="8.5" fill="#334155" text-anchor="middle">η = σ(ξ) ∈ (0,1)^N</text>
+
+  <path d="M 316 152 L 330 152 L 330 176 L 342 176" fill="none" stroke="#1d4ed8" stroke-width="1.3" marker-end="url(#arrow-blue)"/>
+  <path d="M 316 226 L 330 226 L 330 202 L 342 202" fill="none" stroke="#1d4ed8" stroke-width="1.3" marker-end="url(#arrow-blue)"/>
+  <text x="328" y="146" font-size="8.5" fill="#1e40af" text-anchor="middle">z^(g)</text>
+  <text x="328" y="240" font-size="8.5" fill="#1e40af" text-anchor="middle">z^(w)</text>
+
+  <!-- Chebyshev Map Box -->
+  <rect x="466" y="140" width="120" height="54" fill="#ffffff" stroke="#2563eb" stroke-width="1.4" rx="5"/>
+  <text x="526" y="158" font-size="10.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">Chebyshev Map</text>
+  <text x="526" y="173" font-size="9.5" fill="#1e40af" text-anchor="middle">u = tanh(z)</text>
+  <text x="526" y="186" font-size="8.5" fill="#475569" text-anchor="middle">v_i = Σ c_{i,k} T_k(u_i)</text>
+
+  <!-- Paired-Mode Spectral Gate Box -->
+  <rect x="466" y="218" width="120" height="56" fill="#fef9c3" stroke="#ca8a04" stroke-width="1.4" rx="5"/>
+  <text x="526" y="236" font-size="10" font-weight="700" fill="#854d0e" text-anchor="middle">Paired Gate (i ⊕ 1)</text>
+  <text x="526" y="251" font-size="9.5" fill="#a16207" text-anchor="middle">s_i = σ(γ_i · z_{i⊕1})</text>
+  <text x="526" y="264" font-size="8.5" fill="#713f12" text-anchor="middle">Same 64B cache line</text>
+
+  <!-- Arrows from Basis Mixer to Chebyshev and Gate -->
+  <path d="M 440 188 L 452 188 L 452 167 L 464 167" fill="none" stroke="#1d4ed8" stroke-width="1.3" marker-end="url(#arrow-blue)"/>
+  <path d="M 452 188 L 452 246 L 464 246" fill="none" stroke="#b45309" stroke-width="1.3" marker-end="url(#arrow-amber)"/>
+  <text x="454" y="159" font-size="8.5" font-weight="600" fill="#1e40af">z</text>
+
+  <!-- Multiply Node (v̂_i = s_i * v_i) -->
+  <circle cx="624" cy="196" r="15" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="624" y="200" font-size="13" font-weight="700" fill="#1e3a8a" text-anchor="middle">⊙</text>
+  <text x="624" y="224" font-size="8.5" fill="#334155" text-anchor="middle">v̂ = s⊙v</text>
+
+  <path d="M 586 167 L 624 167 L 624 179" fill="none" stroke="#1d4ed8" stroke-width="1.3" marker-end="url(#arrow-blue)"/>
+  <path d="M 586 246 L 605 246 L 605 196 L 607 196" fill="none" stroke="#b45309" stroke-width="1.3" marker-end="url(#arrow-amber)"/>
+
+  <!-- Dual Synthesis Transform Box -->
+  <rect x="668" y="148" width="152" height="96" fill="#ffffff" stroke="#2563eb" stroke-width="1.4" rx="5"/>
+  <text x="744" y="168" font-size="10.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">Dual Synthesis</text>
+  <line x1="680" y1="176" x2="808" y2="176" stroke="#dbeafe" stroke-width="1"/>
+  <text x="744" y="193" font-size="9.5" fill="#1e40af" text-anchor="middle">(1−η) ⊙ H̃_N v̂</text>
+  <text x="744" y="208" font-size="9.5" fill="#1e40af" text-anchor="middle">+ η ⊙ W_N^T v̂</text>
+  <text x="744" y="226" font-size="8.2" fill="#64748b" text-anchor="middle">Exact adjoint W_N^T (O(N))</text>
+  <text x="744" y="237" font-size="8.2" fill="#64748b" text-anchor="middle">Symmetric H̃_N^T = H̃_N</text>
+
+  <line x1="639" y1="196" x2="666" y2="196" stroke="#1d4ed8" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+
+  <!-- Fast-Weight Plasticity Branch Boxes -->
+  <rect x="192" y="356" width="152" height="72" fill="#ffffff" stroke="#0f766e" stroke-width="1.4" rx="5"/>
+  <text x="268" y="374" font-size="10" font-weight="700" fill="#0f766e" text-anchor="middle">Walsh Projections</text>
+  <text x="268" y="389" font-size="9" fill="#115e59" text-anchor="middle">q_t = H̃_N(d_q ⊙ x̃_t)</text>
+  <text x="268" y="402" font-size="9" fill="#115e59" text-anchor="middle">k_t = tanh(H̃_N(d_k ⊙ x̃_t))</text>
+  <text x="268" y="415" font-size="9" fill="#115e59" text-anchor="middle">v_t = H̃_N(d_v ⊙ x̃_t)</text>
+
+  <rect x="378" y="356" width="250" height="72" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5" rx="5"/>
+  <text x="503" y="374" font-size="10.2" font-weight="700" fill="#134e4a" text-anchor="middle">Online Delta-Rule Fast-Weight State S_t</text>
+  <text x="503" y="391" font-size="9.2" font-weight="600" fill="#0f766e" text-anchor="middle">S_t = (λ − β⊙k_t²) ⊙ S_{t−1} + β⊙k_t⊙v_t</text>
+  <text x="503" y="406" font-size="8.6" fill="#115e59" text-anchor="middle">λ = σ(a), β = λ⊙σ(b)  ⇒  0 &lt; ρ_{t,i} &lt; λ_i &lt; 1</text>
+  <text x="503" y="420" font-size="8.3" fill="#475569" text-anchor="middle">L1d-resident: 16 KiB @ N=2048 (33.3% of 48 KiB)</text>
+
+  <rect x="668" y="362" width="152" height="60" fill="#ffffff" stroke="#0f766e" stroke-width="1.4" rx="5"/>
+  <text x="744" y="382" font-size="10" font-weight="700" fill="#0f766e" text-anchor="middle">Associative Readout</text>
+  <text x="744" y="398" font-size="9.5" fill="#115e59" text-anchor="middle">r_t = H̃_N(S_t ⊙ q_t)</text>
+  <text x="744" y="412" font-size="8.4" fill="#64748b" text-anchor="middle">O(N log N) · No KV cache</text>
+
+  <line x1="344" y1="392" x2="376" y2="392" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arrow-teal)"/>
+  <line x1="628" y1="392" x2="666" y2="392" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arrow-teal)"/>
+
+  <!-- Output Sum Node -->
+  <circle cx="872" cy="240" r="16" fill="#0f172a"/>
+  <text x="872" y="245" font-size="15" font-weight="700" fill="#ffffff" text-anchor="middle">+</text>
+
+  <!-- Synthesis to Sum -->
+  <path d="M 820 196 L 844 196 L 844 240 L 854 240" fill="none" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <!-- Readout to Sum -->
+  <path d="M 820 392 L 872 392 L 872 258" fill="none" stroke="#0f766e" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
+  <text x="846" y="385" font-size="8.8" font-weight="600" fill="#0f766e">r_t</text>
+
+  <!-- Output y_t -->
+  <line x1="888" y1="240" x2="900" y2="240" stroke="#334155" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="902" y="220" width="38" height="40" fill="#0f172a" rx="5"/>
+  <text x="921" y="238" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="middle">y_t</text>
+  <text x="921" y="252" font-size="8.5" fill="#cbd5e1" text-anchor="middle">ℝ^N</text>
+
+  <!-- Summary Footer Bar -->
+  <rect x="28" y="458" width="904" height="38" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" rx="5"/>
+  <text x="44" y="475" font-size="9.8" font-weight="700" fill="#0f172a">DSKO-v3 Totals per Layer:</text>
+  <text x="192" y="475" font-size="9.8" fill="#334155">Params = N(K + 11)  ·  30,720 @ N=2048, K=4 (240 KiB FP64, 11.7% L2)</text>
+  <text x="560" y="475" font-size="9.8" fill="#334155">State = O(N)  ·  16 KiB/layer (L1d-resident)</text>
+  <text x="44" y="490" font-size="9" fill="#475569">0 dense N×N weight matrices  ·  0 T×T attention matrices  ·  Exact adjoints &amp; Sobolev k²-weighted AdamW on c_{i,k} (k ≥ 1)  ·  O(1) incremental bias correction</text>
+</svg>

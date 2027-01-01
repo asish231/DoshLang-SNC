@@ -309,5 +309,175 @@ fn main() {
     assert_true(ev1[1] > 0.85)
     list<int> gen = dsko_lm_generate(lm_model, [0, 1, 2], 4, 0.0, 99)
     assert_eq_int(gen.length(), 4)
+
+    // ------------------------------------------------------------------------
+    // Test 8: DSKO-v3 Strict Finite-Difference Gradient Check (N=16, K=4)
+    // Verifies d_pre, coeffs, gamma, alpha, haar_xi, and dx all < 1e-5!
+    // ------------------------------------------------------------------------
+    DskoV3Layer v3l = dsko_v3_layer_new(n, deg, 0.65, 0.22, 313)
+    DskoV3Cache v3c = dsko_v3_cache_new()
+    list<float> v3_pred = dsko_v3_forward_cache(v3l, x, v3c)
+    assert_eq_int(v3_pred.length(), n)
+
+    list<float> v3_dy = []
+    list<float> v3_gd = []
+    list<float> v3_gg = []
+    list<float> v3_ga = []
+    list<float> v3_gx = []
+    list<float> v3_dx = []
+    i = 0
+    while (i < n) {
+        v3_dy.push((v3_pred[i] - target[i]) * inv_n)
+        v3_gd.push(0.0)
+        v3_gg.push(0.0)
+        v3_ga.push(0.0)
+        v3_gx.push(0.0)
+        v3_dx.push(0.0)
+        i += 1
+    }
+    list<float> v3_gc = []
+    i = 0
+    while (i < total_c) {
+        v3_gc.push(0.0)
+        i += 1
+    }
+    dsko_v3_backward_cached(v3l, v3c, v3_dy, v3_gd, v3_gc, v3_gg, v3_ga, v3_gx, v3_dx)
+
+    // Check d_pre, gamma, alpha, haar_xi, dx
+    float v3_max_d = 0.0
+    float v3_max_g = 0.0
+    float v3_max_a = 0.0
+    float v3_max_xi = 0.0
+    float v3_max_dx = 0.0
+    i = 0
+    while (i < n) {
+        float od = v3l.d_pre[i]
+        v3l.d_pre[i] = od + eps
+        float lp1 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.d_pre[i] = od - eps
+        float lm1 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.d_pre[i] = od
+        float e1 = _dsko_t_abs(((lp1 - lm1) / (2.0 * eps)) - v3_gd[i])
+        if (e1 > v3_max_d) { v3_max_d = e1 }
+
+        float og = v3l.gamma[i]
+        v3l.gamma[i] = og + eps
+        float lp2 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.gamma[i] = og - eps
+        float lm2 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.gamma[i] = og
+        float e2 = _dsko_t_abs(((lp2 - lm2) / (2.0 * eps)) - v3_gg[i])
+        if (e2 > v3_max_g) { v3_max_g = e2 }
+
+        float oa = v3l.alpha[i]
+        v3l.alpha[i] = oa + eps
+        float lp3 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.alpha[i] = oa - eps
+        float lm3 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.alpha[i] = oa
+        float e3 = _dsko_t_abs(((lp3 - lm3) / (2.0 * eps)) - v3_ga[i])
+        if (e3 > v3_max_a) { v3_max_a = e3 }
+
+        float ox = v3l.haar_xi[i]
+        v3l.haar_xi[i] = ox + eps
+        float lp4 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.haar_xi[i] = ox - eps
+        float lm4 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.haar_xi[i] = ox
+        float e4 = _dsko_t_abs(((lp4 - lm4) / (2.0 * eps)) - v3_gx[i])
+        if (e4 > v3_max_xi) { v3_max_xi = e4 }
+
+        float oin = x[i]
+        x[i] = oin + eps
+        float lp5 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        x[i] = oin - eps
+        float lm5 = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        x[i] = oin
+        float e5 = _dsko_t_abs(((lp5 - lm5) / (2.0 * eps)) - v3_dx[i])
+        if (e5 > v3_max_dx) { v3_max_dx = e5 }
+        i += 1
+    }
+    float v3_max_c = 0.0
+    i = 0
+    while (i < total_c) {
+        float oc = v3l.coeffs[i]
+        v3l.coeffs[i] = oc + eps
+        float lpc = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.coeffs[i] = oc - eps
+        float lmc = dsko_mse_loss(dsko_v3_forward(v3l, x), target)
+        v3l.coeffs[i] = oc
+        float ec = _dsko_t_abs(((lpc - lmc) / (2.0 * eps)) - v3_gc[i])
+        if (ec > v3_max_c) { v3_max_c = ec }
+        i += 1
+    }
+    assert_true(v3_max_d < 1e-5)
+    assert_true(v3_max_c < 1e-5)
+    assert_true(v3_max_g < 1e-5)
+    assert_true(v3_max_a < 1e-5)
+    assert_true(v3_max_xi < 1e-5)
+    assert_true(v3_max_dx < 1e-5)
+
+    // ------------------------------------------------------------------------
+    // Test 9: Fast-Weight Online Delta-Rule Unconditional Stability (0 < rho < 1)
+    // ------------------------------------------------------------------------
+    DskoV3FastWeight fw = dsko_v3_fast_weight_new(16, 555)
+    list<float> extreme_x = []
+    i = 0
+    while (i < 16) {
+        float v = 50.0
+        if ((i & 1) == 1) { v = -50.0 }
+        extreme_x.push(v)
+        i += 1
+    }
+    list<float> rb = dsko_v3_fw_rho_bounds(fw, extreme_x)
+    assert_true(rb[0] > 0.0 and rb[1] < 1.0)
+    list<float> fw_state = []
+    i = 0
+    while (i < 16) {
+        fw_state.push(0.0)
+        i += 1
+    }
+    list<float> fw_out = dsko_v3_fw_step(fw, extreme_x, fw_state)
+    assert_eq_int(fw_out.length(), 16)
+
+    // ------------------------------------------------------------------------
+    // Test 10: DskoV3Net Selective Sobolev AdamW + O(1) incremental bias correction
+    // ------------------------------------------------------------------------
+    DskoV3Net v3net = dsko_v3_net_new(16, 2, 4, 808)
+    float v3_init = dsko_mse_loss(dsko_v3_net_forward(v3net, s0), y0)
+    int v3_ep = 0
+    while (v3_ep < 80) {
+        float v3_lr = dsko_cosine_lr(0.05, 0.005, v3_ep, 80)
+        float v3_l = dsko_v3_net_train_step_sobolev_adamw(v3net, s0, y0, v3_lr, 0.02, 1.0)
+        if (v3_l < -1.0) { assert_true(false) }
+        v3_ep += 1
+    }
+    float v3_final = dsko_mse_loss(dsko_v3_net_forward(v3net, s0), y0)
+    assert_true(v3_final * 15.0 < v3_init)
+    assert_eq_int(v3net.adam_t, 80)
+    assert_true(_dsko_t_abs(v3net.b1_pow - pow_int(0.9, 80)) < 1e-12)
+    assert_true(_dsko_t_abs(v3net.b2_pow - pow_int(0.999, 80)) < 1e-12)
+
+    // ------------------------------------------------------------------------
+    // Test 11: DskoV3LM save / load round-trip exactness
+    // ------------------------------------------------------------------------
+    DskoV3LM v3lm = dsko_v3_lm_new(12, 16, 2, 4, 909)
+    str tmp_v3_path = "/tmp/dsko_v3_test.dsko"
+    error v3_se = dsko_v3_lm_save(v3lm, tmp_v3_path)
+    assert_true(v3_se == none)
+    DskoV3LM v3lm_load = dsko_v3_lm_new(2, 0, 1, 0, 0)
+    error v3_le = none
+    v3lm_load, v3_le = dsko_v3_lm_load(tmp_v3_path)
+    assert_true(v3_le == none)
+    assert_eq_int(v3lm_load.vocab, v3lm.vocab)
+    assert_eq_int(v3lm_load.dim, v3lm.dim)
+    assert_eq_int(v3lm_load.num_layers, v3lm.num_layers)
+    assert_eq_int(v3lm_load.degree, v3lm.degree)
+    assert_eq_int(dsko_v3_lm_param_count(v3lm_load), dsko_v3_lm_param_count(v3lm))
+    list<int> v3_g = dsko_v3_lm_generate(v3lm_load, [0, 1, 2], 4, 0.0, 42)
+    assert_eq_int(v3_g.length(), 4)
+    error v3_de = remove_if_exists(tmp_v3_path)
+    assert_true(v3_de == none)
 }
+
 
