@@ -1,0 +1,983 @@
+// yaml — fast byte-level YAML parser, serializer, file loader, and parallel batch parser for SNlang.
+// Supports:
+//   - Flattened dotted keys (`a.b.c`) with O(1) map index lookup and ordered key preservation
+//   - Nested indentation-based mappings (tracked via indent stack)
+//   - Block sequences (`- item`) under a parent key
+//   - Inline flow lists (`[a, b, c]` and `[]`)
+//   - `#` full-line and inline comments (respecting `"..."` and `'...'` quotes)
+//   - Double-quoted strings with \n, \t, \r, \", \\ escapes and single-quoted literal strings
+//   - Document markers (`---`, `...`) skipped cleanly
+//   - Deterministic encoding via `encode_yaml(doc)`
+//   - File loading via `load_yaml_file(path)`
+//   - Parallel batch parsing via `parse_yaml_batch(sources)` using `nursery`
+
+use std.file
+
+// ============================================================================
+// Pure Byte / Character Helpers
+// ============================================================================
+
+@pure
+fn _yaml_is_ws_h(int b) -> bool {
+    return b == 32 or b == 9 or b == 13
+}
+
+@pure
+fn _yaml_is_ws_byte(int b) -> bool {
+    return b == 32 or b == 9 or b == 13 or b == 10
+}
+
+@pure
+fn _yaml_is_digit(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn _yaml_to_lower_byte(int b) -> int {
+    if (b >= 65 and b <= 90) {
+        return b + 32
+    }
+    return b
+}
+
+@pure
+fn _yaml_is_quote(int b) -> bool {
+    return b == 34 or b == 39
+}
+
+fn _yaml_trim_bytes_range(ptr ba, int lo, int hi) -> (int, int) {
+    int a = lo
+    int b = hi
+    while (a < b and _yaml_is_ws_h(bytearray_get(ba, a))) {
+        a += 1
+    }
+    while (b > a and _yaml_is_ws_h(bytearray_get(ba, b - 1))) {
+        b -= 1
+    }
+    return (a, b)
+}
+
+fn _yaml_slice_to_str(ptr ba, int lo, int hi) -> str {
+    if (lo >= hi) {
+        return ""
+    }
+    ptr sb = sb_new(hi - lo)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn _yaml_trim_lower(str raw) -> str {
+    int n = raw.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, raw)
+    int lo = 0
+    int hi = n
+    lo, hi = _yaml_trim_bytes_range(ba, lo, hi)
+    if (lo >= hi) {
+        return ""
+    }
+    ptr sb = sb_new(hi - lo)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, _yaml_to_lower_byte(bytearray_get(ba, i)))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn _yaml_parse_int_or(str raw, int fallback) -> int {
+    int n = raw.length()
+    if (n == 0) {
+        return fallback
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, raw)
+    int lo = 0
+    int hi = n
+    lo, hi = _yaml_trim_bytes_range(ba, lo, hi)
+    if (lo >= hi) {
+        return fallback
+    }
+    bool neg = false
+    int i = lo
+    int first = bytearray_get(ba, i)
+    if (first == 45) {
+        neg = true
+        i += 1
+    } else if (first == 43) {
+        i += 1
+    }
+    if (i >= hi) {
+        return fallback
+    }
+    int acc = 0
+    bool saw_digit = false
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b == 95) {
+            i += 1
+            skip
+        }
+        if (not _yaml_is_digit(b)) {
+            return fallback
+        }
+        acc = acc * 10 + (b - 48)
+        saw_digit = true
+        i += 1
+    }
+    if (not saw_digit) {
+        return fallback
+    }
+    if (neg) {
+        return 0 - acc
+    }
+    return acc
+}
+
+fn _yaml_is_doc_marker(ptr ba, int lo, int hi) -> bool {
+    int len = hi - lo
+    if (len != 3) {
+        return false
+    }
+    int b0 = bytearray_get(ba, lo)
+    int b1 = bytearray_get(ba, lo + 1)
+    int b2 = bytearray_get(ba, lo + 2)
+    if (b0 == 45 and b1 == 45 and b2 == 45) {
+        return true
+    }
+    if (b0 == 46 and b1 == 46 and b2 == 46) {
+        return true
+    }
+    return false
+}
+
+// ============================================================================
+// Document Blueprint
+// ============================================================================
+
+blueprint YamlDoc {
+    list<str> key_order = []
+    list<str> entry_vals = []
+    map<str, int> index_map = {}
+    map<str, list<str>> lists = {}
+    map<str, bool> is_list = {}
+
+    static fn create() -> YamlDoc {
+        new YamlDoc doc()
+        doc.key_order = []
+        doc.entry_vals = []
+        doc.index_map = {}
+        doc.lists = {}
+        doc.is_list = {}
+        return doc
+    }
+
+    fn set_str(str key, str val) {
+        if (key in self.index_map) {
+            int idx = self.index_map[key]
+            self.entry_vals[idx] = val
+            self.is_list[key] = false
+            return
+        }
+        int new_idx = self.entry_vals.length()
+        self.key_order.push(key)
+        self.entry_vals.push(val)
+        self.index_map[key] = new_idx
+        self.is_list[key] = false
+    }
+
+    fn set_list(str key, list<str> items) {
+        str encoded = _yaml_encode_flow_list(items)
+        if (key in self.index_map) {
+            int idx = self.index_map[key]
+            self.entry_vals[idx] = encoded
+            self.lists[key] = items
+            self.is_list[key] = true
+            return
+        }
+        int new_idx = self.entry_vals.length()
+        self.key_order.push(key)
+        self.entry_vals.push(encoded)
+        self.index_map[key] = new_idx
+        self.lists[key] = items
+        self.is_list[key] = true
+    }
+
+    fn has(str key) -> bool {
+        return key in self.index_map
+    }
+
+    fn get_str(str key, str fallback) -> str {
+        if (key in self.index_map) {
+            return self.entry_vals[self.index_map[key]]
+        }
+        return fallback
+    }
+
+    fn get_int(str key, int fallback) -> int {
+        if (not (key in self.index_map)) {
+            return fallback
+        }
+        return _yaml_parse_int_or(self.entry_vals[self.index_map[key]], fallback)
+    }
+
+    fn get_bool(str key, bool fallback) -> bool {
+        if (not (key in self.index_map)) {
+            return fallback
+        }
+        str s = _yaml_trim_lower(self.entry_vals[self.index_map[key]])
+        if (s == "true" or s == "yes" or s == "on") {
+            return true
+        }
+        if (s == "false" or s == "no" or s == "off") {
+            return false
+        }
+        return fallback
+    }
+
+    fn get_list(str key) -> list<str> {
+        if (key in self.is_list and self.is_list[key] and key in self.lists) {
+            return self.lists[key]
+        }
+        if (key in self.lists) {
+            return self.lists[key]
+        }
+        if (key in self.index_map) {
+            str raw = self.entry_vals[self.index_map[key]]
+            int rn = raw.length()
+            if (rn >= 2) {
+                ptr rba = bytearray_new(rn)
+                bytearray_append_str(rba, raw)
+                int rlo = 0
+                int rhi = rn
+                rlo, rhi = _yaml_trim_bytes_range(rba, rlo, rhi)
+                if (rlo < rhi and bytearray_get(rba, rlo) == 91) {
+                    list<str> parsed = []
+                    error perr = none
+                    parsed, perr = _yaml_parse_flow_list(rba, rlo, rhi, 1)
+                    if (perr == none) {
+                        return parsed
+                    }
+                }
+            }
+        }
+        list<str> empty = []
+        return empty
+    }
+
+    fn keys() -> list<str> {
+        list<str> out = []
+        int i = 0
+        int n = self.key_order.length()
+        while (i < n) {
+            out.push(self.key_order[i])
+            i += 1
+        }
+        return out
+    }
+}
+
+fn new_yaml() -> YamlDoc {
+    return YamlDoc.create()
+}
+
+// ============================================================================
+// Scalar & Flow List Parsers
+// ============================================================================
+
+fn _yaml_strip_inline_comment(ptr ba, int lo, int hi) -> int {
+    bool in_double = false
+    bool in_single = false
+    bool escaped = false
+    int i = lo
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (in_double) {
+            if (escaped) {
+                escaped = false
+            } else if (b == 92) {
+                escaped = true
+            } else if (b == 34) {
+                in_double = false
+            }
+        } else if (in_single) {
+            if (b == 39) {
+                in_single = false
+            }
+        } else {
+            if (b == 34) {
+                in_double = true
+            } else if (b == 39) {
+                in_single = true
+            } else if (b == 35) {
+                if (i == lo or bytearray_get(ba, i - 1) == 32 or bytearray_get(ba, i - 1) == 9) {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    return hi
+}
+
+fn _yaml_parse_double_quoted_at(ptr ba, int lo, int hi, int line_no) -> (str, int, error) {
+    ptr sb = sb_new(hi - lo)
+    int i = lo + 1
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b == 34) {
+            return (sb_to_str(sb), i + 1, none)
+        }
+        if (b == 92) {
+            if (i + 1 >= hi) {
+                return ("", i, error("yaml line {line_no}: trailing backslash in double-quoted string"))
+            }
+            int esc = bytearray_get(ba, i + 1)
+            if (esc == 110) {
+                sb_append_byte(sb, 10)
+            } else if (esc == 116) {
+                sb_append_byte(sb, 9)
+            } else if (esc == 114) {
+                sb_append_byte(sb, 13)
+            } else if (esc == 34) {
+                sb_append_byte(sb, 34)
+            } else if (esc == 92) {
+                sb_append_byte(sb, 92)
+            } else {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, esc)
+            }
+            i += 2
+            skip
+        }
+        sb_append_byte(sb, b)
+        i += 1
+    }
+    return ("", hi, error("yaml line {line_no}: unclosed double-quoted string"))
+}
+
+fn _yaml_parse_single_quoted_at(ptr ba, int lo, int hi, int line_no) -> (str, int, error) {
+    int i = lo + 1
+    while (i < hi) {
+        if (bytearray_get(ba, i) == 39) {
+            return (_yaml_slice_to_str(ba, lo + 1, i), i + 1, none)
+        }
+        i += 1
+    }
+    return ("", hi, error("yaml line {line_no}: unclosed single-quoted string"))
+}
+
+fn _yaml_parse_scalar(ptr ba, int lo, int hi, int line_no) -> (str, error) {
+    int a = lo
+    int b = hi
+    a, b = _yaml_trim_bytes_range(ba, a, b)
+    if (a >= b) {
+        return ("", none)
+    }
+    int first = bytearray_get(ba, a)
+    if (first == 35) {
+        return ("", none)
+    }
+    if (first == 34) {
+        str val = ""
+        int next_i = 0
+        error err = none
+        val, next_i, err = _yaml_parse_double_quoted_at(ba, a, b, line_no)
+        if (err != none) {
+            return ("", err)
+        }
+        int rlo = next_i
+        int rhi = b
+        rlo, rhi = _yaml_trim_bytes_range(ba, rlo, rhi)
+        if (rlo < rhi and bytearray_get(ba, rlo) != 35) {
+            return ("", error("yaml line {line_no}: unexpected trailing text after double-quoted value"))
+        }
+        return (val, none)
+    }
+    if (first == 39) {
+        str val = ""
+        int next_i = 0
+        error err = none
+        val, next_i, err = _yaml_parse_single_quoted_at(ba, a, b, line_no)
+        if (err != none) {
+            return ("", err)
+        }
+        int rlo = next_i
+        int rhi = b
+        rlo, rhi = _yaml_trim_bytes_range(ba, rlo, rhi)
+        if (rlo < rhi and bytearray_get(ba, rlo) != 35) {
+            return ("", error("yaml line {line_no}: unexpected trailing text after single-quoted value"))
+        }
+        return (val, none)
+    }
+    int end_idx = _yaml_strip_inline_comment(ba, a, b)
+    int tlo = a
+    int thi = end_idx
+    tlo, thi = _yaml_trim_bytes_range(ba, tlo, thi)
+    return (_yaml_slice_to_str(ba, tlo, thi), none)
+}
+
+fn _yaml_parse_flow_list(ptr ba, int lo, int hi, int line_no) -> (list<str>, error) {
+    list<str> items = []
+    int a = lo
+    int b = hi
+    a, b = _yaml_trim_bytes_range(ba, a, b)
+    if (a >= b or bytearray_get(ba, a) != 91) {
+        return (items, error("yaml line {line_no}: expected '[' for flow list"))
+    }
+    int i = a + 1
+    while (i < b and _yaml_is_ws_h(bytearray_get(ba, i))) {
+        i += 1
+    }
+    if (i < b and bytearray_get(ba, i) == 93) {
+        int rlo = i + 1
+        int rhi = b
+        rlo, rhi = _yaml_trim_bytes_range(ba, rlo, rhi)
+        if (rlo < rhi and bytearray_get(ba, rlo) != 35) {
+            return (items, error("yaml line {line_no}: unexpected trailing text after flow list"))
+        }
+        return (items, none)
+    }
+    while (i < b) {
+        while (i < b and _yaml_is_ws_h(bytearray_get(ba, i))) {
+            i += 1
+        }
+        if (i >= b) {
+            return (items, error("yaml line {line_no}: unclosed flow list"))
+        }
+        int ch = bytearray_get(ba, i)
+        if (ch == 93) {
+            int rlo = i + 1
+            int rhi = b
+            rlo, rhi = _yaml_trim_bytes_range(ba, rlo, rhi)
+            if (rlo < rhi and bytearray_get(ba, rlo) != 35) {
+                return (items, error("yaml line {line_no}: unexpected trailing text after flow list"))
+            }
+            return (items, none)
+        }
+        if (ch == 34) {
+            str elem = ""
+            int next_i = 0
+            error err = none
+            elem, next_i, err = _yaml_parse_double_quoted_at(ba, i, b, line_no)
+            if (err != none) {
+                return (items, err)
+            }
+            items.push(elem)
+            i = next_i
+        } else if (ch == 39) {
+            str elem = ""
+            int next_i = 0
+            error err = none
+            elem, next_i, err = _yaml_parse_single_quoted_at(ba, i, b, line_no)
+            if (err != none) {
+                return (items, err)
+            }
+            items.push(elem)
+            i = next_i
+        } else {
+            int start = i
+            while (i < b) {
+                int cb = bytearray_get(ba, i)
+                if (cb == 44 or cb == 93) {
+                    stop
+                }
+                i += 1
+            }
+            int elo = start
+            int ehi = i
+            elo, ehi = _yaml_trim_bytes_range(ba, elo, ehi)
+            if (elo >= ehi) {
+                return (items, error("yaml line {line_no}: empty item in flow list"))
+            }
+            items.push(_yaml_slice_to_str(ba, elo, ehi))
+        }
+        while (i < b and _yaml_is_ws_h(bytearray_get(ba, i))) {
+            i += 1
+        }
+        if (i >= b) {
+            return (items, error("yaml line {line_no}: unclosed flow list"))
+        }
+        int sep = bytearray_get(ba, i)
+        if (sep == 44) {
+            i += 1
+        } else if (sep == 93) {
+            int rlo = i + 1
+            int rhi = b
+            rlo, rhi = _yaml_trim_bytes_range(ba, rlo, rhi)
+            if (rlo < rhi and bytearray_get(ba, rlo) != 35) {
+                return (items, error("yaml line {line_no}: unexpected trailing text after flow list"))
+            }
+            return (items, none)
+        } else {
+            return (items, error("yaml line {line_no}: expected ',' or ']' in flow list"))
+        }
+    }
+    return (items, error("yaml line {line_no}: unclosed flow list"))
+}
+
+fn _yaml_find_mapping_colon(ptr ba, int lo, int hi) -> int {
+    bool in_double = false
+    bool in_single = false
+    bool escaped = false
+    int i = lo
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (in_double) {
+            if (escaped) {
+                escaped = false
+            } else if (b == 92) {
+                escaped = true
+            } else if (b == 34) {
+                in_double = false
+            }
+        } else if (in_single) {
+            if (b == 39) {
+                in_single = false
+            }
+        } else {
+            if (b == 34) {
+                in_double = true
+            } else if (b == 39) {
+                in_single = true
+            } else if (b == 58) {
+                if (i + 1 >= hi) {
+                    return i
+                }
+                int nb = bytearray_get(ba, i + 1)
+                if (nb == 32 or nb == 9 or nb == 13) {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ============================================================================
+// Public Byte-Level Parser
+// ============================================================================
+
+fn parse_yaml(str src) -> (YamlDoc, error) {
+    YamlDoc doc = new_yaml()
+    int n = src.length()
+    if (n == 0) {
+        return (doc, none)
+    }
+
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, src)
+
+    list<int> stack_indents = []
+    list<str> stack_keys = []
+    str pending_list_key = ""
+    int pending_list_indent = -1
+    str active_list_key = ""
+    int active_list_indent = -1
+    list<str> active_list_items = []
+
+    int line_start = 0
+    int line_no = 1
+    int pos = 0
+
+    while (pos <= n) {
+        if (pos < n and bytearray_get(ba, pos) != 10) {
+            pos += 1
+            skip
+        }
+
+        int line_end = pos
+        if (line_end > line_start and bytearray_get(ba, line_end - 1) == 13) {
+            line_end -= 1
+        }
+
+        // Measure leading indentation and reject tabs in indentation
+        int indent = 0
+        int i = line_start
+        while (i < line_end) {
+            int lb = bytearray_get(ba, i)
+            if (lb == 32) {
+                indent += 1
+                i += 1
+            } else if (lb == 9) {
+                return (doc, error("yaml line {line_no}: tabs are not allowed in indentation"))
+            } else {
+                stop
+            }
+        }
+
+        int lo = i
+        int hi = line_end
+        while (hi > lo and _yaml_is_ws_h(bytearray_get(ba, hi - 1))) {
+            hi -= 1
+        }
+
+        if (lo < hi) {
+            int first = bytearray_get(ba, lo)
+
+            // Full-line comment
+            if (first == 35) {
+                line_start = pos + 1
+                line_no += 1
+                pos += 1
+                skip
+            }
+
+            // Document markers: --- or ...
+            if (_yaml_is_doc_marker(ba, lo, hi)) {
+                stack_indents = []
+                stack_keys = []
+                pending_list_key = ""
+                pending_list_indent = -1
+                active_list_key = ""
+                active_list_indent = -1
+                active_list_items = []
+                line_start = pos + 1
+                line_no += 1
+                pos += 1
+                skip
+            }
+
+            // Block sequence item: `- item` or `-`
+            bool is_seq = false
+            if (first == 45) {
+                if (lo + 1 >= hi) {
+                    is_seq = true
+                } else {
+                    int nb = bytearray_get(ba, lo + 1)
+                    if (nb == 32 or nb == 9) {
+                        is_seq = true
+                    }
+                }
+            }
+
+            if (is_seq) {
+                if (pending_list_key.length() > 0 and indent >= pending_list_indent) {
+                    active_list_key = pending_list_key
+                    active_list_indent = indent
+                    active_list_items = []
+                    pending_list_key = ""
+                    pending_list_indent = -1
+                    // Pop parent key from indent stack so sibling mappings don't nest under the list
+                    if (stack_keys.length() > 0 and stack_keys[stack_keys.length() - 1] == active_list_key) {
+                        stack_indents.pop()
+                        stack_keys.pop()
+                    }
+                }
+                if (active_list_key.length() == 0 or indent != active_list_indent) {
+                    return (doc, error("yaml line {line_no}: unexpected sequence item"))
+                }
+                str item_val = ""
+                error item_err = none
+                item_val, item_err = _yaml_parse_scalar(ba, lo + 1, hi, line_no)
+                if (item_err != none) {
+                    return (doc, item_err)
+                }
+                active_list_items.push(item_val)
+                doc.set_list(active_list_key, active_list_items)
+                line_start = pos + 1
+                line_no += 1
+                pos += 1
+                skip
+            }
+
+            // Mapping entry closes any active block sequence
+            if (active_list_key.length() > 0) {
+                active_list_key = ""
+                active_list_indent = -1
+                active_list_items = []
+            }
+            if (pending_list_key.length() > 0) {
+                pending_list_key = ""
+                pending_list_indent = -1
+            }
+
+            int colon_idx = _yaml_find_mapping_colon(ba, lo, hi)
+            if (colon_idx < 0) {
+                return (doc, error("yaml line {line_no}: expected ':' in mapping entry"))
+            }
+
+            int klo = lo
+            int khi = colon_idx
+            klo, khi = _yaml_trim_bytes_range(ba, klo, khi)
+            if (klo >= khi) {
+                return (doc, error("yaml line {line_no}: empty mapping key"))
+            }
+
+            str key_name = ""
+            error kerr = none
+            key_name, kerr = _yaml_parse_scalar(ba, klo, khi, line_no)
+            if (kerr != none) {
+                return (doc, kerr)
+            }
+            if (key_name.length() == 0) {
+                return (doc, error("yaml line {line_no}: empty mapping key"))
+            }
+
+            // Pop indent stack entries at same or deeper indent
+            while (stack_indents.length() > 0 and stack_indents[stack_indents.length() - 1] >= indent) {
+                stack_indents.pop()
+                stack_keys.pop()
+            }
+
+            str full_key = key_name
+            if (stack_keys.length() > 0) {
+                full_key = stack_keys[stack_keys.length() - 1] + "." + key_name
+            }
+
+            int vlo = colon_idx + 1
+            int vhi = hi
+            vlo, vhi = _yaml_trim_bytes_range(ba, vlo, vhi)
+
+            if (vlo >= vhi or bytearray_get(ba, vlo) == 35) {
+                // Parent mapping or upcoming block sequence
+                stack_indents.push(indent)
+                stack_keys.push(full_key)
+                pending_list_key = full_key
+                pending_list_indent = indent
+            } else {
+                int vfirst = bytearray_get(ba, vlo)
+                if (vfirst == 91) {
+                    list<str> flow_items = []
+                    error ferr = none
+                    flow_items, ferr = _yaml_parse_flow_list(ba, vlo, vhi, line_no)
+                    if (ferr != none) {
+                        return (doc, ferr)
+                    }
+                    doc.set_list(full_key, flow_items)
+                } else {
+                    str sval = ""
+                    error serr = none
+                    sval, serr = _yaml_parse_scalar(ba, vlo, vhi, line_no)
+                    if (serr != none) {
+                        return (doc, serr)
+                    }
+                    doc.set_str(full_key, sval)
+                }
+            }
+        }
+
+        line_start = pos + 1
+        line_no += 1
+        pos += 1
+    }
+
+    return (doc, none)
+}
+
+// ============================================================================
+// File Loader
+// ============================================================================
+
+fn load_yaml_file(str path) -> (YamlDoc, error) {
+    str content = ""
+    error err = none
+    content, err = read(path)
+    if (err != none) {
+        return (new_yaml(), err)
+    }
+    return parse_yaml(content)
+}
+
+// ============================================================================
+// Deterministic Serializer
+// ============================================================================
+
+fn _yaml_needs_quoting(str val) -> bool {
+    int n = val.length()
+    if (n == 0) {
+        return true
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, val)
+    int first = bytearray_get(ba, 0)
+    int last = bytearray_get(ba, n - 1)
+    if (_yaml_is_ws_byte(first) or _yaml_is_ws_byte(last)) {
+        return true
+    }
+    if (first == 45 and (n == 1 or bytearray_get(ba, 1) == 32)) {
+        return true
+    }
+    int i = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        if (b == 10 or b == 13 or b == 9 or b == 34 or b == 39 or b == 92 or b == 35 or b == 58 or b == 91 or b == 93 or b == 44) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn _yaml_append_quoted(ptr sb, str val) {
+    sb_append_byte(sb, 34)
+    int n = val.length()
+    if (n > 0) {
+        ptr ba = bytearray_new(n)
+        bytearray_append_str(ba, val)
+        int i = 0
+        while (i < n) {
+            int b = bytearray_get(ba, i)
+            if (b == 92) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 92)
+            } else if (b == 34) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 34)
+            } else if (b == 10) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 110)
+            } else if (b == 9) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 116)
+            } else if (b == 13) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 114)
+            } else {
+                sb_append_byte(sb, b)
+            }
+            i += 1
+        }
+    }
+    sb_append_byte(sb, 34)
+}
+
+fn _yaml_append_scalar(ptr sb, str val) {
+    if (_yaml_needs_quoting(val)) {
+        _yaml_append_quoted(sb, val)
+    } else {
+        sb_append(sb, val)
+    }
+}
+
+fn _yaml_encode_flow_list(list<str> items) -> str {
+    ptr sb = sb_new(32)
+    sb_append_byte(sb, 91)
+    int i = 0
+    int n = items.length()
+    while (i < n) {
+        if (i > 0) {
+            sb_append(sb, ", ")
+        }
+        _yaml_append_scalar(sb, items[i])
+        i += 1
+    }
+    sb_append_byte(sb, 93)
+    return sb_to_str(sb)
+}
+
+fn encode_yaml(YamlDoc doc) -> str {
+    list<str> ks = doc.keys()
+    int n = ks.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr sb = sb_new(128)
+    int i = 0
+    while (i < n) {
+        str k = ks[i]
+        sb_append(sb, k)
+        sb_append_byte(sb, 58)
+        if (k in doc.is_list and doc.is_list[k] and k in doc.lists) {
+            list<str> items = doc.lists[k]
+            int m = items.length()
+            if (m == 0) {
+                sb_append(sb, " []")
+                sb_append_byte(sb, 10)
+            } else {
+                sb_append_byte(sb, 10)
+                int j = 0
+                while (j < m) {
+                    sb_append(sb, "  - ")
+                    _yaml_append_scalar(sb, items[j])
+                    sb_append_byte(sb, 10)
+                    j += 1
+                }
+            }
+        } else {
+            sb_append_byte(sb, 32)
+            _yaml_append_scalar(sb, doc.get_str(k, ""))
+            sb_append_byte(sb, 10)
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch YAML Parsing (`nursery` work-stealing pool)
+// =========================================================================
+
+// Parse multiple YAML payloads concurrently via 4-worker chunked `nursery`.
+// Preserves exact input order with sequential fast-path for n < 4.
+fn parse_yaml_batch(list<str> sources) -> list<YamlDoc> {
+    int n = sources.length()
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<YamlDoc> seq = []
+        int i = 0
+        while (i < n) {
+            YamlDoc doc = new_yaml()
+            error err = none
+            doc, err = parse_yaml(sources[i])
+            seq.push(doc)
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<YamlDoc>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<YamlDoc> local = []
+                int i = lo
+                while (i < hi) {
+                    YamlDoc pdoc = new_yaml()
+                    error perr = none
+                    pdoc, perr = parse_yaml(sources[i])
+                    local.push(pdoc)
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<YamlDoc> out = []
+    int b = 0
+    while (b < workers) {
+        list<YamlDoc> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
