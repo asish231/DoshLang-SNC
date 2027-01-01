@@ -12860,3 +12860,386 @@ int64_t sn_rf_consume_val1(void) {
     return v;
 }
 
+
+
+/* ============================================================================
+ * Layer-0 Native Core Compute Engine (Hong-Kung / GotoBLAS FP64 GEMM,
+ * SIMD Fast Walsh-Hadamard Transform, and Exact Radix-2 NTT Convolution)
+ * ============================================================================ */
+
+static int g_sn_simd_level = -1; /* 0=scalar, 1=avx2+fma, 2=avx512f+fma */
+
+static int sn_detect_simd_level(void) {
+    int lvl = __atomic_load_n(&g_sn_simd_level, __ATOMIC_ACQUIRE);
+    if (lvl >= 0) return lvl;
+    lvl = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) {
+        lvl = 2;
+    } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        lvl = 1;
+    }
+#endif
+    __atomic_store_n(&g_sn_simd_level, lvl, __ATOMIC_RELEASE);
+    return lvl;
+}
+
+static void sn_pack_a_panel(const double *A, double *Ap, int64_t m_len, int64_t k_len, int64_t lda, int64_t mr) {
+    for (int64_t i = 0; i < m_len; i += mr) {
+        int64_t ib = (i + mr <= m_len) ? mr : (m_len - i);
+        double *dst = Ap + i * k_len;
+        for (int64_t p = 0; p < k_len; p++) {
+            for (int64_t r = 0; r < ib; r++) {
+                dst[p * mr + r] = A[(i + r) * lda + p];
+            }
+            for (int64_t r = ib; r < mr; r++) {
+                dst[p * mr + r] = 0.0;
+            }
+        }
+    }
+}
+
+static void sn_pack_b_panel(const double *B, double *Bp, int64_t k_len, int64_t n_len, int64_t ldb, int64_t nr) {
+    for (int64_t j = 0; j < n_len; j += nr) {
+        int64_t jb = (j + nr <= n_len) ? nr : (n_len - j);
+        double *dst = Bp + j * k_len;
+        for (int64_t p = 0; p < k_len; p++) {
+            const double *src = B + p * ldb + j;
+            for (int64_t c = 0; c < jb; c++) {
+                dst[p * nr + c] = src[c];
+            }
+            for (int64_t c = jb; c < nr; c++) {
+                dst[p * nr + c] = 0.0;
+            }
+        }
+    }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((__target__("avx512f,fma")))
+static void sn_ukernel_f64_8x16_avx512(const double *Ap, const double *Bp, double *C, int64_t ldc, int64_t k_len, int64_t ib, int64_t jb) {
+    __m512d c00 = _mm512_setzero_pd(), c01 = _mm512_setzero_pd();
+    __m512d c10 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
+    __m512d c20 = _mm512_setzero_pd(), c21 = _mm512_setzero_pd();
+    __m512d c30 = _mm512_setzero_pd(), c31 = _mm512_setzero_pd();
+    __m512d c40 = _mm512_setzero_pd(), c41 = _mm512_setzero_pd();
+    __m512d c50 = _mm512_setzero_pd(), c51 = _mm512_setzero_pd();
+    __m512d c60 = _mm512_setzero_pd(), c61 = _mm512_setzero_pd();
+    __m512d c70 = _mm512_setzero_pd(), c71 = _mm512_setzero_pd();
+
+    for (int64_t p = 0; p < k_len; p++) {
+        __m512d b0 = _mm512_loadu_pd(Bp + p * 16);
+        __m512d b1 = _mm512_loadu_pd(Bp + p * 16 + 8);
+        const double *ap = Ap + p * 8;
+        __m512d a;
+        a = _mm512_set1_pd(ap[0]); c00 = _mm512_fmadd_pd(a, b0, c00); c01 = _mm512_fmadd_pd(a, b1, c01);
+        a = _mm512_set1_pd(ap[1]); c10 = _mm512_fmadd_pd(a, b0, c10); c11 = _mm512_fmadd_pd(a, b1, c11);
+        a = _mm512_set1_pd(ap[2]); c20 = _mm512_fmadd_pd(a, b0, c20); c21 = _mm512_fmadd_pd(a, b1, c21);
+        a = _mm512_set1_pd(ap[3]); c30 = _mm512_fmadd_pd(a, b0, c30); c31 = _mm512_fmadd_pd(a, b1, c31);
+        a = _mm512_set1_pd(ap[4]); c40 = _mm512_fmadd_pd(a, b0, c40); c41 = _mm512_fmadd_pd(a, b1, c41);
+        a = _mm512_set1_pd(ap[5]); c50 = _mm512_fmadd_pd(a, b0, c50); c51 = _mm512_fmadd_pd(a, b1, c51);
+        a = _mm512_set1_pd(ap[6]); c60 = _mm512_fmadd_pd(a, b0, c60); c61 = _mm512_fmadd_pd(a, b1, c61);
+        a = _mm512_set1_pd(ap[7]); c70 = _mm512_fmadd_pd(a, b0, c70); c71 = _mm512_fmadd_pd(a, b1, c71);
+    }
+
+    if (ib == 8 && jb == 16) {
+        _mm512_storeu_pd(C + 0 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 0 * ldc),     c00));
+        _mm512_storeu_pd(C + 0 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 0 * ldc + 8), c01));
+        _mm512_storeu_pd(C + 1 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 1 * ldc),     c10));
+        _mm512_storeu_pd(C + 1 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 1 * ldc + 8), c11));
+        _mm512_storeu_pd(C + 2 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 2 * ldc),     c20));
+        _mm512_storeu_pd(C + 2 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 2 * ldc + 8), c21));
+        _mm512_storeu_pd(C + 3 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 3 * ldc),     c30));
+        _mm512_storeu_pd(C + 3 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 3 * ldc + 8), c31));
+        _mm512_storeu_pd(C + 4 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 4 * ldc),     c40));
+        _mm512_storeu_pd(C + 4 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 4 * ldc + 8), c41));
+        _mm512_storeu_pd(C + 5 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 5 * ldc),     c50));
+        _mm512_storeu_pd(C + 5 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 5 * ldc + 8), c51));
+        _mm512_storeu_pd(C + 6 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 6 * ldc),     c60));
+        _mm512_storeu_pd(C + 6 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 6 * ldc + 8), c61));
+        _mm512_storeu_pd(C + 7 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 7 * ldc),     c70));
+        _mm512_storeu_pd(C + 7 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 7 * ldc + 8), c71));
+    } else {
+        double tmp[8 * 16];
+        _mm512_storeu_pd(tmp + 0 * 16, c00); _mm512_storeu_pd(tmp + 0 * 16 + 8, c01);
+        _mm512_storeu_pd(tmp + 1 * 16, c10); _mm512_storeu_pd(tmp + 1 * 16 + 8, c11);
+        _mm512_storeu_pd(tmp + 2 * 16, c20); _mm512_storeu_pd(tmp + 2 * 16 + 8, c21);
+        _mm512_storeu_pd(tmp + 3 * 16, c30); _mm512_storeu_pd(tmp + 3 * 16 + 8, c31);
+        _mm512_storeu_pd(tmp + 4 * 16, c40); _mm512_storeu_pd(tmp + 4 * 16 + 8, c41);
+        _mm512_storeu_pd(tmp + 5 * 16, c50); _mm512_storeu_pd(tmp + 5 * 16 + 8, c51);
+        _mm512_storeu_pd(tmp + 6 * 16, c60); _mm512_storeu_pd(tmp + 6 * 16 + 8, c61);
+        _mm512_storeu_pd(tmp + 7 * 16, c70); _mm512_storeu_pd(tmp + 7 * 16 + 8, c71);
+        for (int64_t r = 0; r < ib; r++) {
+            for (int64_t c = 0; c < jb; c++) {
+                C[r * ldc + c] += tmp[r * 16 + c];
+            }
+        }
+    }
+}
+
+__attribute__((__target__("avx2,fma")))
+static void sn_ukernel_f64_6x8_avx2(const double *Ap, const double *Bp, double *C, int64_t ldc, int64_t k_len, int64_t ib, int64_t jb) {
+    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd();
+    __m256d c10 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd();
+    __m256d c20 = _mm256_setzero_pd(), c21 = _mm256_setzero_pd();
+    __m256d c30 = _mm256_setzero_pd(), c31 = _mm256_setzero_pd();
+    __m256d c40 = _mm256_setzero_pd(), c41 = _mm256_setzero_pd();
+    __m256d c50 = _mm256_setzero_pd(), c51 = _mm256_setzero_pd();
+
+    for (int64_t p = 0; p < k_len; p++) {
+        __m256d b0 = _mm256_loadu_pd(Bp + p * 8);
+        __m256d b1 = _mm256_loadu_pd(Bp + p * 8 + 4);
+        const double *ap = Ap + p * 6;
+        __m256d a;
+        a = _mm256_set1_pd(ap[0]); c00 = _mm256_fmadd_pd(a, b0, c00); c01 = _mm256_fmadd_pd(a, b1, c01);
+        a = _mm256_set1_pd(ap[1]); c10 = _mm256_fmadd_pd(a, b0, c10); c11 = _mm256_fmadd_pd(a, b1, c11);
+        a = _mm256_set1_pd(ap[2]); c20 = _mm256_fmadd_pd(a, b0, c20); c21 = _mm256_fmadd_pd(a, b1, c21);
+        a = _mm256_set1_pd(ap[3]); c30 = _mm256_fmadd_pd(a, b0, c30); c31 = _mm256_fmadd_pd(a, b1, c31);
+        a = _mm256_set1_pd(ap[4]); c40 = _mm256_fmadd_pd(a, b0, c40); c41 = _mm256_fmadd_pd(a, b1, c41);
+        a = _mm256_set1_pd(ap[5]); c50 = _mm256_fmadd_pd(a, b0, c50); c51 = _mm256_fmadd_pd(a, b1, c51);
+    }
+
+    if (ib == 6 && jb == 8) {
+        _mm256_storeu_pd(C + 0 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 0 * ldc),     c00));
+        _mm256_storeu_pd(C + 0 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 0 * ldc + 4), c01));
+        _mm256_storeu_pd(C + 1 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 1 * ldc),     c10));
+        _mm256_storeu_pd(C + 1 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 1 * ldc + 4), c11));
+        _mm256_storeu_pd(C + 2 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 2 * ldc),     c20));
+        _mm256_storeu_pd(C + 2 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 2 * ldc + 4), c21));
+        _mm256_storeu_pd(C + 3 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 3 * ldc),     c30));
+        _mm256_storeu_pd(C + 3 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 3 * ldc + 4), c31));
+        _mm256_storeu_pd(C + 4 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 4 * ldc),     c40));
+        _mm256_storeu_pd(C + 4 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 4 * ldc + 4), c41));
+        _mm256_storeu_pd(C + 5 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 5 * ldc),     c50));
+        _mm256_storeu_pd(C + 5 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 5 * ldc + 4), c51));
+    } else {
+        double tmp[6 * 8];
+        _mm256_storeu_pd(tmp + 0 * 8, c00); _mm256_storeu_pd(tmp + 0 * 8 + 4, c01);
+        _mm256_storeu_pd(tmp + 1 * 8, c10); _mm256_storeu_pd(tmp + 1 * 8 + 4, c11);
+        _mm256_storeu_pd(tmp + 2 * 8, c20); _mm256_storeu_pd(tmp + 2 * 8 + 4, c21);
+        _mm256_storeu_pd(tmp + 3 * 8, c30); _mm256_storeu_pd(tmp + 3 * 8 + 4, c31);
+        _mm256_storeu_pd(tmp + 4 * 8, c40); _mm256_storeu_pd(tmp + 4 * 8 + 4, c41);
+        _mm256_storeu_pd(tmp + 5 * 8, c50); _mm256_storeu_pd(tmp + 5 * 8 + 4, c51);
+        for (int64_t r = 0; r < ib; r++) {
+            for (int64_t c = 0; c < jb; c++) {
+                C[r * ldc + c] += tmp[r * 8 + c];
+            }
+        }
+    }
+}
+
+__attribute__((__target__("avx512f")))
+static void sn_fwht_f64_avx512(double *x, int64_t n) {
+    for (int64_t h = 1; h < n; h <<= 1) {
+        if (h >= 8) {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j += 8) {
+                    __m512d u = _mm512_loadu_pd(x + i + j);
+                    __m512d v = _mm512_loadu_pd(x + i + j + h);
+                    _mm512_storeu_pd(x + i + j,     _mm512_add_pd(u, v));
+                    _mm512_storeu_pd(x + i + j + h, _mm512_sub_pd(u, v));
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j++) {
+                    double u = x[i + j];
+                    double v = x[i + j + h];
+                    x[i + j] = u + v;
+                    x[i + j + h] = u - v;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((__target__("avx2")))
+static void sn_fwht_f64_avx2(double *x, int64_t n) {
+    for (int64_t h = 1; h < n; h <<= 1) {
+        if (h >= 4) {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j += 4) {
+                    __m256d u = _mm256_loadu_pd(x + i + j);
+                    __m256d v = _mm256_loadu_pd(x + i + j + h);
+                    _mm256_storeu_pd(x + i + j,     _mm256_add_pd(u, v));
+                    _mm256_storeu_pd(x + i + j + h, _mm256_sub_pd(u, v));
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j++) {
+                    double u = x[i + j];
+                    double v = x[i + j + h];
+                    x[i + j] = u + v;
+                    x[i + j + h] = u - v;
+                }
+            }
+        }
+    }
+}
+#endif
+
+void sn_gemm_f64(void *pa, void *pb, void *pc, int64_t m, int64_t k, int64_t n) {
+    if (!pa || !pb || !pc || m <= 0 || k <= 0 || n <= 0) return;
+    const double *A = (const double *)pa;
+    const double *B = (const double *)pb;
+    double *C = (double *)pc;
+    memset(C, 0, (size_t)m * (size_t)n * sizeof(double));
+
+    int lvl = sn_detect_simd_level();
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (lvl >= 1 && m >= 8 && n >= 8 && k >= 8) {
+        int64_t mr = (lvl == 2) ? 8 : 6;
+        int64_t nr = (lvl == 2) ? 16 : 8;
+        int64_t MC = (lvl == 2) ? 96 : 72;
+        int64_t KC = 256;
+        int64_t NC = 256;
+        double *Ap = (double *)malloc((size_t)(MC + mr) * (size_t)KC * sizeof(double));
+        double *Bp = (double *)malloc((size_t)(NC + nr) * (size_t)KC * sizeof(double));
+        if (Ap && Bp) {
+            for (int64_t jc = 0; jc < n; jc += NC) {
+                int64_t nc = (jc + NC <= n) ? NC : (n - jc);
+                for (int64_t pc_i = 0; pc_i < k; pc_i += KC) {
+                    int64_t kc = (pc_i + KC <= k) ? KC : (k - pc_i);
+                    sn_pack_b_panel(B + pc_i * n + jc, Bp, kc, nc, n, nr);
+                    for (int64_t ic = 0; ic < m; ic += MC) {
+                        int64_t mc = (ic + MC <= m) ? MC : (m - ic);
+                        sn_pack_a_panel(A + ic * k + pc_i, Ap, mc, kc, k, mr);
+                        for (int64_t jr = 0; jr < nc; jr += nr) {
+                            int64_t jb = (jr + nr <= nc) ? nr : (nc - jr);
+                            for (int64_t ir = 0; ir < mc; ir += mr) {
+                                int64_t ib = (ir + mr <= mc) ? mr : (mc - ir);
+                                if (lvl == 2) {
+                                    sn_ukernel_f64_8x16_avx512(
+                                        Ap + ir * kc, Bp + jr * kc,
+                                        C + (ic + ir) * n + (jc + jr), n, kc, ib, jb);
+                                } else {
+                                    sn_ukernel_f64_6x8_avx2(
+                                        Ap + ir * kc, Bp + jr * kc,
+                                        C + (ic + ir) * n + (jc + jr), n, kc, ib, jb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            free(Ap);
+            free(Bp);
+            return;
+        }
+        if (Ap) free(Ap);
+        if (Bp) free(Bp);
+    }
+#endif
+    /* Portable cache-blocked ikj fallback */
+    const int64_t BS = 32;
+    for (int64_t ii = 0; ii < m; ii += BS) {
+        int64_t i_end = (ii + BS < m) ? (ii + BS) : m;
+        for (int64_t kk = 0; kk < k; kk += BS) {
+            int64_t k_end = (kk + BS < k) ? (kk + BS) : k;
+            for (int64_t jj = 0; jj < n; jj += BS) {
+                int64_t j_end = (jj + BS < n) ? (jj + BS) : n;
+                for (int64_t i = ii; i < i_end; i++) {
+                    double *ci = C + i * n;
+                    const double *ai = A + i * k;
+                    for (int64_t p = kk; p < k_end; p++) {
+                        double aip = ai[p];
+                        const double *bp = B + p * n;
+                        for (int64_t j = jj; j < j_end; j++) {
+                            ci[j] += aip * bp[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void sn_fwht_f64(void *px, int64_t n) {
+    if (!px || n <= 1 || (n & (n - 1)) != 0) return;
+    double *x = (double *)px;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    int lvl = sn_detect_simd_level();
+    if (lvl == 2) { sn_fwht_f64_avx512(x, n); return; }
+    if (lvl == 1) { sn_fwht_f64_avx2(x, n); return; }
+#endif
+    for (int64_t h = 1; h < n; h <<= 1) {
+        for (int64_t i = 0; i < n; i += (h << 1)) {
+            for (int64_t j = 0; j < h; j++) {
+                double u = x[i + j];
+                double v = x[i + j + h];
+                x[i + j] = u + v;
+                x[i + j + h] = u - v;
+            }
+        }
+    }
+}
+
+static int64_t sn_ntt_mod_pow(int64_t base, int64_t exp, int64_t mod) {
+    int64_t res = 1;
+    base %= mod;
+    if (base < 0) base += mod;
+    while (exp > 0) {
+        if (exp & 1) res = (int64_t)(((__int128)res * base) % mod);
+        base = (int64_t)(((__int128)base * base) % mod);
+        exp >>= 1;
+    }
+    return res;
+}
+
+static void sn_ntt_transform(int64_t *a, int64_t n, int64_t p, int64_t g, int invert) {
+    for (int64_t i = 1, j = 0; i < n; i++) {
+        int64_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            int64_t tmp = a[i]; a[i] = a[j]; a[j] = tmp;
+        }
+    }
+    for (int64_t len = 2; len <= n; len <<= 1) {
+        int64_t wlen = sn_ntt_mod_pow(g, (p - 1) / len, p);
+        if (invert) wlen = sn_ntt_mod_pow(wlen, p - 2, p);
+        int64_t half = len >> 1;
+        for (int64_t i = 0; i < n; i += len) {
+            int64_t w = 1;
+            for (int64_t j = 0; j < half; j++) {
+                int64_t u = a[i + j];
+                int64_t v = (int64_t)(((__int128)a[i + j + half] * w) % p);
+                int64_t s = u + v; if (s >= p) s -= p;
+                int64_t d = u - v; if (d < 0) d += p;
+                a[i + j] = s;
+                a[i + j + half] = d;
+                w = (int64_t)(((__int128)w * wlen) % p);
+            }
+        }
+    }
+    if (invert) {
+        int64_t n_inv = sn_ntt_mod_pow(n, p - 2, p);
+        for (int64_t i = 0; i < n; i++) {
+            a[i] = (int64_t)(((__int128)a[i] * n_inv) % p);
+        }
+    }
+}
+
+void sn_ntt_conv_i64(void *pa, void *pb, void *pout, int64_t n, int64_t p, int64_t g) {
+    if (!pa || !pb || !pout || n <= 0 || (n & (n - 1)) != 0 || p <= 2) return;
+    int64_t *fa = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *fb = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    if (!fa || !fb) { if (fa) free(fa); if (fb) free(fb); return; }
+    const int64_t *A = (const int64_t *)pa;
+    const int64_t *B = (const int64_t *)pb;
+    int64_t *O = (int64_t *)pout;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t av = A[i] % p; if (av < 0) av += p; fa[i] = av;
+        int64_t bv = B[i] % p; if (bv < 0) bv += p; fb[i] = bv;
+    }
+    sn_ntt_transform(fa, n, p, g, 0);
+    sn_ntt_transform(fb, n, p, g, 0);
+    for (int64_t i = 0; i < n; i++) {
+        fa[i] = (int64_t)(((__int128)fa[i] * fb[i]) % p);
+    }
+    sn_ntt_transform(fa, n, p, g, 1);
+    memcpy(O, fa, (size_t)n * sizeof(int64_t));
+    free(fa);
+    free(fb);
+}

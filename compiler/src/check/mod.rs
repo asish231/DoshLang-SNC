@@ -920,6 +920,8 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "ptr_int" | "int_ptr" | "ptr_alloc" | "ptr_free" => Some((1, 1)),
         "ptr_load" | "ptr_load_byte" | "ptr_load_f64" | "ptr_load_str" => Some((2, 2)),
         "ptr_store" | "ptr_store_byte" | "ptr_store_f64" | "ptr_store_str" => Some((3, 3)),
+        "gemm_f64" | "ntt_conv_i64" => Some((6, 6)),
+        "fwht_f64" => Some((2, 2)),
         "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64" | "raw_load_ptr" => Some((2, 2)),
         "raw_store_u8" | "raw_store_i32" | "raw_store_i64" | "raw_store_ptr" => Some((3, 3)),
         "raw_mem_copy" | "raw_mem_fill" => Some((3, 3)),

@@ -1,0 +1,351 @@
+// Comprehensive unit test suite for `packages/linalg/linalg.sn`
+
+use std.test
+use linalg.linalg
+
+fn _t_abs(float x) -> float {
+    if (x < 0.0) { return 0.0 - x }
+    return x
+}
+
+fn _assert_close(float actual, float expected, float tol) {
+    assert_true(_t_abs(actual - expected) <= tol)
+}
+
+fn _assert_mat_close(Matrix a, Matrix b, float tol) {
+    assert_eq_int(a.rows, b.rows)
+    assert_eq_int(a.cols, b.cols)
+    int n = a.rows * a.cols
+    int i = 0
+    while (i < n) {
+        assert_true(_t_abs(a.data[i] - b.data[i]) <= tol)
+        i += 1
+    }
+}
+
+fn main() {
+    // ------------------------------------------------------------------------
+    // 1. Vector Operations
+    // ------------------------------------------------------------------------
+    list<float> v1 = []
+    v1.push(1.0)
+    v1.push(-2.0)
+    v1.push(3.0)
+    v1.push(-4.0)
+
+    list<float> v2 = []
+    v2.push(2.0)
+    v2.push(0.5)
+    v2.push(-1.0)
+    v2.push(3.0)
+
+    // dot = 2 - 1 - 3 - 12 = -14
+    _assert_close(dot(v1, v2), -14.0, 1e-12)
+    // norm_l2(v1) = sqrt(1 + 4 + 9 + 16) = sqrt(30)
+    _assert_close(norm_l2(v1), 5.477225575051661, 1e-12)
+    _assert_close(norm_l1(v1), 10.0, 1e-12)
+    _assert_close(norm_inf(v1), 4.0, 1e-12)
+    _assert_close(cosine_sim(v1, v1), 1.0, 1e-12)
+    _assert_close(cosine_sim(v1, scale(-2.0, v1)), -1.0, 1e-12)
+
+    list<float> va = axpy(2.0, v1, v2)
+    _assert_close(va[0], 4.0, 1e-12)
+    _assert_close(va[1], -3.5, 1e-12)
+    _assert_close(va[2], 5.0, 1e-12)
+    _assert_close(va[3], -5.0, 1e-12)
+
+    list<float> vadd = add(v1, v2)
+    _assert_close(vadd[0], 3.0, 1e-12)
+    _assert_close(vadd[3], -1.0, 1e-12)
+
+    list<float> vsub = sub(v1, v2)
+    _assert_close(vsub[0], -1.0, 1e-12)
+    _assert_close(vsub[3], -7.0, 1e-12)
+
+    Matrix out_m = outer(v1, v2)
+    assert_eq_int(out_m.rows, 4)
+    assert_eq_int(out_m.cols, 4)
+    _assert_close(get(out_m, 0, 0), 2.0, 1e-12)
+    _assert_close(get(out_m, 1, 3), -6.0, 1e-12)
+    _assert_close(get(out_m, 3, 2), 4.0, 1e-12)
+
+    // ------------------------------------------------------------------------
+    // 2. Dense Matrix Constructors, Elementwise, Transpose, MatVec, Norms
+    // ------------------------------------------------------------------------
+    Matrix z = zeros(2, 3)
+    assert_eq_int(z.rows, 2)
+    assert_eq_int(z.cols, 3)
+    _assert_close(get(z, 1, 2), 0.0, 1e-12)
+
+    Matrix o = ones(2, 2)
+    _assert_close(trace(o), 2.0, 1e-12)
+    _assert_close(frobenius_norm(o), 2.0, 1e-12)
+
+    Matrix id3 = eye(3)
+    _assert_close(trace(id3), 3.0, 1e-12)
+    _assert_close(get(id3, 0, 1), 0.0, 1e-12)
+    _assert_close(get(id3, 2, 2), 1.0, 1e-12)
+
+    set(id3, 0, 1, 5.0)
+    _assert_close(get(id3, 0, 1), 5.0, 1e-12)
+    Matrix id3_t = transpose(id3)
+    _assert_close(get(id3_t, 1, 0), 5.0, 1e-12)
+    _assert_close(get(id3_t, 0, 1), 0.0, 1e-12)
+
+    list<float> a23_d = []
+    a23_d.push(1.0)
+    a23_d.push(2.0)
+    a23_d.push(3.0)
+    a23_d.push(4.0)
+    a23_d.push(5.0)
+    a23_d.push(6.0)
+    Matrix a23 = from_list(2, 3, a23_d)
+
+    Matrix a23_s = mat_scale(2.0, a23)
+    _assert_close(get(a23_s, 1, 2), 12.0, 1e-12)
+    _assert_mat_close(mat_sub(mat_add(a23, a23), a23), a23, 1e-12)
+
+    list<float> xv = []
+    xv.push(1.0)
+    xv.push(0.5)
+    xv.push(-1.0)
+    list<float> mv = matvec(a23, xv)
+    _assert_close(mv[0], -1.0, 1e-12)
+    _assert_close(mv[1], 0.5, 1e-12)
+
+    // ------------------------------------------------------------------------
+    // 3. `matmul` (sequential M < 64 & wave-parallel M >= 64) + checked
+    // ------------------------------------------------------------------------
+    list<float> b32_d = []
+    b32_d.push(7.0)
+    b32_d.push(8.0)
+    b32_d.push(9.0)
+    b32_d.push(10.0)
+    b32_d.push(11.0)
+    b32_d.push(12.0)
+    Matrix b32 = from_list(3, 2, b32_d)
+
+    Matrix c22 = matmul(a23, b32)
+    assert_eq_int(c22.rows, 2)
+    assert_eq_int(c22.cols, 2)
+    _assert_close(get(c22, 0, 0), 58.0, 1e-12)
+    _assert_close(get(c22, 0, 1), 64.0, 1e-12)
+    _assert_close(get(c22, 1, 0), 139.0, 1e-12)
+    _assert_close(get(c22, 1, 1), 154.0, 1e-12)
+
+    Matrix c22_chk = matmul_checked(a23, b32, 2, 3, 2)
+    _assert_mat_close(c22, c22_chk, 1e-12)
+
+    // Large M=68 triggers `wave` parallel row-strip kernel (non-divisible by 4 or BS=32 edge)
+    int big_n = 68
+    Matrix big_a = zeros(big_n, big_n)
+    Matrix big_id = eye(big_n)
+    int r = 0
+    while (r < big_n) {
+        int col = 0
+        while (col < big_n) {
+            set(big_a, r, col, cast((r * 7 + col * 13) % 19, float) * 0.25)
+            col += 1
+        }
+        r += 1
+    }
+    Matrix big_prod = matmul(big_a, big_id)
+    _assert_mat_close(big_prod, big_a, 1e-12)
+
+    // ------------------------------------------------------------------------
+    // 4. Beyond-GEMM: FWHT, Fastfood, Monarch, Low-Rank, NTT
+    // ------------------------------------------------------------------------
+    list<float> h_in = []
+    h_in.push(1.0)
+    h_in.push(0.0)
+    h_in.push(1.0)
+    h_in.push(0.0)
+    h_in.push(0.0)
+    h_in.push(1.0)
+    h_in.push(1.0)
+    h_in.push(0.0)
+
+    list<float> h_out = fwht(h_in)
+    _assert_close(h_out[0], 4.0, 1e-12)
+    _assert_close(h_out[1], 2.0, 1e-12)
+    _assert_close(h_out[2], 0.0, 1e-12)
+    _assert_close(h_out[3], -2.0, 1e-12)
+    _assert_close(h_out[4], 0.0, 1e-12)
+    _assert_close(h_out[5], 2.0, 1e-12)
+    _assert_close(h_out[6], 0.0, 1e-12)
+    _assert_close(h_out[7], 2.0, 1e-12)
+
+    list<float> h_chk = fwht_checked(h_in, 8)
+    _assert_close(h_chk[0], 4.0, 1e-12)
+    _assert_close(h_chk[1], 2.0, 1e-12)
+
+    // Normalized FWHT is an exact involution and preserves L2 norm
+    list<float> hn1 = fwht_normalized(h_in)
+    _assert_close(norm_l2(hn1), norm_l2(h_in), 1e-12)
+    list<float> hn2 = fwht_normalized(hn1)
+    int hi = 0
+    while (hi < h_in.length()) {
+        _assert_close(hn2[hi], h_in[hi], 1e-12)
+        hi += 1
+    }
+
+    // Fastfood 3-stage orthogonal projection preserves L2 norm for +-1 diagonals
+    list<float> d1 = []
+    list<float> d2 = []
+    list<float> d3 = []
+    int di = 0
+    while (di < 8) {
+        if ((di % 2) == 0) { d1.push(1.0) } else { d1.push(-1.0) }
+        if ((di % 3) == 0) { d2.push(-1.0) } else { d2.push(1.0) }
+        if (di < 4) { d3.push(1.0) } else { d3.push(-1.0) }
+        di += 1
+    }
+    list<float> ff = fastfood_project(h_in, d1, d2, d3)
+    _assert_close(norm_l2(ff), norm_l2(h_in), 1e-12)
+
+    // Monarch forward (b=2 -> n=4)
+    list<float> mx = []
+    mx.push(1.0)
+    mx.push(2.0)
+    mx.push(3.0)
+    mx.push(4.0)
+    list<float> mb1 = []
+    // B1[0] = [[1, 2], [3, 4]], B1[1] = [[2, 0], [1, 1]]
+    mb1.push(1.0)
+    mb1.push(2.0)
+    mb1.push(3.0)
+    mb1.push(4.0)
+    mb1.push(2.0)
+    mb1.push(0.0)
+    mb1.push(1.0)
+    mb1.push(1.0)
+    list<float> mb2 = []
+    // B2[0] = [[1, 1], [0, 2]], B2[1] = [[3, -1], [2, 1]]
+    mb2.push(1.0)
+    mb2.push(1.0)
+    mb2.push(0.0)
+    mb2.push(2.0)
+    mb2.push(3.0)
+    mb2.push(-1.0)
+    mb2.push(2.0)
+    mb2.push(1.0)
+    // Hand check:
+    // X = [[1, 2], [3, 4]]
+    // V[:,0] = B1[0]@[1,3] = [7, 15], V[:,1] = B1[1]@[2,4] = [4, 6]
+    // V = [[7, 4], [15, 6]]
+    // Y[0,:] = B2[0]@[7,4] = [11, 8], Y[1,:] = B2[1]@[15,6] = [39, 36]
+    list<float> my = monarch_forward(mx, mb1, mb2, 2)
+    assert_eq_int(my.length(), 4)
+    _assert_close(my[0], 11.0, 1e-12)
+    _assert_close(my[1], 8.0, 1e-12)
+    _assert_close(my[2], 39.0, 1e-12)
+    _assert_close(my[3], 36.0, 1e-12)
+
+    // Low-Rank matmul: (X * V) * U^T == X * (V * U^T)
+    Matrix lrx = from_list(2, 3, a23_d)
+    // Build cleanly with typed list<float>
+    list<float> ud = []
+    ud.push(1.0)
+    ud.push(0.0)
+    ud.push(0.0)
+    ud.push(1.0)
+    ud.push(1.0)
+    ud.push(1.0)
+    ud.push(-1.0)
+    ud.push(2.0)
+    list<float> vd = []
+    vd.push(2.0)
+    vd.push(-1.0)
+    vd.push(0.5)
+    vd.push(3.0)
+    vd.push(1.0)
+    vd.push(1.0)
+    Matrix u_mat = from_list(4, 2, ud)
+    Matrix v_mat = from_list(3, 2, vd)
+    Matrix lr_fused = lowrank_matmul(lrx, u_mat, v_mat)
+    Matrix lr_ref = matmul(lrx, matmul(v_mat, transpose(u_mat)))
+    _assert_mat_close(lr_fused, lr_ref, 1e-12)
+
+    // NTT exact cyclic convolution over p=998244353, g=3
+    list<int> na = [1, 2, 3, 4]
+    list<int> nb = [5, 6, 7, 8]
+    list<int> nc1 = ntt_conv_mod(na, nb, 998244353, 3)
+    // Cyclic conv of [1,2,3,4] and [5,6,7,8] mod len 4:
+    // c[0] = 1*5 + 2*8 + 3*7 + 4*6 = 5 + 16 + 21 + 24 = 66
+    // c[1] = 1*6 + 2*5 + 3*8 + 4*7 = 6 + 10 + 24 + 28 = 68
+    // c[2] = 1*7 + 2*6 + 3*5 + 4*8 = 7 + 12 + 15 + 32 = 66
+    // c[3] = 1*8 + 2*7 + 3*6 + 4*5 = 8 + 14 + 18 + 20 = 60
+    assert_eq_int(nc1.length(), 4)
+    assert_eq_int(nc1[0], 66)
+    assert_eq_int(nc1[1], 68)
+    assert_eq_int(nc1[2], 66)
+    assert_eq_int(nc1[3], 60)
+
+    // NTT exact cyclic convolution over p=12289, g=11
+    list<int> nc2 = ntt_conv_mod(na, nb, 12289, 11)
+    assert_eq_int(nc2[0], 66)
+    assert_eq_int(nc2[1], 68)
+    assert_eq_int(nc2[2], 66)
+    assert_eq_int(nc2[3], 60)
+
+    // ------------------------------------------------------------------------
+    // 5. Classical Decompositions & Solvers
+    // ------------------------------------------------------------------------
+    // 3x3 SPD matrix:
+    // A = [[4, 12, -16], [12, 37, -43], [-16, -43, 98]]
+    // L = [[2, 0, 0], [6, 1, 0], [-8, 5, 3]]
+    list<float> spd_d = []
+    spd_d.push(4.0)
+    spd_d.push(12.0)
+    spd_d.push(-16.0)
+    spd_d.push(12.0)
+    spd_d.push(37.0)
+    spd_d.push(-43.0)
+    spd_d.push(-16.0)
+    spd_d.push(-43.0)
+    spd_d.push(98.0)
+    Matrix spd = from_list(3, 3, spd_d)
+
+    // Cholesky
+    Matrix chol = cholesky(spd)
+    _assert_close(get(chol, 0, 0), 2.0, 1e-12)
+    _assert_close(get(chol, 1, 0), 6.0, 1e-12)
+    _assert_close(get(chol, 1, 1), 1.0, 1e-12)
+    _assert_close(get(chol, 2, 0), -8.0, 1e-12)
+    _assert_close(get(chol, 2, 1), 5.0, 1e-12)
+    _assert_close(get(chol, 2, 2), 3.0, 1e-12)
+    _assert_mat_close(matmul(chol, transpose(chol)), spd, 1e-11)
+
+    // Determinant: det(L)^2 = (2*1*3)^2 = 36
+    _assert_close(det(spd), 36.0, 1e-10)
+
+    // Inverse: A * inv(A) = I
+    Matrix spd_inv = inv(spd)
+    _assert_mat_close(matmul(spd, spd_inv), eye(3), 1e-10)
+
+    // LU solve: A * x = b
+    list<float> rhs = []
+    rhs.push(1.0)
+    rhs.push(2.0)
+    rhs.push(3.0)
+    list<float> sol = lu_solve(spd, rhs)
+    list<float> check_b = matvec(spd, sol)
+    _assert_close(check_b[0], 1.0, 1e-10)
+    _assert_close(check_b[1], 2.0, 1e-10)
+    _assert_close(check_b[2], 3.0, 1e-10)
+
+    // QR Modified Gram-Schmidt: Q * R = A and Q^T * Q = I
+    Matrix q_m = qr_q(spd)
+    Matrix r_m = qr_r(spd)
+    _assert_mat_close(matmul(q_m, r_m), spd, 1e-10)
+    _assert_mat_close(matmul(transpose(q_m), q_m), eye(3), 1e-10)
+
+    // Jacobi symmetric eigensolver: trace = sum(evals), det = prod(evals)
+    list<float> ev = eigh_jacobi(spd, 200)
+    assert_eq_int(ev.length(), 3)
+    assert_true(ev[0] <= ev[1] and ev[1] <= ev[2])
+    _assert_close(ev[0] + ev[1] + ev[2], trace(spd), 1e-10)
+    _assert_close(ev[0] * ev[1] * ev[2], det(spd), 1e-9)
+
+    print("ALL LINALG TESTS PASSED")
+}

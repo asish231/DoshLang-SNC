@@ -1331,6 +1331,32 @@ impl Cx<'_> {
                 }
                 ("0".into(), Type::Void)
             }
+            "gemm_f64" => {
+                let pa = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pb = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pc = self.as_ptr(vs.get(2).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(2).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let m = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                let k = vs.get(4).map(|x| x.0.clone()).unwrap_or("0".into());
+                let nn = vs.get(5).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_gemm_f64(ptr {pa}, ptr {pb}, ptr {pc}, i64 {m}, i64 {k}, i64 {nn})"));
+                ("0".into(), Type::Void)
+            }
+            "fwht_f64" => {
+                let px = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let nn = vs.get(1).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_fwht_f64(ptr {px}, i64 {nn})"));
+                ("0".into(), Type::Void)
+            }
+            "ntt_conv_i64" => {
+                let pa = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pb = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let po = self.as_ptr(vs.get(2).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(2).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let nn = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                let pp = vs.get(4).map(|x| x.0.clone()).unwrap_or("0".into());
+                let gg = vs.get(5).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_ntt_conv_i64(ptr {pa}, ptr {pb}, ptr {po}, i64 {nn}, i64 {pp}, i64 {gg})"));
+                ("0".into(), Type::Void)
+            }
             "ptr_load_str" => {
                 let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
                 let base = self.as_ptr(p0.clone(), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));

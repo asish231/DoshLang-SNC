@@ -1,0 +1,966 @@
+// Production-grade, hyper-optimized SNlang-native spatial geometry & SFC index package.
+// Features:
+//   - @pure 2D/3D primitives, distance metrics, WGS84 Haversine, bearing, BBox2D ops
+//   - Native Morton 2D & Hilbert 2D space-filling curve helpers
+//   - HilbertIndex2D: Lawder-King Theta(k) BIGMIN box/radius/exact k-NN index
+//     with quantized coordinate mapping and O(N) zero-GC Elastic Lane bucket chaining
+//   - Computational geometry: Andrew's Monotone Chain convex hull, Shoelace area,
+//     perimeter, ray-casting point-in-polygon, centroid
+//   - Batch parallel pairwise distance matrix via `wave` + `region` flat f64 buffer
+
+use std.math
+
+// ============================================================================
+// 1. Constants & Primitives
+// ============================================================================
+
+@pure
+fn wgs84_earth_radius_km() -> float {
+    return 6371.0088
+}
+
+blueprint Point2D {
+    float x
+    float y
+}
+
+blueprint Point3D {
+    float x
+    float y
+    float z
+}
+
+blueprint BBox2D {
+    float min_x
+    float min_y
+    float max_x
+    float max_y
+}
+
+blueprint BBox3D {
+    float min_x
+    float min_y
+    float min_z
+    float max_x
+    float max_y
+    float max_z
+}
+
+fn point2d(float x, float y) -> Point2D {
+    new Point2D p()
+    p.x = x
+    p.y = y
+    return p
+}
+
+fn point3d(float x, float y, float z) -> Point3D {
+    new Point3D p()
+    p.x = x
+    p.y = y
+    p.z = z
+    return p
+}
+
+fn bbox2d(float min_x, float min_y, float max_x, float max_y) -> BBox2D {
+    new BBox2D b()
+    b.min_x = min_x
+    b.min_y = min_y
+    b.max_x = max_x
+    b.max_y = max_y
+    return b
+}
+
+fn bbox3d(float min_x, float min_y, float min_z, float max_x, float max_y, float max_z) -> BBox3D {
+    new BBox3D b()
+    b.min_x = min_x
+    b.min_y = min_y
+    b.min_z = min_z
+    b.max_x = max_x
+    b.max_y = max_y
+    b.max_z = max_z
+    return b
+}
+
+// ============================================================================
+// 2. Distance Metrics & Geodesy (@pure)
+// ============================================================================
+
+@pure
+fn dist2d_sq(float x1, float y1, float x2, float y2) -> float {
+    float dx = x2 - x1
+    float dy = y2 - y1
+    return dx * dx + dy * dy
+}
+
+@pure
+fn dist2d(float x1, float y1, float x2, float y2) -> float {
+    return sqrt(dist2d_sq(x1, y1, x2, y2))
+}
+
+@pure
+fn dist3d_sq(float x1, float y1, float z1, float x2, float y2, float z2) -> float {
+    float dx = x2 - x1
+    float dy = y2 - y1
+    float dz = z2 - z1
+    return dx * dx + dy * dy + dz * dz
+}
+
+@pure
+fn dist3d(float x1, float y1, float z1, float x2, float y2, float z2) -> float {
+    return sqrt(dist3d_sq(x1, y1, z1, x2, y2, z2))
+}
+
+@pure
+fn manhattan2d(float x1, float y1, float x2, float y2) -> float {
+    return fabs(x2 - x1) + fabs(y2 - y1)
+}
+
+@pure
+fn chebyshev2d(float x1, float y1, float x2, float y2) -> float {
+    return fmax(fabs(x2 - x1), fabs(y2 - y1))
+}
+
+// Great-circle distance in km using exact WGS84 mean Earth radius (6371.0088 km).
+@pure
+fn haversine_km(float lat1, float lon1, float lat2, float lon2) -> float {
+    float phi1 = deg_to_rad(lat1)
+    float phi2 = deg_to_rad(lat2)
+    float dphi = deg_to_rad(lat2 - lat1)
+    float dlam = deg_to_rad(lon2 - lon1)
+    float sp = sin(dphi * 0.5)
+    float sl = sin(dlam * 0.5)
+    float a = sp * sp + cos(phi1) * cos(phi2) * sl * sl
+    float clamped = fclamp(a, 0.0, 1.0)
+    float c = 2.0 * atan2(sqrt(clamped), sqrt(1.0 - clamped))
+    return 6371.0088 * c
+}
+
+// Initial forward azimuth (bearing) in degrees normalized to [0, 360).
+@pure
+fn bearing_deg(float lat1, float lon1, float lat2, float lon2) -> float {
+    float phi1 = deg_to_rad(lat1)
+    float phi2 = deg_to_rad(lat2)
+    float dlam = deg_to_rad(lon2 - lon1)
+    float y = sin(dlam) * cos(phi2)
+    float x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dlam)
+    float deg = rad_to_deg(atan2(y, x))
+    if (deg < 0.0) {
+        deg = deg + 360.0
+    }
+    return deg
+}
+
+// ============================================================================
+// 3. BBox2D Operations (@pure)
+// ============================================================================
+
+@pure
+fn bbox_contains(BBox2D b, float x, float y) -> bool {
+    return x >= b.min_x and x <= b.max_x and y >= b.min_y and y <= b.max_y
+}
+
+@pure
+fn bbox_intersects(BBox2D a, BBox2D b) -> bool {
+    if (a.max_x < b.min_x or b.max_x < a.min_x) { return false }
+    if (a.max_y < b.min_y or b.max_y < a.min_y) { return false }
+    return true
+}
+
+fn bbox_union(BBox2D a, BBox2D b) -> BBox2D {
+    return bbox2d(
+        fmin(a.min_x, b.min_x),
+        fmin(a.min_y, b.min_y),
+        fmax(a.max_x, b.max_x),
+        fmax(a.max_y, b.max_y)
+    )
+}
+
+@pure
+fn bbox_area(BBox2D b) -> float {
+    float w = b.max_x - b.min_x
+    float h = b.max_y - b.min_y
+    if (w <= 0.0 or h <= 0.0) { return 0.0 }
+    return w * h
+}
+
+fn bbox_expand(BBox2D b, float pad) -> BBox2D {
+    return bbox2d(
+        b.min_x - pad,
+        b.min_y - pad,
+        b.max_x + pad,
+        b.max_y + pad
+    )
+}
+
+// ============================================================================
+// 4. Native Morton & Hilbert 2D Space-Filling Curve Helpers
+// ============================================================================
+
+@pure
+fn morton_encode2d(int x, int y) -> int {
+    return morton_index(x, y)
+}
+
+@pure
+fn morton_decode_x(int code) -> int {
+    return morton_x(code)
+}
+
+@pure
+fn morton_decode_y(int code) -> int {
+    return morton_y(code)
+}
+
+@pure
+fn hilbert_encode2d(int x, int y, int order) -> int {
+    return hilbert_code(x, y, order)
+}
+
+@pure
+fn hilbert_decode_x(int code, int order) -> int {
+    return hilbert_dx(code, order)
+}
+
+@pure
+fn hilbert_decode_y(int code, int order) -> int {
+    return hilbert_dy(code, order)
+}
+
+// ============================================================================
+// 5. HilbertIndex2D: Lawder-King Theta(k) BIGMIN Spatial Index
+//    Quantized continuous bounds -> [0, 2^order - 1]^2 with zero-GC bucket
+//    chaining for colliding grid cells.
+// ============================================================================
+
+fn next_pow2_min(int n) -> int {
+    int cap = 16
+    while (cap < n) {
+        cap = cap * 2
+    }
+    return cap
+}
+
+blueprint HilbertIndex2D {
+    hilbert map<int, int> hmap
+    int order
+    int max_coord
+    float min_x
+    float min_y
+    float max_x
+    float max_y
+    float inv_span_x
+    float inv_span_y
+    list<float> p_x
+    list<float> p_y
+    list<int> p_id
+    list<int> p_hc
+    list<int> p_next
+    bool is_built
+
+    fn quantize_x(float x) -> int {
+        float fx = (x - self.min_x) * self.inv_span_x
+        int gx = cast(fx, int)
+        if (gx < 0) { return 0 }
+        if (gx > self.max_coord) { return self.max_coord }
+        return gx
+    }
+
+    fn quantize_y(float y) -> int {
+        float fy = (y - self.min_y) * self.inv_span_y
+        int gy = cast(fy, int)
+        if (gy < 0) { return 0 }
+        if (gy > self.max_coord) { return self.max_coord }
+        return gy
+    }
+
+    fn len() -> int {
+        return self.p_id.length()
+    }
+
+    fn cell_count() -> int {
+        return hilbert_len(self.hmap)
+    }
+
+    fn insert(float x, float y, int id) {
+        int p_idx = self.p_id.length()
+        int gx = self.quantize_x(x)
+        int gy = self.quantize_y(y)
+        int hc = hilbert_code(gx, gy, self.order)
+        self.p_x.push(x)
+        self.p_y.push(y)
+        self.p_id.push(id)
+        self.p_hc.push(hc)
+        self.p_next.push(-1)
+        hilbert_insert_unordered(self.hmap, gx, gy, p_idx)
+        self.is_built = false
+    }
+
+    // O(N) zero-GC Elastic Lane bucket chaining + native C O(N log N) hilbert_rebuild.
+    // Preserves keep-latest semantics matching hilbert_rebuild deduplication.
+    fn build() -> int {
+        if (self.is_built) {
+            return hilbert_epoch(self.hmap)
+        }
+        int n = self.p_id.length()
+        if (n > 0) {
+            int cap = next_pow2_min(n * 2)
+            region {
+                ptr ht_keys = lane_alloc(0, cap * 8)
+                ptr ht_heads = lane_alloc(0, cap * 8)
+                int s = 0
+                while (s < cap) {
+                    ptr_store(ht_keys, s * 8, -1)
+                    s += 1
+                }
+                int i = 0
+                while (i < n) {
+                    int k = self.p_hc[i]
+                    int mixed = k * 2654435761
+                    if (mixed < 0) { mixed = 0 - mixed }
+                    int slot = mixed % cap
+                    while (true) {
+                        int existing = ptr_load(ht_keys, slot * 8)
+                        if (existing == -1) {
+                            ptr_store(ht_keys, slot * 8, k)
+                            ptr_store(ht_heads, slot * 8, i)
+                            self.p_next[i] = -1
+                            stop
+                        }
+                        if (existing == k) {
+                            int prev_head = ptr_load(ht_heads, slot * 8)
+                            self.p_next[i] = prev_head
+                            ptr_store(ht_heads, slot * 8, i)
+                            stop
+                        }
+                        slot = slot + 1
+                        if (slot >= cap) { slot = 0 }
+                    }
+                    i += 1
+                }
+            }
+        }
+        int ep = hilbert_rebuild(self.hmap)
+        self.is_built = true
+        return ep
+    }
+
+    // Exact box query using Lawder-King Theta(k) BIGMIN pruning + bucket chain walk.
+    fn box_query(float x0, float y0, float x1, float y1) -> list<int> {
+        if (not self.is_built) {
+            self.build()
+        }
+        list<int> out = []
+        int n = self.p_id.length()
+        if (n == 0) { return out }
+        if (x1 < x0 or y1 < y0) { return out }
+        if (x1 < self.min_x or x0 > self.max_x or y1 < self.min_y or y0 > self.max_y) {
+            return out
+        }
+
+        int gx0 = self.quantize_x(x0)
+        int gy0 = self.quantize_y(y0)
+        int gx1 = self.quantize_x(x1)
+        int gy1 = self.quantize_y(y1)
+        // Guard against truncation boundary so edge points are never pruned.
+        if (gx0 > 0) { gx0 = gx0 - 1 }
+        if (gy0 > 0) { gy0 = gy0 - 1 }
+        if (gx1 < self.max_coord) { gx1 = gx1 + 1 }
+        if (gy1 < self.max_coord) { gy1 = gy1 + 1 }
+
+        int idx = hilbert_box_first(self.hmap, gx0, gy0, gx1, gy1)
+        while (idx != -1) {
+            int p = hilbert_entry_val(self.hmap, idx)
+            while (p != -1) {
+                float px = self.p_x[p]
+                float py = self.p_y[p]
+                if (px >= x0 and px <= x1 and py >= y0 and py <= y1) {
+                    out.push(self.p_id[p])
+                }
+                p = self.p_next[p]
+            }
+            idx = hilbert_box_next(self.hmap, gx0, gy0, gx1, gy1, idx)
+        }
+        return out
+    }
+
+    // Exact radius query: box_query + exact squared Euclidean filter.
+    fn radius_query(float qx, float qy, float radius) -> list<int> {
+        if (not self.is_built) {
+            self.build()
+        }
+        list<int> out = []
+        if (radius < 0.0) { return out }
+        int n = self.p_id.length()
+        if (n == 0) { return out }
+
+        float r_sq = radius * radius
+        float x0 = qx - radius
+        float y0 = qy - radius
+        float x1 = qx + radius
+        float y1 = qy + radius
+        if (x1 < self.min_x or x0 > self.max_x or y1 < self.min_y or y0 > self.max_y) {
+            return out
+        }
+
+        int gx0 = self.quantize_x(x0)
+        int gy0 = self.quantize_y(y0)
+        int gx1 = self.quantize_x(x1)
+        int gy1 = self.quantize_y(y1)
+        if (gx0 > 0) { gx0 = gx0 - 1 }
+        if (gy0 > 0) { gy0 = gy0 - 1 }
+        if (gx1 < self.max_coord) { gx1 = gx1 + 1 }
+        if (gy1 < self.max_coord) { gy1 = gy1 + 1 }
+
+        int idx = hilbert_box_first(self.hmap, gx0, gy0, gx1, gy1)
+        while (idx != -1) {
+            int p = hilbert_entry_val(self.hmap, idx)
+            while (p != -1) {
+                float dx = self.p_x[p] - qx
+                float dy = self.p_y[p] - qy
+                if (dx * dx + dy * dy <= r_sq) {
+                    out.push(self.p_id[p])
+                }
+                p = self.p_next[p]
+            }
+            idx = hilbert_box_next(self.hmap, gx0, gy0, gx1, gy1, idx)
+        }
+        return out
+    }
+
+    // Exact k-nearest neighbors via expanding Hilbert ring search + zero-GC
+    // Elastic Lane top-k sorted insertion buffer.
+    fn knn(float qx, float qy, int k) -> list<int> {
+        if (not self.is_built) {
+            self.build()
+        }
+        list<int> out = []
+        int n = self.p_id.length()
+        if (k <= 0 or n == 0) { return out }
+        int target_k = k
+        if (target_k > n) { target_k = n }
+
+        float span_x = self.max_x - self.min_x
+        float span_y = self.max_y - self.min_y
+        float max_span = fmax(span_x, span_y)
+        if (max_span <= 0.0) { max_span = 1.0 }
+
+        // Estimate initial ring radius assuming roughly uniform density.
+        float r = max_span * sqrt(cast(target_k, float) / cast(n, float)) * 1.1
+        float min_r = max_span / cast(self.max_coord + 1, float)
+        if (r < min_r) { r = min_r }
+
+        region {
+            ptr top_d = lane_alloc(0, target_k * 8)
+            ptr top_id = lane_alloc(0, target_k * 8)
+            int count = 0
+            bool done = false
+
+            while (not done) {
+                float x0 = qx - r
+                float y0 = qy - r
+                float x1 = qx + r
+                float y1 = qy + r
+                bool covers_all = x0 <= self.min_x and x1 >= self.max_x and y0 <= self.min_y and y1 >= self.max_y
+
+                int gx0 = self.quantize_x(x0)
+                int gy0 = self.quantize_y(y0)
+                int gx1 = self.quantize_x(x1)
+                int gy1 = self.quantize_y(y1)
+                if (gx0 > 0) { gx0 = gx0 - 1 }
+                if (gy0 > 0) { gy0 = gy0 - 1 }
+                if (gx1 < self.max_coord) { gx1 = gx1 + 1 }
+                if (gy1 < self.max_coord) { gy1 = gy1 + 1 }
+
+                count = 0
+                int idx = hilbert_box_first(self.hmap, gx0, gy0, gx1, gy1)
+                while (idx != -1) {
+                    int p = hilbert_entry_val(self.hmap, idx)
+                    while (p != -1) {
+                        float dx = self.p_x[p] - qx
+                        float dy = self.p_y[p] - qy
+                        float dsq = dx * dx + dy * dy
+                        int pid = self.p_id[p]
+
+                        if (count < target_k) {
+                            int pos = count
+                            while (pos > 0) {
+                                float prev_d = ptr_load_f64(top_d, (pos - 1) * 8)
+                                if (dsq < prev_d) {
+                                    ptr_store_f64(top_d, pos * 8, prev_d)
+                                    ptr_store(top_id, pos * 8, ptr_load(top_id, (pos - 1) * 8))
+                                    pos = pos - 1
+                                } else {
+                                    stop
+                                }
+                            }
+                            ptr_store_f64(top_d, pos * 8, dsq)
+                            ptr_store(top_id, pos * 8, pid)
+                            count = count + 1
+                        } else {
+                            float worst = ptr_load_f64(top_d, (target_k - 1) * 8)
+                            if (dsq < worst) {
+                                int pos = target_k - 1
+                                while (pos > 0) {
+                                    float prev_d = ptr_load_f64(top_d, (pos - 1) * 8)
+                                    if (dsq < prev_d) {
+                                        ptr_store_f64(top_d, pos * 8, prev_d)
+                                        ptr_store(top_id, pos * 8, ptr_load(top_id, (pos - 1) * 8))
+                                        pos = pos - 1
+                                    } else {
+                                        stop
+                                    }
+                                }
+                                ptr_store_f64(top_d, pos * 8, dsq)
+                                ptr_store(top_id, pos * 8, pid)
+                            }
+                        }
+                        p = self.p_next[p]
+                    }
+                    idx = hilbert_box_next(self.hmap, gx0, gy0, gx1, gy1, idx)
+                }
+
+                // Exact termination proof: if k-th neighbor fits inside inscribed circle
+                // of radius r, no point outside [qx-r,qx+r]x[qy-r,qy+r] can be closer.
+                if (covers_all) {
+                    done = true
+                } else if (count >= target_k) {
+                    float kth_sq = ptr_load_f64(top_d, (target_k - 1) * 8)
+                    if (kth_sq <= r * r) {
+                        done = true
+                    } else {
+                        r = r * 2.0
+                    }
+                } else {
+                    r = r * 2.0
+                }
+            }
+
+            int m = 0
+            while (m < count) {
+                out.push(ptr_load(top_id, m * 8))
+                m = m + 1
+            }
+        }
+        return out
+    }
+}
+
+fn new_hilbert_index2d(int order, float min_x, float min_y, float max_x, float max_y) -> HilbertIndex2D {
+    int ord = order
+    if (ord < 1) { ord = 1 }
+    if (ord > 16) { ord = 16 }
+    int side = pow(2, ord)
+    int max_c = side - 1
+    float sx = max_x - min_x
+    float sy = max_y - min_y
+    if (sx <= 0.0) { sx = 1.0 }
+    if (sy <= 0.0) { sy = 1.0 }
+
+    new HilbertIndex2D idx()
+    if (ord == 1) { idx.hmap = hilbert_new(1) }
+    else if (ord == 2) { idx.hmap = hilbert_new(2) }
+    else if (ord == 3) { idx.hmap = hilbert_new(3) }
+    else if (ord == 4) { idx.hmap = hilbert_new(4) }
+    else if (ord == 5) { idx.hmap = hilbert_new(5) }
+    else if (ord == 6) { idx.hmap = hilbert_new(6) }
+    else if (ord == 7) { idx.hmap = hilbert_new(7) }
+    else if (ord == 8) { idx.hmap = hilbert_new(8) }
+    else if (ord == 9) { idx.hmap = hilbert_new(9) }
+    else if (ord == 10) { idx.hmap = hilbert_new(10) }
+    else if (ord == 11) { idx.hmap = hilbert_new(11) }
+    else if (ord == 12) { idx.hmap = hilbert_new(12) }
+    else if (ord == 13) { idx.hmap = hilbert_new(13) }
+    else if (ord == 14) { idx.hmap = hilbert_new(14) }
+    else if (ord == 15) { idx.hmap = hilbert_new(15) }
+    else { idx.hmap = hilbert_new(16) }
+    idx.order = ord
+    idx.max_coord = max_c
+    idx.min_x = min_x
+    idx.min_y = min_y
+    idx.max_x = max_x
+    idx.max_y = max_y
+    idx.inv_span_x = cast(max_c, float) / sx
+    idx.inv_span_y = cast(max_c, float) / sy
+    list<float> empty_x = []
+    list<float> empty_y = []
+    list<int> empty_id = []
+    list<int> empty_hc = []
+    list<int> empty_next = []
+    idx.p_x = empty_x
+    idx.p_y = empty_y
+    idx.p_id = empty_id
+    idx.p_hc = empty_hc
+    idx.p_next = empty_next
+    idx.is_built = true
+    return idx
+}
+
+// ============================================================================
+// 6. Computational Geometry
+// ============================================================================
+
+@pure
+fn cross2d(float ox, float oy, float ax, float ay, float bx, float by) -> float {
+    return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+}
+
+fn pt_less_xy(list<float> xs, list<float> ys, int a, int b) -> bool {
+    if (xs[a] < xs[b]) { return true }
+    if (xs[a] > xs[b]) { return false }
+    if (ys[a] < ys[b]) { return true }
+    if (ys[a] > ys[b]) { return false }
+    return a < b
+}
+
+// Iterative quicksort of point indices by (x, y) using zero-GC Elastic Lane stack.
+fn sort_indices_xy(list<float> xs, list<float> ys, list<int> order_idx) {
+    int n = order_idx.length()
+    if (n <= 1) { return }
+    region {
+        ptr st_lo = lane_alloc(0, (n + 64) * 8)
+        ptr st_hi = lane_alloc(0, (n + 64) * 8)
+        int sp = 0
+        ptr_store(st_lo, 0, 0)
+        ptr_store(st_hi, 0, n - 1)
+        sp = 1
+
+        while (sp > 0) {
+            sp = sp - 1
+            int lo = ptr_load(st_lo, sp * 8)
+            int hi = ptr_load(st_hi, sp * 8)
+            while (hi - lo > 16) {
+                int mid = lo + (hi - lo) / 2
+                int piv = order_idx[mid]
+                float px = xs[piv]
+                float py = ys[piv]
+
+                int i = lo
+                int j = hi
+                while (i <= j) {
+                    while (xs[order_idx[i]] < px or (xs[order_idx[i]] == px and ys[order_idx[i]] < py)) {
+                        i = i + 1
+                    }
+                    while (xs[order_idx[j]] > px or (xs[order_idx[j]] == px and ys[order_idx[j]] > py)) {
+                        j = j - 1
+                    }
+                    if (i <= j) {
+                        int tmp = order_idx[i]
+                        order_idx[i] = order_idx[j]
+                        order_idx[j] = tmp
+                        i = i + 1
+                        j = j - 1
+                    }
+                }
+
+                // Recurse on smaller partition first to keep stack O(log N).
+                if (j - lo < hi - i) {
+                    if (i < hi) {
+                        ptr_store(st_lo, sp * 8, i)
+                        ptr_store(st_hi, sp * 8, hi)
+                        sp = sp + 1
+                    }
+                    hi = j
+                } else {
+                    if (lo < j) {
+                        ptr_store(st_lo, sp * 8, lo)
+                        ptr_store(st_hi, sp * 8, j)
+                        sp = sp + 1
+                    }
+                    lo = i
+                }
+            }
+
+            // Insertion sort for small subarrays.
+            int a = lo + 1
+            while (a <= hi) {
+                int key = order_idx[a]
+                int b = a - 1
+                while (b >= lo and pt_less_xy(xs, ys, key, order_idx[b])) {
+                    order_idx[b + 1] = order_idx[b]
+                    b = b - 1
+                }
+                order_idx[b + 1] = key
+                a = a + 1
+            }
+        }
+    }
+}
+
+// 2D Convex Hull (Andrew's Monotone Chain, O(N log N)).
+// Returns CCW vertex indices into (xs, ys). Removes collinear interior points.
+fn convex_hull(list<float> xs, list<float> ys) -> list<int> {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    list<int> hull = []
+    if (n == 0) { return hull }
+    if (n == 1) {
+        hull.push(0)
+        return hull
+    }
+
+    list<int> idx = []
+    int i = 0
+    while (i < n) {
+        idx.push(i)
+        i = i + 1
+    }
+    sort_indices_xy(xs, ys, idx)
+
+    // Deduplicate identical (x, y) coordinates.
+    list<int> uniq = []
+    i = 0
+    while (i < n) {
+        int cur = idx[i]
+        if (uniq.length() == 0) {
+            uniq.push(cur)
+        } else {
+            int prev = uniq[uniq.length() - 1]
+            if (xs[cur] != xs[prev] or ys[cur] != ys[prev]) {
+                uniq.push(cur)
+            }
+        }
+        i = i + 1
+    }
+
+    int m = uniq.length()
+    if (m <= 2) {
+        return uniq
+    }
+
+    // Build lower hull.
+    i = 0
+    while (i < m) {
+        int p = uniq[i]
+        while (hull.length() >= 2) {
+            int hlen = hull.length()
+            int o = hull[hlen - 2]
+            int a = hull[hlen - 1]
+            if (cross2d(xs[o], ys[o], xs[a], ys[a], xs[p], ys[p]) <= 0.0) {
+                hull.pop()
+            } else {
+                stop
+            }
+        }
+        hull.push(p)
+        i = i + 1
+    }
+
+    // Build upper hull.
+    int lower_size = hull.length() + 1
+    i = m - 2
+    while (i >= 0) {
+        int p = uniq[i]
+        while (hull.length() >= lower_size) {
+            int hlen = hull.length()
+            int o = hull[hlen - 2]
+            int a = hull[hlen - 1]
+            if (cross2d(xs[o], ys[o], xs[a], ys[a], xs[p], ys[p]) <= 0.0) {
+                hull.pop()
+            } else {
+                stop
+            }
+        }
+        hull.push(p)
+        i = i - 1
+    }
+
+    // Last point duplicates the first point.
+    if (hull.length() > 1) {
+        hull.pop()
+    }
+    return hull
+}
+
+// Signed polygon area via Shoelace formula (>0 CCW, <0 CW).
+@pure
+fn polygon_signed_area(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n < 3) { return 0.0 }
+    float sum = 0.0
+    int i = 0
+    while (i < n) {
+        int j = i + 1
+        if (j == n) { j = 0 }
+        sum = sum + (xs[i] * ys[j] - xs[j] * ys[i])
+        i = i + 1
+    }
+    return sum * 0.5
+}
+
+@pure
+fn polygon_area(list<float> xs, list<float> ys) -> float {
+    return fabs(polygon_signed_area(xs, ys))
+}
+
+@pure
+fn polygon_perimeter(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n < 2) { return 0.0 }
+    float total = 0.0
+    int i = 0
+    while (i < n) {
+        int j = i + 1
+        if (j == n) { j = 0 }
+        total = total + dist2d(xs[i], ys[i], xs[j], ys[j])
+        i = i + 1
+    }
+    return total
+}
+
+// Ray-casting point-in-polygon test.
+@pure
+fn point_in_polygon(float px, float py, list<float> xs, list<float> ys) -> bool {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n < 3) { return false }
+    bool inside = false
+    int j = n - 1
+    int i = 0
+    while (i < n) {
+        float xi = xs[i]
+        float yi = ys[i]
+        float xj = xs[j]
+        float yj = ys[j]
+        bool crosses_y = (yi > py) != (yj > py)
+        if (crosses_y) {
+            float x_inter = (xj - xi) * (py - yi) / (yj - yi) + xi
+            if (px < x_inter) {
+                inside = not inside
+            }
+        }
+        j = i
+        i = i + 1
+    }
+    return inside
+}
+
+@pure
+fn polygon_centroid_x(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n == 0) { return 0.0 }
+    float area2 = 0.0
+    float cx = 0.0
+    int i = 0
+    while (i < n) {
+        int j = i + 1
+        if (j == n) { j = 0 }
+        float cr = xs[i] * ys[j] - xs[j] * ys[i]
+        area2 = area2 + cr
+        cx = cx + (xs[i] + xs[j]) * cr
+        i = i + 1
+    }
+    if (fabs(area2) < 1e-15) {
+        float sx = 0.0
+        int k = 0
+        while (k < n) {
+            sx = sx + xs[k]
+            k = k + 1
+        }
+        return sx / cast(n, float)
+    }
+    return cx / (3.0 * area2)
+}
+
+@pure
+fn polygon_centroid_y(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (ys.length() < n) { n = ys.length() }
+    if (n == 0) { return 0.0 }
+    float area2 = 0.0
+    float cy = 0.0
+    int i = 0
+    while (i < n) {
+        int j = i + 1
+        if (j == n) { j = 0 }
+        float cr = xs[i] * ys[j] - xs[j] * ys[i]
+        area2 = area2 + cr
+        cy = cy + (ys[i] + ys[j]) * cr
+        i = i + 1
+    }
+    if (fabs(area2) < 1e-15) {
+        float sy = 0.0
+        int k = 0
+        while (k < n) {
+            sy = sy + ys[k]
+            k = k + 1
+        }
+        return sy / cast(n, float)
+    }
+    return cy / (3.0 * area2)
+}
+
+// ============================================================================
+// 7. Batch Parallel Pairwise Distance Matrix (`wave` + `region` flat f64 buffer)
+//    Returns flat row-major N x M list<float> where out[i * M + j] is either
+//    Euclidean 2D distance or WGS84 Haversine distance in km.
+// ============================================================================
+
+fn pairwise_dist_wave(list<float> ax, list<float> ay, list<float> bx, list<float> by, bool use_haversine) -> list<float> {
+    int n = ax.length()
+    if (ay.length() < n) { n = ay.length() }
+    int m = bx.length()
+    if (by.length() < m) { m = by.length() }
+    list<float> out = []
+    int total = n * m
+    if (total <= 0) { return out }
+
+    region {
+        ptr buf = lane_alloc(0, total * 8)
+
+        if (n < 16 or total < 512) {
+            int r = 0
+            while (r < n) {
+                float rlat = ax[r]
+                float rlon = ay[r]
+                int row_off = r * m
+                int c = 0
+                while (c < m) {
+                    float d = 0.0
+                    if (use_haversine) {
+                        d = haversine_km(rlat, rlon, bx[c], by[c])
+                    } else {
+                        d = dist2d(rlat, rlon, bx[c], by[c])
+                    }
+                    ptr_store_f64(buf, (row_off + c) * 8, d)
+                    c = c + 1
+                }
+                r = r + 1
+            }
+        } else {
+            int tiles = 8
+            if (tiles > n) { tiles = n }
+            wave (tid in 0..tiles) {
+                int r_lo = (tid * n) / tiles
+                int r_hi = ((tid + 1) * n) / tiles
+                int r = r_lo
+                while (r < r_hi) {
+                    float rlat = ax[r]
+                    float rlon = ay[r]
+                    int row_off = r * m
+                    int c = 0
+                    while (c < m) {
+                        float d = 0.0
+                        if (use_haversine) {
+                            d = haversine_km(rlat, rlon, bx[c], by[c])
+                        } else {
+                            d = dist2d(rlat, rlon, bx[c], by[c])
+                        }
+                        ptr_store_f64(buf, (row_off + c) * 8, d)
+                        c = c + 1
+                    }
+                    r = r + 1
+                }
+            }
+        }
+
+        int k = 0
+        while (k < total) {
+            out.push(ptr_load_f64(buf, k * 8))
+            k = k + 1
+        }
+    }
+    return out
+}
