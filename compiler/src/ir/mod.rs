@@ -378,6 +378,10 @@ struct Cx<'a> {
     /// Alloca holding this frame's defer-stack mark (`sn_defer_mark`),
     /// set up only when the body contains at least one defer/errdefer.
     defer_mark: Option<String>,
+    /// True when this function body explicitly invokes `gc_collect()`.
+    /// Call sites to user helpers emit `noinline` so dead callee locals
+    /// cannot linger in caller callee-saved registers across collection.
+    has_gc_collect: bool,
     current_nursery: Option<String>,
     spawn_parent_nursery: Option<String>,
     active_locks: Vec<String>,

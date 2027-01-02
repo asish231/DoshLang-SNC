@@ -1422,6 +1422,7 @@ impl Cx<'_> {
                             cur_block: "entry".into(),
                             current_fn_ret: Type::Void,
                             defer_mark: None,
+        has_gc_collect: false,
                             current_nursery: None,
                             spawn_parent_nursery: None,
                             active_locks: Vec::new(),
@@ -1643,7 +1644,59 @@ entry:
 
     /// Record the frame's defer-stack mark at function entry (only when
     /// the body actually contains a defer/errdefer).
+    fn stmts_have_gc_collect(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Expr(e) => {
+                    if let ExprKind::Call { callee, .. } = &e.kind {
+                        if matches!(&callee.kind, ExprKind::Ident(n) if n == "gc_collect") {
+                            return true;
+                        }
+                    }
+                }
+                Stmt::If { then_body, else_ifs, else_body, .. } => {
+                    if Self::stmts_have_gc_collect(then_body)
+                        || else_ifs.iter().any(|(_, b)| Self::stmts_have_gc_collect(b))
+                        || else_body.as_ref().is_some_and(|b| Self::stmts_have_gc_collect(b))
+                    {
+                        return true;
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::ForCount { body, .. }
+                | Stmt::ForIn { body, .. }
+                | Stmt::Region { body, .. }
+                | Stmt::NurseryBlock { body, .. }
+                | Stmt::Frozen { body, .. }
+                | Stmt::Unfrozen { body, .. }
+                | Stmt::LockBlock { body, .. }
+                | Stmt::SpawnBlock { body, .. }
+                | Stmt::GoroutineBlock { body, .. }
+                | Stmt::Wave { body, .. } => {
+                    if Self::stmts_have_gc_collect(body) {
+                        return true;
+                    }
+                }
+                Stmt::Match { arms, default, .. } => {
+                    if arms.iter().any(|(_, b)| Self::stmts_have_gc_collect(b))
+                        || default.as_ref().is_some_and(|b| Self::stmts_have_gc_collect(b))
+                    {
+                        return true;
+                    }
+                }
+                Stmt::Guard { else_body, .. } => {
+                    if Self::stmts_have_gc_collect(else_body) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub(super) fn setup_defer_mark(&mut self, body: &[Stmt]) {
+        self.has_gc_collect = Self::stmts_have_gc_collect(body);
         let owndrop = self
             .db
             .fns_with_owndrop
@@ -1795,6 +1848,7 @@ entry:
                 cur_block: "entry".into(),
                 current_fn_ret: Type::Void,
                 defer_mark: None,
+        has_gc_collect: false,
                 current_nursery: None,
                 spawn_parent_nursery: None,
                 active_locks: Vec::new(),

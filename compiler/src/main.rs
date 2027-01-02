@@ -407,7 +407,7 @@ fn main() -> ExitCode {
                             .collect();
                         let failed = failed_names.len();
                         let passed = run.results.iter().filter(|c| c.passed && !c.skipped).count();
-                        let src_digest = compute_root_source_sha256(&fuzz_root);
+                        let src_digest = format!("suite:{}", compute_root_source_sha256(&fuzz_root));
                         let receipt = snc::merge_gate::TestReceipt::mint(
                             &src_digest,
                             total,

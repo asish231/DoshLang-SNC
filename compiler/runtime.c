@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stddef.h> /* SWARM RABBIT HOLE, D0 gap #2: offsetof for the SnLane layout asserts */
 #include <stdio.h>
@@ -1219,8 +1220,15 @@ static void gc_free(void *p) {
 
 static void gc_mark_dstack(void);
 
-/* Runs a full collection. Safe only when g_active_threads == 1. */
-void sn_gc_collect(void) {
+#if defined(__GNUC__) || defined(__clang__)
+#  define SN_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define SN_NOINLINE __declspec(noinline)
+#else
+#  define SN_NOINLINE
+#endif
+
+static SN_NOINLINE void gc_collect_inner(void *sp) {
     gc_lock();
     if (g_gc_running || g_active_threads > 1) {
         gc_unlock();
@@ -1233,15 +1241,6 @@ void sn_gc_collect(void) {
     }
     g_gc_running = 1;
 
-    /* Roots for this thread: everything from the current stack pointer up to
-       the thread's registered stack top. Locals of every live frame are
-       inside that range. */
-#if defined(__GNUC__) || defined(__clang__)
-    void *sp = __builtin_frame_address(0);
-#else
-    volatile char anchor = 0;
-    void *sp = (void *)&anchor;
-#endif
     void *me = sn_thread_self();
     void *top = NULL;
     for (int64_t t = 0; t < g_gc_nthreads; t++) {
@@ -1252,9 +1251,6 @@ void sn_gc_collect(void) {
     }
     for (int64_t i = 0; i < g_gc_count; i++) g_gc_objs[i].marked = 0;
 
-    /* The collecting thread's own frames: a generous bounded window above the
-       current stack pointer. Caller frames always sit at higher addresses, so
-       this covers every live frame without walking off the stack. */
     if (top && (uintptr_t)top > (uintptr_t)sp) {
         gc_scan_range(sp, top);
     }
@@ -1262,15 +1258,12 @@ void sn_gc_collect(void) {
     int64_t i;
     for (i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
     gc_mark_dstack();
-    /* Other threads registered at creation time have exact bounds. This is
-       only safe because the GC refuses to run while any mutator is active. */
     for (i = 0; i < g_gc_nthreads; i++) {
         if (g_gc_threads[i].owner != me) {
             gc_scan_range(g_gc_threads[i].lo, g_gc_threads[i].hi);
         }
     }
 
-    /* Sweep: compact the table, freeing everything unmarked. */
     int64_t w = 0;
     for (i = 0; i < g_gc_count; i++) {
         GcObj *g = &g_gc_objs[i];
@@ -1297,6 +1290,16 @@ void sn_gc_collect(void) {
     gc_unlock();
 }
 
+/* Runs a full collection. Safe only when g_active_threads == 1.
+   Spills callee-saved registers into regs before invoking the noinline worker
+   so live pointers held in rbx/r12-r15 (or arm64 x19-x28) are always visible. */
+void sn_gc_collect(void) {
+    jmp_buf regs;
+    memset(regs, 0, sizeof(regs));
+    (void)setjmp(regs);
+    gc_collect_inner((void *)&regs);
+}
+
 /* Precise roots: the compiler pushes the value of every GC-visible local that
    is live at the collection point, then calls sn_gc_collect_roots(). Pushing
    keeps the runtime free of any per-call-site allocation. */
@@ -1307,10 +1310,7 @@ void sn_gc_root_push(void *p) {
     if (g_gc_npending < 256) g_gc_pending[g_gc_npending++] = p;
 }
 
-/* Precise collection: the compiler passes the addresses of every GC-visible
-   local that is live at this point, so reachability is exact rather than
-   inferred from a stack scan. */
-void sn_gc_collect_roots(void) {
+static SN_NOINLINE void gc_collect_roots_inner(void *sp) {
     gc_lock();
     void **roots = g_gc_pending;
     int64_t n = g_gc_npending;
@@ -1321,12 +1321,6 @@ void sn_gc_collect_roots(void) {
     }
     gc_tl_flush_locked();
     g_gc_running = 1;
-#if defined(__GNUC__) || defined(__clang__)
-    void *sp = __builtin_frame_address(0);
-#else
-    volatile char anchor = 0;
-    void *sp = (void *)&anchor;
-#endif
     void *me = sn_thread_self();
     void *top = NULL;
     for (int64_t t = 0; t < g_gc_nthreads; t++) {
@@ -1371,6 +1365,13 @@ void sn_gc_collect_roots(void) {
     }
     g_gc_running = 0;
     gc_unlock();
+}
+
+void sn_gc_collect_roots(void) {
+    jmp_buf regs;
+    memset(regs, 0, sizeof(regs));
+    (void)setjmp(regs);
+    gc_collect_roots_inner((void *)&regs);
 }
 
 /* Called from a safe point: no object is half-built, and every live value is

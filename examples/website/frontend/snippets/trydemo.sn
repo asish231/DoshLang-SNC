@@ -8,7 +8,7 @@ fn divide(int a, int b) -> (int, error) {
 fn main() {
     int q = try divide(10, 2)
     print(q)
-    int r, err = divide(10, 0)
+    int r, error err = divide(10, 0)
     if (err != none) {
         print(err.message())
     }

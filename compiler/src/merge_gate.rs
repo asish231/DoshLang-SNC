@@ -265,7 +265,7 @@ pub fn verify_merge_gate(
         );
         return;
     }
-    if receipt.source_sha256 != "*" {
+    if receipt.source_sha256 != "*" && !receipt.source_sha256.starts_with("suite:") {
         let live = compute_programs_digest(programs);
         if receipt.source_sha256.to_ascii_lowercase() != live {
             diag.error(

@@ -240,13 +240,14 @@ impl Cx<'_> {
                 argv.push(format!("{} 0", llty(&p.1)));
             }
         }
+        let attr = if self.has_gc_collect { " noinline" } else { "" };
         if sig.ret == Type::Void {
-            self.line(&format!("call void @{}({})", sig.llvm, argv.join(", ")));
+            self.line(&format!("call void @{}({}){attr}", sig.llvm, argv.join(", ")));
             return ("0".into(), Type::Void);
         }
         let r = self.t();
         self.line(&format!(
-            "{r} = call {} @{}({})",
+            "{r} = call {} @{}({}){attr}",
             llty_ret(&sig.ret),
             sig.llvm,
             argv.join(", ")
