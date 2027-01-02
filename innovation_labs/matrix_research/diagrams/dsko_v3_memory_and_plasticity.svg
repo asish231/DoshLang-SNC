@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="960" height="440" fill="#f8fafc" rx="8"/>
+  <rect x="12" y="12" width="936" height="416" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" rx="8"/>
+
+  <!-- Title Header -->
+  <text x="32" y="42" font-size="16.5" font-weight="700" fill="#0f172a">DSKO-v3 Hardware Data Movement (SNlang) &amp; Unconditional Plasticity Stability</text>
+  <text x="32" y="60" font-size="11" fill="#475569">Target: Intel Xeon Platinum 8481C (Sapphire Rapids · 48 KiB L1d · 2 MiB L2 · 105 MiB L3 · AVX-512F / AVX2) · Strict IEEE FP64</text>
+  <line x1="32" y1="71" x2="928" y2="71" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- ========================================================= -->
+  <!-- LEFT PANEL: Hardware Memory Hierarchy & SNlang Execution   -->
+  <!-- ========================================================= -->
+  <rect x="28" y="86" width="444" height="324" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" rx="6"/>
+  <text x="44" y="108" font-size="11.5" font-weight="700" fill="#0f172a">A. SNlang Cache-Resident Execution Hierarchy</text>
+  <text x="44" y="123" font-size="9.2" fill="#475569">Reference: Target-750K Backbone (N=2048, L=24, K=4, FP64)</text>
+
+  <!-- Tier 1: Registers -->
+  <rect x="48" y="138" width="404" height="52" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5" rx="5"/>
+  <text x="62" y="156" font-size="10.5" font-weight="700" fill="#1e3a8a">AVX-512 / AVX2 Vector Registers (ZMM / YMM)</text>
+  <text x="62" y="170" font-size="9.2" fill="#1e40af">Layer-0 `fwht_f64` &amp; Haar DWT in-place butterflies · 8 FP64 lanes/ZMM</text>
+  <text x="62" y="183" font-size="8.7" fill="#334155">Paired-mode gate (i ⊕ 1) stays in the exact same 64B cache line</text>
+
+  <!-- Arrow Tier 1 <-> 2 -->
+  <line x1="250" y1="191" x2="250" y2="205" stroke="#334155" stroke-width="1.4" marker-start="url(#arr-dark)" marker-end="url(#arr-dark)"/>
+
+  <!-- Tier 2: L1d Cache -->
+  <rect x="48" y="207" width="404" height="58" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5" rx="5"/>
+  <text x="62" y="225" font-size="10.5" font-weight="700" fill="#134e4a">L1d Cache (48 KiB / core) — Live Plasticity &amp; Scratch</text>
+  <text x="62" y="240" font-size="9.2" fill="#0f766e">Fast-weight state S_t: 16.0 KiB/layer (33.3% of L1d) · Constant in T</text>
+  <text x="62" y="253" font-size="8.7" fill="#334155">SNlang `region { lane_alloc(0, N*8) }` bump scratch: 16.0 KiB (33.3%)</text>
+
+  <!-- Arrow Tier 2 <-> 3 -->
+  <line x1="250" y1="266" x2="250" y2="280" stroke="#334155" stroke-width="1.4" marker-start="url(#arr-dark)" marker-end="url(#arr-dark)"/>
+
+  <!-- Tier 3: L2 Cache -->
+  <rect x="48" y="282" width="404" height="54" fill="#fef3c7" stroke="#d97706" stroke-width="1.5" rx="5"/>
+  <text x="62" y="300" font-size="10.5" font-weight="700" fill="#92400e">L2 Cache (2 MiB / core) — Active Layer Weights</text>
+  <text x="62" y="315" font-size="9.2" fill="#b45309">1 DSKO-v3 layer: 240.0 KiB (11.7% of L2) · Zero DRAM stalls</text>
+  <text x="62" y="328" font-size="8.7" fill="#334155">All 11 per-channel vectors stay L2-hot across forward + backward</text>
+
+  <!-- Arrow Tier 3 <-> 4 -->
+  <line x1="250" y1="337" x2="250" y2="351" stroke="#334155" stroke-width="1.4" marker-start="url(#arr-dark)" marker-end="url(#arr-dark)"/>
+
+  <!-- Tier 4: L3 Cache / Nursery Workers -->
+  <rect x="48" y="353" width="404" height="46" fill="#e2e8f0" stroke="#64748b" stroke-width="1.4" rx="5"/>
+  <text x="62" y="370" font-size="10.5" font-weight="700" fill="#0f172a">L3 Cache (105 MiB) · Full Model &amp; `nursery` Workers</text>
+  <text x="62" y="384" font-size="9.1" fill="#334155">24–32L checkpoint: 5.62–11.50 MiB FP64 (≤11% L3) · Batch-parallel @ T≥2 ms</text>
+
+  <!-- ========================================================= -->
+  <!-- RIGHT TOP: Eigenvalue Stability Band                       -->
+  <!-- ========================================================= -->
+  <rect x="490" y="86" width="442" height="148" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" rx="6"/>
+  <text x="506" y="108" font-size="11.5" font-weight="700" fill="#0f172a">B. Online Delta-Rule Eigenvalue Stability Proof</text>
+  <text x="506" y="123" font-size="9.2" fill="#475569">ρ_{t,i} = λ_i (1 − σ(b_i) k_{t,i}²)  where  λ_i ∈ (0,1), k_{t,i} = tanh(·) ∈ (−1,1)</text>
+
+  <!-- Stability Number Line -->
+  <!-- Unstable negative region -->
+  <rect x="514" y="146" width="76" height="28" fill="#fee2e2" stroke="#fca5a5" stroke-width="1" rx="2"/>
+  <text x="552" y="164" font-size="8.5" font-weight="600" fill="#991b1b" text-anchor="middle">Oscillation</text>
+  <!-- Stable green region (0, lambda) -->
+  <rect x="590" y="146" width="166" height="28" fill="#dcfce7" stroke="#22c55e" stroke-width="1.5" rx="2"/>
+  <text x="673" y="159" font-size="9.2" font-weight="700" fill="#166534" text-anchor="middle">0 &lt; ρ_{t,i} &lt; λ_i</text>
+  <text x="673" y="170" font-size="7.8" fill="#15803d" text-anchor="middle">Strictly Contractive</text>
+  <!-- Margin (lambda, 1) -->
+  <rect x="756" y="146" width="54" height="28" fill="#fef9c3" stroke="#facc15" stroke-width="1" rx="2"/>
+  <text x="783" y="164" font-size="8" font-weight="600" fill="#854d0e" text-anchor="middle">(λ_i, 1)</text>
+  <!-- Exploding region -->
+  <rect x="810" y="146" width="96" height="28" fill="#fee2e2" stroke="#fca5a5" stroke-width="1" rx="2"/>
+  <text x="858" y="164" font-size="8.5" font-weight="600" fill="#991b1b" text-anchor="middle">Explosion</text>
+
+  <!-- Ticks -->
+  <line x1="590" y1="142" x2="590" y2="181" stroke="#0f172a" stroke-width="1.5"/>
+  <text x="590" y="193" font-size="9" font-weight="700" fill="#0f172a" text-anchor="middle">0</text>
+  <line x1="756" y1="142" x2="756" y2="181" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="3,2"/>
+  <text x="756" y="193" font-size="9" font-weight="700" fill="#0f766e" text-anchor="middle">λ_i</text>
+  <line x1="810" y1="142" x2="810" y2="181" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="810" y="193" font-size="9" font-weight="700" fill="#dc2626" text-anchor="middle">1</text>
+
+  <text x="514" y="213" font-size="8.8" fill="#334155">Guaranteed L∞ state bound as T → ∞:</text>
+  <text x="514" y="226" font-size="9" font-weight="600" fill="#0f766e">||S_t||_∞ ≤ (max_i β_i · ||v_t||_∞) / (1 − max_i λ_i)</text>
+
+  <!-- ========================================================= -->
+  <!-- RIGHT BOTTOM: Memory Growth vs Sequence Length T          -->
+  <!-- ========================================================= -->
+  <rect x="490" y="248" width="442" height="162" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" rx="6"/>
+  <text x="506" y="269" font-size="11.5" font-weight="700" fill="#0f172a">C. State Memory / Layer vs. Context Length T (N=4096, FP64)</text>
+
+  <!-- Axes -->
+  <line x1="546" y1="376" x2="906" y2="376" stroke="#334155" stroke-width="1.3"/>
+  <line x1="546" y1="286" x2="546" y2="376" stroke="#334155" stroke-width="1.3"/>
+
+  <!-- Gridlines -->
+  <line x1="546" y1="346" x2="906" y2="346" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="546" y1="316" x2="906" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="546" y1="286" x2="906" y2="286" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Y Labels -->
+  <text x="540" y="379" font-size="8.2" fill="#475569" text-anchor="end">0</text>
+  <text x="540" y="349" font-size="8.2" fill="#475569" text-anchor="end">85 MiB</text>
+  <text x="540" y="319" font-size="8.2" fill="#475569" text-anchor="end">170 MiB</text>
+  <text x="540" y="289" font-size="8.2" fill="#475569" text-anchor="end">256 MiB</text>
+
+  <!-- X Labels -->
+  <text x="546" y="390" font-size="8.2" fill="#475569" text-anchor="middle">0</text>
+  <text x="636" y="390" font-size="8.2" fill="#475569" text-anchor="middle">1024</text>
+  <text x="726" y="390" font-size="8.2" fill="#475569" text-anchor="middle">2048</text>
+  <text x="816" y="390" font-size="8.2" fill="#475569" text-anchor="middle">3072</text>
+  <text x="900" y="390" font-size="8.2" fill="#475569" text-anchor="middle">4096</text>
+  <text x="726" y="403" font-size="8.5" font-weight="600" fill="#334155" text-anchor="middle">Sequence Length (T tokens)</text>
+
+  <!-- Transformer KV Cache Line (linear to 256 MiB) -->
+  <line x1="546" y1="376" x2="900" y2="288" stroke="#dc2626" stroke-width="2.4" marker-end="url(#arr-red)"/>
+  <text x="760" y="302" font-size="9" font-weight="700" fill="#b91c1c" transform="rotate(-13.8, 760, 302)">Transformer KV: O(T·N) → 256 MiB</text>
+
+  <!-- DSKO-v3 Fast-Weight State Line (flat at 32 KiB) -->
+  <line x1="546" y1="374" x2="902" y2="374" stroke="#0f766e" stroke-width="2.6"/>
+  <rect x="652" y="352" width="218" height="17" fill="#ccfbf1" stroke="#0f766e" stroke-width="0.9" rx="3"/>
+  <text x="761" y="364" font-size="8.5" font-weight="700" fill="#0f766e" text-anchor="middle">DSKO-v3 S_t: O(N) = 32 KiB (8,192× smaller)</text>
+</svg>

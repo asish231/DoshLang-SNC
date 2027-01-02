@@ -531,7 +531,7 @@ pub fn cmd_add(
 // ---------------------------------------------------------------------------
 
 /// Lowercase-hex SHA-256 of `bytes` (the digest format index.json carries).
-fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     let digest = h.finalize();

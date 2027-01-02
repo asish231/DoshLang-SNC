@@ -1,0 +1,214 @@
+use template.template
+use std.test
+
+fn test_plain_text_and_empty() {
+    TemplateContext ctx = new_context()
+    str out = ""
+    error err = none
+
+    out, err = render_template("", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "")
+
+    out, err = render_template("Hello, world! 100% pure text.", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "Hello, world! 100% pure text.")
+}
+
+fn test_variable_interpolation_and_escaping() {
+    TemplateContext ctx = new_context()
+    ctx.set("name", "Alice")
+    ctx.set("xss", "<script>alert(\"x\" & 'y')</script>")
+
+    str out = ""
+    error err = none
+
+    out, err = render_template("Hello, \{\{name\}\}!", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "Hello, Alice!")
+
+    // Whitespace trimming inside tags
+    out, err = render_template("Hello, \{\{   name  \}\}!", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "Hello, Alice!")
+
+    // HTML escaping
+    out, err = render_template("\{\{ xss \}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;")
+
+    // Raw unescaped triple mustache
+    out, err = render_template("\{\{\{ xss \}\}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "<script>alert(\"x\" & 'y')</script>")
+
+    // Missing variable defaults to empty string
+    out, err = render_template("[\{\{missing\}\}][\{\{\{missing\}\}\}]", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "[][]")
+}
+
+fn test_comments() {
+    TemplateContext ctx = new_context()
+    ctx.set("who", "SNlang")
+    str out = ""
+    error err = none
+
+    out, err = render_template("A\{\{! this is a comment \}\}B \{\{who\}\}\{\{! trailing\}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "AB SNlang")
+}
+
+fn test_if_else_and_nested() {
+    TemplateContext ctx = new_context()
+    ctx.set_bool("logged_in", true)
+    ctx.set_bool("is_admin", false)
+    ctx.set("user", "Bob")
+
+    str out = ""
+    error err = none
+
+    // Simple if
+    out, err = render_template("\{\{#if logged_in\}\}Hi \{\{user\}\}\{\{/if\}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "Hi Bob")
+
+    // If / else
+    out, err = render_template("\{\{#if is_admin\}\}ADMIN\{\{else\}\}USER\{\{/if\}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "USER")
+
+    // Nested if / else inside true branch
+    str tmpl = "\{\{#if logged_in\}\}\{\{#if is_admin\}\}A\{\{else\}\}B(\{\{user\}\})\{\{/if\}\}\{\{else\}\}C\{\{/if\}\}"
+    out, err = render_template(tmpl, ctx)
+    assert_ok(err)
+    assert_eq_str(out, "B(Bob)")
+
+    // Nested if inside false branch
+    ctx.set_bool("logged_in", false)
+    ctx.set_bool("guest_ok", true)
+    str tmpl2 = "\{\{#if logged_in\}\}\{\{#if is_admin\}\}A\{\{/if\}\}\{\{else\}\}\{\{#if guest_ok\}\}GUEST\{\{else\}\}DENY\{\{/if\}\}\{\{/if\}\}"
+    out, err = render_template(tmpl2, ctx)
+    assert_ok(err)
+    assert_eq_str(out, "GUEST")
+}
+
+fn test_unless() {
+    TemplateContext ctx = new_context()
+    ctx.set_bool("banned", false)
+    ctx.set_bool("offline", true)
+
+    str out = ""
+    error err = none
+
+    out, err = render_template("\{\{#unless banned\}\}welcome\{\{/unless\}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "welcome")
+
+    out, err = render_template("\{\{#unless offline\}\}should not show\{\{/unless\}\}", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "")
+}
+
+fn test_each_loop() {
+    TemplateContext ctx = new_context()
+    list<str> items = ["alpha", "<b>beta</b>", "gamma"]
+    ctx.set_list("items", items)
+
+    str out = ""
+    error err = none
+
+    out, err = render_template("<ul>\{\{#each items\}\}<li>\{\{@index\}\}:\{\{this\}\}</li>\{\{/each\}\}</ul>", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "<ul><li>0:alpha</li><li>1:&lt;b&gt;beta&lt;/b&gt;</li><li>2:gamma</li></ul>")
+
+    // Empty / missing list renders nothing
+    list<str> empty_items = []
+    ctx.set_list("empty_list", empty_items)
+    out, err = render_template("[\{\{#each empty_list\}\}\{\{this\}\}\{\{/each\}\}][\{\{#each nope\}\}x\{\{/each\}\}]", ctx)
+    assert_ok(err)
+    assert_eq_str(out, "[][]")
+}
+
+fn test_render_simple() {
+    map<str, str> vars = {}
+    vars["greeting"] = "Hi"
+    vars["target"] = "Team & Co"
+
+    str out = ""
+    error err = none
+    out, err = render_simple("\{\{greeting\}\}, \{\{target\}\}!", vars)
+    assert_ok(err)
+    assert_eq_str(out, "Hi, Team &amp; Co!")
+}
+
+fn test_error_handling() {
+    TemplateContext ctx = new_context()
+    ctx.set_bool("show", true)
+    str out = ""
+    error err = none
+
+    // Unclosed double tag
+    out, err = render_template("hello \{\{name", ctx)
+    assert_err(err)
+
+    // Unclosed triple tag
+    out, err = render_template("hello \{\{\{raw", ctx)
+    assert_err(err)
+
+    // Unclosed block
+    out, err = render_template("\{\{#if show\}\}hi", ctx)
+    assert_err(err)
+
+    // Mismatched closing tag
+    out, err = render_template("\{\{#if show\}\}hi\{\{/each\}\}", ctx)
+    assert_err(err)
+
+    // Stray closing tag
+    out, err = render_template("hi\{\{/if\}\}", ctx)
+    assert_err(err)
+
+    // Stray else
+    out, err = render_template("hi\{\{else\}\}bye", ctx)
+    assert_err(err)
+}
+
+fn test_render_template_batch() {
+    str tmpl = "User #\{\{id\}\}: \{\{name\}\}\{\{#if active\}\} [ACTIVE]\{\{else\}\} [OFFLINE]\{\{/if\}\}"
+    list<TemplateContext> ctxs = []
+    int i = 0
+    while (i < 32) {
+        TemplateContext c = new_context()
+        c.set("id", cast(i, str))
+        c.set("name", "user_" + cast(i, str))
+        c.set_bool("active", (i % 2) == 0)
+        ctxs.push(c)
+        i += 1
+    }
+
+    list<str> results = render_template_batch(tmpl, ctxs)
+    assert_eq_int(results.length(), 32)
+
+    int j = 0
+    while (j < 32) {
+        str expected_status = "[OFFLINE]"
+        if ((j % 2) == 0) {
+            expected_status = "[ACTIVE]"
+        }
+        str expected = "User #" + cast(j, str) + ": user_" + cast(j, str) + " " + expected_status
+        assert_eq_str(results[j], expected)
+        j += 1
+    }
+}
+
+fn main() {
+    test_plain_text_and_empty()
+    test_variable_interpolation_and_escaping()
+    test_comments()
+    test_if_else_and_nested()
+    test_unless()
+    test_each_loop()
+    test_render_simple()
+    test_error_handling()
+    test_render_template_batch()
+}

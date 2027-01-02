@@ -1,0 +1,674 @@
+// markdown — Fast single-pass Markdown-to-HTML compiler for SNlang.
+//
+// Features:
+//   - ATX headings # through ###### (<h1>..<h6>)
+//   - Fenced code blocks (```lang ... ```) with HTML escaping
+//   - Blockquotes (> text)
+//   - Unordered (- / *) and ordered (1. ) lists
+//   - Horizontal rules (--- / ***)
+//   - Paragraphs (<p>...</p>)
+//   - Inline formatting: `code`, **bold**, *italic*, [label](url)
+//   - Safe HTML escaping via std.encoding.html_escape
+//   - Single-pass byte-loop scanner using bytearray_* and sb_* buffers
+//   - Concurrent batch rendering via SNlang nursery 4-worker pool
+
+use std.encoding
+
+// ---- @pure ASCII byte helpers ----
+
+@pure
+fn _is_ws(int b) -> bool {
+    return b == 32 or b == 9
+}
+
+@pure
+fn _is_digit(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn _is_html_special(int b) -> bool {
+    return b == 38 or b == 60 or b == 62 or b == 34 or b == 39
+}
+
+@pure
+fn _is_inline_trigger(int b) -> bool {
+    return b == 96 or b == 42 or b == 91 or b == 38 or b == 60 or b == 62 or b == 34 or b == 39
+}
+
+// Extract byte range [lo, hi) from ba as a str without .slice() char loops.
+fn _bytes_to_str(ptr ba, int lo, int hi) -> str {
+    if (lo >= hi) {
+        return ""
+    }
+    ptr out = sb_new(hi - lo)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(out, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(out)
+}
+
+// Extract trimmed byte range [lo, hi) from ba as a str.
+fn _bytes_to_str_trimmed(ptr ba, int lo, int hi) -> str {
+    int s = lo
+    int e = hi
+    while (s < e and _is_ws(bytearray_get(ba, s))) {
+        s += 1
+    }
+    while (e > s and _is_ws(bytearray_get(ba, e - 1))) {
+        e -= 1
+    }
+    return _bytes_to_str(ba, s, e)
+}
+
+// Append byte range [lo, hi) from ba directly to sb.
+fn _sb_append_range(ptr sb, ptr ba, int lo, int hi) {
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+}
+
+// Append byte range [lo, hi) from ba to sb with HTML escaping via std.encoding.html_escape.
+fn _sb_append_escaped_range(ptr sb, ptr ba, int lo, int hi) {
+    if (lo >= hi) {
+        return
+    }
+    bool has_special = false
+    int i = lo
+    while (i < hi) {
+        if (_is_html_special(bytearray_get(ba, i))) {
+            has_special = true
+            stop
+        }
+        i += 1
+    }
+    if (has_special) {
+        sb_append(sb, html_escape(_bytes_to_str(ba, lo, hi)))
+    } else {
+        _sb_append_range(sb, ba, lo, hi)
+    }
+}
+
+// Find end of line (index of '\n' or n); excludes trailing '\r'.
+fn _find_line_end(ptr ba, int pos, int n) -> int {
+    int i = pos
+    while (i < n and bytearray_get(ba, i) != 10) {
+        i += 1
+    }
+    return i
+}
+
+// Return line content end excluding optional trailing '\r'.
+fn _trim_cr(ptr ba, int lo, int hi) -> int {
+    if (hi > lo and bytearray_get(ba, hi - 1) == 13) {
+        return hi - 1
+    }
+    return hi
+}
+
+// Check if line [lo, hi) consists only of spaces/tabs.
+fn _is_blank_line(ptr ba, int lo, int hi) -> bool {
+    int i = lo
+    while (i < hi) {
+        if (not _is_ws(bytearray_get(ba, i))) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Check if line [lo, hi) is an ATX heading. Returns level 1..6, or 0 if not.
+fn _atx_heading_level(ptr ba, int lo, int hi) -> int {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    int level = 0
+    while (i < hi and bytearray_get(ba, i) == 35) {
+        level += 1
+        i += 1
+    }
+    if (level < 1 or level > 6) {
+        return 0
+    }
+    if (i < hi and not _is_ws(bytearray_get(ba, i))) {
+        return 0
+    }
+    return level
+}
+
+// Return start index of heading text for a verified ATX heading line [lo, hi).
+fn _atx_heading_text_start(ptr ba, int lo, int hi, int level) -> int {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    i += level
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    return i
+}
+
+// Return true if line [lo, hi) starts a fenced code block (```...).
+fn _is_fence_line(ptr ba, int lo, int hi) -> bool {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    return i + 2 < hi and bytearray_get(ba, i) == 96 and bytearray_get(ba, i + 1) == 96 and bytearray_get(ba, i + 2) == 96
+}
+
+// Return info string (language tag) after opening ``` fence.
+fn _fence_lang(ptr ba, int lo, int hi) -> str {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    while (i < hi and bytearray_get(ba, i) == 96) {
+        i += 1
+    }
+    return _bytes_to_str_trimmed(ba, i, hi)
+}
+
+// Return true if line [lo, hi) is a horizontal rule (3+ '-' or '*').
+fn _is_hr_line(ptr ba, int lo, int hi) -> bool {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    if (i >= hi) {
+        return false
+    }
+    int marker = bytearray_get(ba, i)
+    if (marker != 45 and marker != 42) {
+        return false
+    }
+    int count = 0
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b == marker) {
+            count += 1
+        } else if (not _is_ws(b)) {
+            return false
+        }
+        i += 1
+    }
+    return count >= 3
+}
+
+// Return true if line [lo, hi) is a blockquote line ('>' ...).
+fn _is_blockquote_line(ptr ba, int lo, int hi) -> bool {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    return i < hi and bytearray_get(ba, i) == 62
+}
+
+// Return start index of blockquote content after '>' and optional single space.
+fn _blockquote_content_start(ptr ba, int lo, int hi) -> int {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    if (i < hi and bytearray_get(ba, i) == 62) {
+        i += 1
+        if (i < hi and bytearray_get(ba, i) == 32) {
+            i += 1
+        }
+    }
+    return i
+}
+
+// Return start index of unordered list item content, or -1 if not a UL item.
+fn _ul_item_start(ptr ba, int lo, int hi) -> int {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    if (i + 1 >= hi) {
+        return -1
+    }
+    int b = bytearray_get(ba, i)
+    if ((b == 45 or b == 42) and _is_ws(bytearray_get(ba, i + 1))) {
+        int s = i + 2
+        while (s < hi and _is_ws(bytearray_get(ba, s))) {
+            s += 1
+        }
+        return s
+    }
+    return -1
+}
+
+// Return start index of ordered list item content, or -1 if not an OL item.
+fn _ol_item_start(ptr ba, int lo, int hi) -> int {
+    int i = lo
+    while (i < hi and _is_ws(bytearray_get(ba, i))) {
+        i += 1
+    }
+    int d_start = i
+    while (i < hi and _is_digit(bytearray_get(ba, i))) {
+        i += 1
+    }
+    if (i == d_start) {
+        return -1
+    }
+    if (i + 1 < hi and bytearray_get(ba, i) == 46 and _is_ws(bytearray_get(ba, i + 1))) {
+        int s = i + 2
+        while (s < hi and _is_ws(bytearray_get(ba, s))) {
+            s += 1
+        }
+        return s
+    }
+    return -1
+}
+
+// Find byte target in ba[lo..hi). Returns index or -1.
+fn _find_byte(ptr ba, int lo, int hi, int target) -> int {
+    int i = lo
+    while (i < hi) {
+        if (bytearray_get(ba, i) == target) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Find closing "**" in ba[lo..hi). Returns index of first '*' or -1.
+fn _find_double_star(ptr ba, int lo, int hi) -> int {
+    int i = lo
+    while (i + 1 < hi) {
+        if (bytearray_get(ba, i) == 42 and bytearray_get(ba, i + 1) == 42) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ---- Inline Markdown Renderer ----
+
+fn _render_inline_range(ptr sb, ptr ba, int lo, int hi) {
+    int i = lo
+    int plain_start = lo
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (not _is_inline_trigger(b)) {
+            i += 1
+            skip
+        }
+
+        if (b == 96) {
+            // Inline code span: `code`
+            int close = _find_byte(ba, i + 1, hi, 96)
+            if (close != -1) {
+                _sb_append_escaped_range(sb, ba, plain_start, i)
+                sb_append(sb, "<code>")
+                _sb_append_escaped_range(sb, ba, i + 1, close)
+                sb_append(sb, "</code>")
+                i = close + 1
+                plain_start = i
+                skip
+            }
+            i += 1
+            skip
+        }
+
+        if (b == 42) {
+            // Bold: **text**
+            if (i + 1 < hi and bytearray_get(ba, i + 1) == 42) {
+                int close_b = _find_double_star(ba, i + 2, hi)
+                if (close_b != -1 and close_b > i + 2) {
+                    _sb_append_escaped_range(sb, ba, plain_start, i)
+                    sb_append(sb, "<strong>")
+                    _render_inline_range(sb, ba, i + 2, close_b)
+                    sb_append(sb, "</strong>")
+                    i = close_b + 2
+                    plain_start = i
+                    skip
+                }
+            } else {
+                // Italic: *text*
+                int close_i = _find_byte(ba, i + 1, hi, 42)
+                if (close_i != -1 and close_i > i + 1) {
+                    _sb_append_escaped_range(sb, ba, plain_start, i)
+                    sb_append(sb, "<em>")
+                    _render_inline_range(sb, ba, i + 1, close_i)
+                    sb_append(sb, "</em>")
+                    i = close_i + 1
+                    plain_start = i
+                    skip
+                }
+            }
+            i += 1
+            skip
+        }
+
+        if (b == 91) {
+            // Link: [label](url)
+            int rb = _find_byte(ba, i + 1, hi, 93)
+            if (rb != -1 and rb + 1 < hi and bytearray_get(ba, rb + 1) == 40) {
+                int rp = _find_byte(ba, rb + 2, hi, 41)
+                if (rp != -1) {
+                    _sb_append_escaped_range(sb, ba, plain_start, i)
+                    sb_append(sb, "<a href=\"")
+                    _sb_append_escaped_range(sb, ba, rb + 2, rp)
+                    sb_append(sb, "\">")
+                    _render_inline_range(sb, ba, i + 1, rb)
+                    sb_append(sb, "</a>")
+                    i = rp + 1
+                    plain_start = i
+                    skip
+                }
+            }
+            i += 1
+            skip
+        }
+
+        // Raw HTML special byte (&, <, >, ", ') — flush via std.encoding.html_escape
+        _sb_append_escaped_range(sb, ba, plain_start, i)
+        sb_append(sb, html_escape(_bytes_to_str(ba, i, i + 1)))
+        i += 1
+        plain_start = i
+    }
+    _sb_append_escaped_range(sb, ba, plain_start, hi)
+}
+
+// Public inline-only Markdown renderer.
+fn render_inline(str text) -> str {
+    int n = text.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, text)
+    ptr sb = sb_new(n + n / 4 + 16)
+    _render_inline_range(sb, ba, 0, bytearray_len(ba))
+    return sb_to_str(sb)
+}
+
+// ---- Block Markdown Compiler ----
+
+// Single-pass byte-loop Markdown-to-HTML compiler.
+fn render_markdown(str src) -> str {
+    int src_len = src.length()
+    if (src_len == 0) {
+        return ""
+    }
+    ptr ba = bytearray_new(src_len)
+    bytearray_append_str(ba, src)
+    int n = bytearray_len(ba)
+    ptr sb = sb_new(n + n / 2 + 32)
+
+    int pos = 0
+    bool wrote_block = false
+
+    while (pos < n) {
+        int line_nl = _find_line_end(ba, pos, n)
+        int line_hi = _trim_cr(ba, pos, line_nl)
+
+        // Skip blank lines
+        if (_is_blank_line(ba, pos, line_hi)) {
+            pos = line_nl + 1
+            skip
+        }
+
+        if (wrote_block) {
+            sb_append_byte(sb, 10)
+        }
+        wrote_block = true
+
+        // 1. Fenced code block (```lang ... ```)
+        if (_is_fence_line(ba, pos, line_hi)) {
+            str lang = _fence_lang(ba, pos, line_hi)
+            if (lang.length() > 0) {
+                sb_append(sb, "<pre><code class=\"language-")
+                sb_append(sb, html_escape(lang))
+                sb_append(sb, "\">")
+            } else {
+                sb_append(sb, "<pre><code>")
+            }
+            pos = line_nl + 1
+            bool first_code = true
+            while (pos < n) {
+                int c_nl = _find_line_end(ba, pos, n)
+                int c_hi = _trim_cr(ba, pos, c_nl)
+                if (_is_fence_line(ba, pos, c_hi)) {
+                    pos = c_nl + 1
+                    stop
+                }
+                if (not first_code) {
+                    sb_append_byte(sb, 10)
+                }
+                _sb_append_escaped_range(sb, ba, pos, c_hi)
+                first_code = false
+                pos = c_nl + 1
+            }
+            sb_append(sb, "</code></pre>")
+            skip
+        }
+
+        // 2. ATX heading (# .. ######)
+        int hlevel = _atx_heading_level(ba, pos, line_hi)
+        if (hlevel > 0) {
+            int h_lo = _atx_heading_text_start(ba, pos, line_hi, hlevel)
+            int h_hi = line_hi
+            while (h_hi > h_lo and _is_ws(bytearray_get(ba, h_hi - 1))) {
+                h_hi -= 1
+            }
+            sb_append(sb, "<h")
+            sb_append_byte(sb, 48 + hlevel)
+            sb_append_byte(sb, 62)
+            _render_inline_range(sb, ba, h_lo, h_hi)
+            sb_append(sb, "</h")
+            sb_append_byte(sb, 48 + hlevel)
+            sb_append_byte(sb, 62)
+            pos = line_nl + 1
+            skip
+        }
+
+        // 3. Horizontal rule (--- / ***)
+        if (_is_hr_line(ba, pos, line_hi)) {
+            sb_append(sb, "<hr>")
+            pos = line_nl + 1
+            skip
+        }
+
+        // 4. Blockquote (> text)
+        if (_is_blockquote_line(ba, pos, line_hi)) {
+            sb_append(sb, "<blockquote><p>")
+            bool first_bq = true
+            while (pos < n) {
+                int b_nl = _find_line_end(ba, pos, n)
+                int b_hi = _trim_cr(ba, pos, b_nl)
+                if (not _is_blockquote_line(ba, pos, b_hi)) {
+                    stop
+                }
+                if (not first_bq) {
+                    sb_append_byte(sb, 10)
+                }
+                int b_lo = _blockquote_content_start(ba, pos, b_hi)
+                _render_inline_range(sb, ba, b_lo, b_hi)
+                first_bq = false
+                pos = b_nl + 1
+            }
+            sb_append(sb, "</p></blockquote>")
+            skip
+        }
+
+        // 5. Unordered list (- item / * item)
+        int ul_lo = _ul_item_start(ba, pos, line_hi)
+        if (ul_lo != -1) {
+            sb_append(sb, "<ul>")
+            while (pos < n) {
+                int u_nl = _find_line_end(ba, pos, n)
+                int u_hi = _trim_cr(ba, pos, u_nl)
+                if (_is_hr_line(ba, pos, u_hi)) {
+                    stop
+                }
+                int item_lo = _ul_item_start(ba, pos, u_hi)
+                if (item_lo == -1) {
+                    stop
+                }
+                sb_append(sb, "<li>")
+                _render_inline_range(sb, ba, item_lo, u_hi)
+                sb_append(sb, "</li>")
+                pos = u_nl + 1
+            }
+            sb_append(sb, "</ul>")
+            skip
+        }
+
+        // 6. Ordered list (1. item)
+        int ol_lo = _ol_item_start(ba, pos, line_hi)
+        if (ol_lo != -1) {
+            sb_append(sb, "<ol>")
+            while (pos < n) {
+                int o_nl = _find_line_end(ba, pos, n)
+                int o_hi = _trim_cr(ba, pos, o_nl)
+                int o_item_lo = _ol_item_start(ba, pos, o_hi)
+                if (o_item_lo == -1) {
+                    stop
+                }
+                sb_append(sb, "<li>")
+                _render_inline_range(sb, ba, o_item_lo, o_hi)
+                sb_append(sb, "</li>")
+                pos = o_nl + 1
+            }
+            sb_append(sb, "</ol>")
+            skip
+        }
+
+        // 7. Paragraph (<p>...</p>)
+        sb_append(sb, "<p>")
+        bool first_p = true
+        while (pos < n) {
+            int p_nl = _find_line_end(ba, pos, n)
+            int p_hi = _trim_cr(ba, pos, p_nl)
+            if (not first_p) {
+                if (_is_blank_line(ba, pos, p_hi)) {
+                    stop
+                }
+                if (_is_fence_line(ba, pos, p_hi) or _atx_heading_level(ba, pos, p_hi) > 0 or _is_hr_line(ba, pos, p_hi) or _is_blockquote_line(ba, pos, p_hi) or _ul_item_start(ba, pos, p_hi) != -1 or _ol_item_start(ba, pos, p_hi) != -1) {
+                    stop
+                }
+                sb_append_byte(sb, 10)
+            }
+            int p_lo = pos
+            while (p_lo < p_hi and _is_ws(bytearray_get(ba, p_lo))) {
+                p_lo += 1
+            }
+            _render_inline_range(sb, ba, p_lo, p_hi)
+            first_p = false
+            pos = p_nl + 1
+        }
+        sb_append(sb, "</p>")
+    }
+
+    return sb_to_str(sb)
+}
+
+// ---- Heading Extraction ----
+
+// Return all ATX heading texts in order, ignoring lines inside fenced code blocks.
+fn extract_headings(str src) -> list<str> {
+    list<str> out = []
+    int src_len = src.length()
+    if (src_len == 0) {
+        return out
+    }
+    ptr ba = bytearray_new(src_len)
+    bytearray_append_str(ba, src)
+    int n = bytearray_len(ba)
+    int pos = 0
+    bool in_fence = false
+
+    while (pos < n) {
+        int line_nl = _find_line_end(ba, pos, n)
+        int line_hi = _trim_cr(ba, pos, line_nl)
+        if (_is_fence_line(ba, pos, line_hi)) {
+            in_fence = not in_fence
+            pos = line_nl + 1
+            skip
+        }
+        if (not in_fence) {
+            int hlevel = _atx_heading_level(ba, pos, line_hi)
+            if (hlevel > 0) {
+                int h_lo = _atx_heading_text_start(ba, pos, line_hi, hlevel)
+                out.push(_bytes_to_str_trimmed(ba, h_lo, line_hi))
+            }
+        }
+        pos = line_nl + 1
+    }
+    return out
+}
+
+// ---- Concurrent Batch Rendering (`nursery` 4-worker pool) ----
+
+// Render a batch of Markdown documents in parallel using 4 nursery workers.
+// Preserves exact input order; uses sequential fast-path for n < 4.
+fn render_markdown_batch(list<str> docs) -> list<str> {
+    int n = docs.length()
+    if (n == 0) {
+        return []
+    }
+    if (n < 4) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(render_markdown(docs[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(render_markdown(docs[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

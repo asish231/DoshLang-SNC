@@ -196,7 +196,8 @@ impl Cx<'_> {
             let raw_fp = self.t();
             self.line(&format!("{raw_fp} = sitofp i64 {v} to double"));
             let r = self.t();
-            self.line(&format!("{r} = fdiv double {raw_fp}, {p:?}"));
+            let p_hex = format!("0x{:016X}", p.to_bits());
+            self.line(&format!("{r} = fdiv double {raw_fp}, {p_hex}"));
             return r;
         }
         if let (Type::Float, Type::Dec(s)) = (from, to) {
@@ -205,7 +206,8 @@ impl Cx<'_> {
                 p *= 10.0;
             }
             let scaled = self.t();
-            self.line(&format!("{scaled} = fmul double {v}, {p:?}"));
+            let p_hex = format!("0x{:016X}", p.to_bits());
+            self.line(&format!("{scaled} = fmul double {v}, {p_hex}"));
             let r = self.t();
             self.line(&format!("{r} = fptosi double {scaled} to i64"));
             return r;
@@ -281,7 +283,8 @@ impl Cx<'_> {
                 let raw_fp = self.t();
                 self.line(&format!("{raw_fp} = sitofp i64 {v} to double"));
                 let r = self.t();
-                self.line(&format!("{r} = fdiv double {raw_fp}, {p:?}"));
+                let p_hex = format!("0x{:016X}", p.to_bits());
+                self.line(&format!("{r} = fdiv double {raw_fp}, {p_hex}"));
                 return (r, to.clone());
             }
             if from.int_min_max().is_some() || *from == Type::Int {

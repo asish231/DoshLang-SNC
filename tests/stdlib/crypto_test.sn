@@ -1,0 +1,51 @@
+use std.test
+use std.crypto
+
+fn main() {
+    // 1. Standard FIPS / RFC digest test vectors
+    assert_eq_str(
+        sha256_hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )
+    assert_eq_str(
+        sha512_hex("abc"),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    )
+    assert_eq_str(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72")
+    assert_eq_str(crc32_hex("123456789"), "cbf43926")
+
+    // 2. RFC 4231 HMAC-SHA256 test vector (Case 2: key="Jefe", data="what do ya want for nothing?")
+    str mac = hmac_sha256_hex("Jefe", "what do ya want for nothing?")
+    assert_eq_str(
+        mac,
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    )
+    assert_true(verify_hmac_sha256_hex("Jefe", "what do ya want for nothing?", mac))
+    assert_false(verify_hmac_sha256_hex("Jefe", "tampered", mac))
+
+    // Constant-time eq
+    assert_true(eq("secret", "secret"))
+    assert_false(eq("secret", "secreX"))
+
+    // 3. RFC 6070 / PBKDF2-HMAC-SHA256 standard test vectors
+    assert_eq_str(
+        pbkdf2_hmac_sha256_hex("password", "salt", 1, 32),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    )
+    assert_eq_str(
+        pbkdf2_hmac_sha256_hex("password", "salt", 2, 32),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    )
+
+    // 4. RFC 5869 HKDF-SHA256 (empty salt & info, deterministic derivation)
+    str hkdf1 = hkdf_sha256_hex("salt", "ikm", "info", 32)
+    str hkdf2 = hkdf_sha256_hex("salt", "ikm", "info", 32)
+    str hkdf3 = hkdf_sha256_hex("salt", "ikm", "other-info", 32)
+    assert_eq_int(hkdf1.length(), 64)
+    assert_eq_str(hkdf1, hkdf2)
+    assert_neq_str(hkdf1, hkdf3)
+    assert_eq_str(
+        hkdf1,
+        "fe8f9615d2374c0d17f77d1aeaf408c2e75fe0466073d0def23c733e2f862dfd"
+    )
+}

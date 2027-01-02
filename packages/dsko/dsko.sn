@@ -1,0 +1,3616 @@
+// Dyadic Spectral-Kolmogorov Operator v2 (DSKO-v2) — Zero-Matrix Neural Network Package
+//
+// Each layer computes:
+//   x_norm = RMSNorm(x)                           (prevents tanh saturation at large N)
+//   z      = (1 / sqrt(N)) * H_N * (d_pre * x_norm) (non-uniform d_pre kills H_N^2 = I_N)
+//   u_i    = tanh(z_i)                            (strictly in (-1, 1))
+//   v_i    = sum_{k=0}^{K} c_{i,k} T_k(u_i)       (1D Chebyshev functional map per mode)
+//   y      = (1 / sqrt(N)) * H_N * v + alpha * x
+//
+// Total parameters per layer: N * (K + 3) — ZERO matrices anywhere.
+
+use std.math
+use std.file
+use std.string
+use std.time
+
+blueprint DskoLayer {
+    int dim
+    int degree
+    list<float> d_pre
+    list<float> coeffs
+    list<float> alpha
+}
+
+blueprint DskoCache {
+    list<float> x_in
+    list<float> x_norm
+    list<float> u
+    float rms
+}
+
+blueprint DskoNet {
+    int dim
+    int num_layers
+    int degree
+    int adam_t
+    list<DskoLayer> layers
+    list<list<float>> m_dpre
+    list<list<float>> v_dpre
+    list<list<float>> m_coeffs
+    list<list<float>> v_coeffs
+    list<list<float>> m_alpha
+    list<list<float>> v_alpha
+}
+
+@pure
+fn _dsko_is_pow2(int n) -> bool {
+    return n > 0 and (n & (n - 1)) == 0
+}
+
+@pure
+fn _dsko_inv_sqrt_n(int n) -> float {
+    return 1.0 / sqrt(cast(n, float))
+}
+
+@pure
+fn _dsko_lcg_next(int state) -> int {
+    // Positive 31-bit LCG (safe for signed 64-bit SNlang int)
+    int next_s = (state * 1103515245 + 12345) & 0x7FFFFFFF
+    return next_s
+}
+
+@pure
+fn _dsko_zeros(int count) -> list<float> {
+    list<float> zs = []
+    int i = 0
+    while (i < count) {
+        zs.push(0.0)
+        i += 1
+    }
+    return zs
+}
+
+fn dsko_cache_new() -> DskoCache {
+    new DskoCache c()
+    c.x_in = []
+    c.x_norm = []
+    c.u = []
+    c.rms = 1.0
+    return c
+}
+
+// Create a new DSKO-v2 layer of width `dim` (power of 2) and Chebyshev degree `degree`.
+// Non-uniform `d_pre` breaks Walsh-basis commutativity even when `alpha = 0`.
+fn dsko_layer_new(int dim, int degree, float alpha_init, float coeff_scale, int seed) -> DskoLayer {
+    int safe_dim = dim
+    int safe_deg = degree
+    if (safe_dim <= 0 or not _dsko_is_pow2(safe_dim)) {
+        safe_dim = 0
+    }
+    if (safe_deg < 0) {
+        safe_deg = 0
+    }
+    int stride = safe_deg + 1
+    list<float> d_pre = []
+    list<float> coeffs = []
+    list<float> alpha = []
+    int rng = (seed * 1664525 + 1013904223 + safe_dim * 31 + safe_deg * 17) & 0x7FFFFFFF
+    int i = 0
+    while (i < safe_dim) {
+        rng = _dsko_lcg_next(rng)
+        float ud = (cast(rng, float) / 1073741823.5) - 1.0
+        d_pre.push(1.0 + 0.25 * ud)
+
+        rng = _dsko_lcg_next(rng)
+        float ua = (cast(rng, float) / 1073741823.5) - 1.0
+        alpha.push(alpha_init + 0.1 * ua)
+
+        int k = 0
+        while (k < stride) {
+            rng = _dsko_lcg_next(rng)
+            float u = (cast(rng, float) / 1073741823.5) - 1.0
+            float s = coeff_scale / (1.0 + 0.5 * cast(k, float))
+            coeffs.push(u * s)
+            k += 1
+        }
+        i += 1
+    }
+    new DskoLayer layer()
+    layer.dim = safe_dim
+    layer.degree = safe_deg
+    layer.d_pre = d_pre
+    layer.coeffs = coeffs
+    layer.alpha = alpha
+    return layer
+}
+
+// In-place normalized Fast Walsh-Hadamard Transform on a lane buffer:
+//   buf <- (1 / sqrt(n)) * H_n * buf
+fn _dsko_fwht_norm_inplace(ptr buf, int n) {
+    fwht_f64(buf, n)
+    float inv_s = _dsko_inv_sqrt_n(n)
+    int i = 0
+    while (i < n) {
+        float val = ptr_load_f64(buf, i * 8)
+        ptr_store_f64(buf, i * 8, val * inv_s)
+        i += 1
+    }
+}
+
+// Forward pass of a single DSKO-v2 layer saving intermediates into `cache`
+// so backward avoids recomputing `fwht_f64` and `tanh`.
+fn dsko_forward_cache(DskoLayer layer, list<float> x, DskoCache cache) -> list<float> {
+    int n = layer.dim
+    int deg = layer.degree
+    int stride = deg + 1
+    list<float> y = []
+    if (n <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return y
+    }
+    if (x.length() != n or layer.d_pre.length() != n or layer.alpha.length() != n) {
+        return y
+    }
+    if (layer.coeffs.length() != n * stride) {
+        return y
+    }
+
+    float rms_eps = 1e-8
+    float ss = 0.0
+    list<float> x_in = []
+    int i = 0
+    while (i < n) {
+        float xi = x[i]
+        x_in.push(xi)
+        ss = ss + xi * xi
+        i += 1
+    }
+    float rms = sqrt(ss / cast(n, float) + rms_eps)
+    float inv_rms = 1.0 / rms
+
+    list<float> x_norm = []
+    list<float> u_vec = []
+
+    region {
+        ptr buf = lane_alloc(0, n * 8)
+        i = 0
+        while (i < n) {
+            float xn = x_in[i] * inv_rms
+            x_norm.push(xn)
+            ptr_store_f64(buf, i * 8, layer.d_pre[i] * xn)
+            i += 1
+        }
+
+        // z = (1 / sqrt(N)) * H_N * (d_pre * x_norm)
+        _dsko_fwht_norm_inplace(buf, n)
+
+        // u = tanh(z), v_i = sum_{k=0}^K c_{i,k} T_k(u_i)
+        i = 0
+        while (i < n) {
+            float zi = ptr_load_f64(buf, i * 8)
+            float u = tanh(zi)
+            u_vec.push(u)
+            int base = i * stride
+            float t0 = 1.0
+            float t1 = u
+            float acc = layer.coeffs[base] * t0
+            if (deg >= 1) {
+                acc = acc + layer.coeffs[base + 1] * t1
+            }
+            int k = 2
+            while (k <= deg) {
+                float tk = 2.0 * u * t1 - t0
+                acc = acc + layer.coeffs[base + k] * tk
+                t0 = t1
+                t1 = tk
+                k += 1
+            }
+            ptr_store_f64(buf, i * 8, acc)
+            i += 1
+        }
+
+        // y = (1 / sqrt(N)) * H_N * v + alpha * x
+        _dsko_fwht_norm_inplace(buf, n)
+
+        i = 0
+        while (i < n) {
+            float mixed = ptr_load_f64(buf, i * 8)
+            y.push(mixed + layer.alpha[i] * x_in[i])
+            i += 1
+        }
+    }
+
+    cache.x_in = x_in
+    cache.x_norm = x_norm
+    cache.u = u_vec
+    cache.rms = rms
+    return y
+}
+
+// Forward pass of a single DSKO-v2 Zero-Matrix layer using Layer-0 SIMD `fwht_f64`.
+fn dsko_forward(DskoLayer layer, list<float> x) -> list<float> {
+    DskoCache tmp = dsko_cache_new()
+    return dsko_forward_cache(layer, x, tmp)
+}
+
+// Mean Squared Error loss: (1/N) * sum_i (pred[i] - target[i])^2
+@pure
+fn dsko_mse_loss(list<float> pred, list<float> target) -> float {
+    int n = pred.length()
+    if (n <= 0 or target.length() != n) {
+        return 0.0
+    }
+    float sum = 0.0
+    int i = 0
+    while (i < n) {
+        float d = pred[i] - target[i]
+        sum = sum + d * d
+        i += 1
+    }
+    return sum / cast(n, float)
+}
+
+// Exact analytical backward pass using cached `x_in`, `x_norm`, `u`, and `rms`.
+// Accumulates (`+=`) into `g_dpre`, `g_coeffs`, `g_alpha`; overwrites `dx`.
+fn dsko_backward_cached(
+    DskoLayer layer,
+    DskoCache cache,
+    list<float> dy,
+    list<float> g_dpre,
+    list<float> g_coeffs,
+    list<float> g_alpha,
+    list<float> dx
+) {
+    int n = layer.dim
+    int deg = layer.degree
+    int stride = deg + 1
+    int total_c = n * stride
+    if (n <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return
+    }
+    if (dy.length() != n or cache.x_in.length() != n or cache.x_norm.length() != n or cache.u.length() != n) {
+        return
+    }
+    if (g_dpre.length() < n or g_coeffs.length() < total_c or g_alpha.length() < n or dx.length() < n) {
+        return
+    }
+
+    region {
+        ptr buf = lane_alloc(0, n * 8)
+
+        // Since H_N^T = H_N: dv = (1 / sqrt(N)) * H_N * dy
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(buf, i * 8, dy[i])
+            i += 1
+        }
+        _dsko_fwht_norm_inplace(buf, n)
+
+        // Accumulate dL/dalpha and dL/dcoeffs; store dz in buf
+        i = 0
+        while (i < n) {
+            float dv = ptr_load_f64(buf, i * 8)
+            float u = cache.u[i]
+            g_alpha[i] = g_alpha[i] + dy[i] * cache.x_in[i]
+
+            int base = i * stride
+            float t0 = 1.0
+            float t1 = u
+            float U0 = 1.0
+            float U1 = 2.0 * u
+
+            g_coeffs[base] = g_coeffs[base] + dv * t0
+            float du = 0.0
+            if (deg >= 1) {
+                g_coeffs[base + 1] = g_coeffs[base + 1] + dv * t1
+                du = du + layer.coeffs[base + 1] * 1.0
+            }
+            int k = 2
+            while (k <= deg) {
+                float tk = 2.0 * u * t1 - t0
+                g_coeffs[base + k] = g_coeffs[base + k] + dv * tk
+                du = du + layer.coeffs[base + k] * cast(k, float) * U1
+                t0 = t1
+                t1 = tk
+                float Uk = 2.0 * u * U1 - U0
+                U0 = U1
+                U1 = Uk
+                k += 1
+            }
+
+            float dz = dv * du * (1.0 - u * u)
+            ptr_store_f64(buf, i * 8, dz)
+            i += 1
+        }
+
+        // Backprop through first Hadamard mix: gs = (1 / sqrt(N)) * H_N * dz
+        _dsko_fwht_norm_inplace(buf, n)
+
+        // Backprop through d_pre and RMSNorm Jacobian
+        float inv_rms = 1.0 / cache.rms
+        float dot = 0.0
+        i = 0
+        while (i < n) {
+            float gs = ptr_load_f64(buf, i * 8)
+            float xn = cache.x_norm[i]
+            g_dpre[i] = g_dpre[i] + gs * xn
+            float gxn = gs * layer.d_pre[i]
+            ptr_store_f64(buf, i * 8, gxn)
+            dot = dot + gxn * xn
+            i += 1
+        }
+        float coeff = dot / cast(n, float)
+        i = 0
+        while (i < n) {
+            float gxn = ptr_load_f64(buf, i * 8)
+            float gx_rms = (gxn - coeff * cache.x_norm[i]) * inv_rms
+            dx[i] = gx_rms + layer.alpha[i] * dy[i]
+            i += 1
+        }
+    }
+}
+
+// Convenience analytical backward wrapper that builds the cache from `x`.
+// Accumulates (`+=`) into `g_dpre`, `g_coeffs`, `g_alpha`; overwrites `dx`.
+fn dsko_backward_into(
+    DskoLayer layer,
+    list<float> x,
+    list<float> dy,
+    list<float> g_dpre,
+    list<float> g_coeffs,
+    list<float> g_alpha,
+    list<float> dx
+) {
+    DskoCache cache = dsko_cache_new()
+    list<float> ignored_y = dsko_forward_cache(layer, x, cache)
+    if (ignored_y.length() != layer.dim) {
+        return
+    }
+    dsko_backward_cached(layer, cache, dy, g_dpre, g_coeffs, g_alpha, dx)
+}
+
+// Perform one exact SGD training step on MSE loss for a single DSKO-v2 layer.
+fn dsko_train_step(DskoLayer layer, list<float> x, list<float> target, float lr) -> float {
+    int n = layer.dim
+    int deg = layer.degree
+    int stride = deg + 1
+    int total_c = n * stride
+    if (n <= 0 or deg < 0 or not _dsko_is_pow2(n) or x.length() != n or target.length() != n) {
+        return 0.0
+    }
+
+    DskoCache cache = dsko_cache_new()
+    list<float> pred = dsko_forward_cache(layer, x, cache)
+    float loss = dsko_mse_loss(pred, target)
+    float inv_n = 2.0 / cast(n, float)
+
+    list<float> dy = []
+    int i = 0
+    while (i < n) {
+        dy.push((pred[i] - target[i]) * inv_n)
+        i += 1
+    }
+    list<float> g_dpre = _dsko_zeros(n)
+    list<float> g_alpha = _dsko_zeros(n)
+    list<float> dx = _dsko_zeros(n)
+    list<float> g_coeffs = _dsko_zeros(total_c)
+
+    dsko_backward_cached(layer, cache, dy, g_dpre, g_coeffs, g_alpha, dx)
+
+    i = 0
+    while (i < n) {
+        layer.d_pre[i] = layer.d_pre[i] - lr * g_dpre[i]
+        layer.alpha[i] = layer.alpha[i] - lr * g_alpha[i]
+        i += 1
+    }
+    i = 0
+    while (i < total_c) {
+        layer.coeffs[i] = layer.coeffs[i] - lr * g_coeffs[i]
+        i += 1
+    }
+    return loss
+}
+
+// ============================================================================
+// Multi-layer DSKO-v2 Network (`DskoNet`) with Built-in Adam Optimizer
+// ============================================================================
+
+fn _dsko_adam_vec(
+    list<float> w,
+    list<float> g,
+    list<float> m,
+    list<float> v,
+    float lr,
+    float b1,
+    float b2,
+    float bc1,
+    float bc2,
+    float eps
+) {
+    int count = w.length()
+    int i = 0
+    while (i < count) {
+        float gi = g[i]
+        float mi = b1 * m[i] + (1.0 - b1) * gi
+        float vi = b2 * v[i] + (1.0 - b2) * gi * gi
+        m[i] = mi
+        v[i] = vi
+        float mh = mi / bc1
+        float vh = vi / bc2
+        w[i] = w[i] - lr * mh / (sqrt(vh) + eps)
+        i += 1
+    }
+}
+
+fn dsko_net_new(int dim, int num_layers, int degree, int seed) -> DskoNet {
+    int total_c = dim * (degree + 1)
+    list<DskoLayer> layers = []
+    list<list<float>> m_dpre = []
+    list<list<float>> v_dpre = []
+    list<list<float>> m_coeffs = []
+    list<list<float>> v_coeffs = []
+    list<list<float>> m_alpha = []
+    list<list<float>> v_alpha = []
+
+    int l = 0
+    while (l < num_layers) {
+        DskoLayer layer = dsko_layer_new(dim, degree, 0.5, 0.15, seed + l * 997 + 13)
+        layers.push(layer)
+        m_dpre.push(_dsko_zeros(dim))
+        v_dpre.push(_dsko_zeros(dim))
+        m_coeffs.push(_dsko_zeros(total_c))
+        v_coeffs.push(_dsko_zeros(total_c))
+        m_alpha.push(_dsko_zeros(dim))
+        v_alpha.push(_dsko_zeros(dim))
+        l += 1
+    }
+
+    new DskoNet net()
+    net.dim = dim
+    net.num_layers = num_layers
+    net.degree = degree
+    net.adam_t = 0
+    net.layers = layers
+    net.m_dpre = m_dpre
+    net.v_dpre = v_dpre
+    net.m_coeffs = m_coeffs
+    net.v_coeffs = v_coeffs
+    net.m_alpha = m_alpha
+    net.v_alpha = v_alpha
+    return net
+}
+
+fn dsko_net_forward(DskoNet net, list<float> x) -> list<float> {
+    list<float> h = x
+    int l = 0
+    while (l < net.num_layers) {
+        h = dsko_forward(net.layers[l], h)
+        l += 1
+    }
+    return h
+}
+
+// Run one exact forward+backward+Adam step on MSE loss for the entire DskoNet.
+// Returns pre-update MSE loss.
+fn dsko_net_train_step_adam(DskoNet net, list<float> x, list<float> target, float lr) -> float {
+    int n = net.dim
+    int nl = net.num_layers
+    int deg = net.degree
+    int total_c = n * (deg + 1)
+    if (n <= 0 or nl <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return 0.0
+    }
+    if (x.length() != n or target.length() != n) {
+        return 0.0
+    }
+
+    // Forward pass saving per-layer caches
+    list<DskoCache> caches = []
+    list<float> h = x
+    int l = 0
+    while (l < nl) {
+        DskoCache c = dsko_cache_new()
+        h = dsko_forward_cache(net.layers[l], h, c)
+        caches.push(c)
+        l += 1
+    }
+
+    float loss = dsko_mse_loss(h, target)
+    float inv_n = 2.0 / cast(n, float)
+    list<float> grad = []
+    int i = 0
+    while (i < n) {
+        grad.push((h[i] - target[i]) * inv_n)
+        i += 1
+    }
+
+    // Update Adam timestep and bias-correction factors
+    net.adam_t = net.adam_t + 1
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    float b1t = 1.0
+    float b2t = 1.0
+    int ti = 0
+    while (ti < net.adam_t) {
+        b1t = b1t * b1
+        b2t = b2t * b2
+        ti += 1
+    }
+    float bc1 = 1.0 - b1t
+    float bc2 = 1.0 - b2t
+
+    // Backward pass + per-layer Adam update
+    l = nl - 1
+    while (l >= 0) {
+        list<float> g_dpre = _dsko_zeros(n)
+        list<float> g_coeffs = _dsko_zeros(total_c)
+        list<float> g_alpha = _dsko_zeros(n)
+        list<float> dx = _dsko_zeros(n)
+        dsko_backward_cached(net.layers[l], caches[l], grad, g_dpre, g_coeffs, g_alpha, dx)
+        grad = dx
+
+        DskoLayer lay = net.layers[l]
+        _dsko_adam_vec(lay.d_pre, g_dpre, net.m_dpre[l], net.v_dpre[l], lr, b1, b2, bc1, bc2, eps)
+        _dsko_adam_vec(lay.coeffs, g_coeffs, net.m_coeffs[l], net.v_coeffs[l], lr, b1, b2, bc1, bc2, eps)
+        _dsko_adam_vec(lay.alpha, g_alpha, net.m_alpha[l], net.v_alpha[l], lr, b1, b2, bc1, bc2, eps)
+        l -= 1
+    }
+
+    return loss
+}
+
+// ============================================================================
+// Cosine LR Schedule, AdamW + Global Gradient Clipping, and Serialization
+// ============================================================================
+
+@pure
+fn dsko_cosine_lr(float base_lr, float min_lr, int step, int total_steps) -> float {
+    if (total_steps <= 0 or step <= 0) {
+        return base_lr
+    }
+    if (step >= total_steps) {
+        return min_lr
+    }
+    float progress = cast(step, float) / cast(total_steps, float)
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + cos(pi() * progress))
+}
+
+@pure
+fn _dsko_sigmoid(float x) -> float {
+    if (x >= 0.0) {
+        float ez = exp(0.0 - x)
+        return 1.0 / (1.0 + ez)
+    }
+    float ez2 = exp(x)
+    return ez2 / (1.0 + ez2)
+}
+
+@pure
+fn _dsko_vec_sum_sq(list<float> g) -> float {
+    float acc = 0.0
+    int n = g.length()
+    int i = 0
+    while (i < n) {
+        float gi = g[i]
+        acc = acc + gi * gi
+        i += 1
+    }
+    return acc
+}
+
+fn _dsko_vec_scale(list<float> g, float scale) {
+    int n = g.length()
+    int i = 0
+    while (i < n) {
+        g[i] = g[i] * scale
+        i += 1
+    }
+}
+
+fn _dsko_adamw_vec(
+    list<float> w,
+    list<float> g,
+    list<float> m,
+    list<float> v,
+    float lr,
+    float wd,
+    float b1,
+    float b2,
+    float bc1,
+    float bc2,
+    float eps
+) {
+    int count = w.length()
+    float decay = 1.0 - lr * wd
+    float omb1 = 1.0 - b1
+    float omb2 = 1.0 - b2
+    int i = 0
+    while (i < count) {
+        float gi = g[i]
+        float mi = b1 * m[i] + omb1 * gi
+        float vi = b2 * v[i] + omb2 * gi * gi
+        m[i] = mi
+        v[i] = vi
+        float mh = mi / bc1
+        float vh = vi / bc2
+        w[i] = w[i] * decay - lr * mh / (sqrt(vh) + eps)
+        i += 1
+    }
+}
+
+// Run one exact forward+backward+AdamW step on MSE loss with decoupled weight decay
+// and global L2 gradient norm clipping. Returns pre-update MSE loss.
+fn dsko_net_train_step_adamw(
+    DskoNet net,
+    list<float> x,
+    list<float> target,
+    float lr,
+    float weight_decay,
+    float max_grad_norm
+) -> float {
+    int n = net.dim
+    int nl = net.num_layers
+    int deg = net.degree
+    int total_c = n * (deg + 1)
+    if (n <= 0 or nl <= 0 or deg < 0 or not _dsko_is_pow2(n)) {
+        return 0.0
+    }
+    if (x.length() != n or target.length() != n) {
+        return 0.0
+    }
+
+    list<DskoCache> caches = []
+    list<float> h = x
+    int l = 0
+    while (l < nl) {
+        DskoCache c = dsko_cache_new()
+        h = dsko_forward_cache(net.layers[l], h, c)
+        caches.push(c)
+        l += 1
+    }
+
+    float loss = dsko_mse_loss(h, target)
+    float inv_n = 2.0 / cast(n, float)
+    list<float> grad = []
+    int i = 0
+    while (i < n) {
+        grad.push((h[i] - target[i]) * inv_n)
+        i += 1
+    }
+
+    list<list<float>> g_dpre_all = []
+    list<list<float>> g_coeffs_all = []
+    list<list<float>> g_alpha_all = []
+    l = 0
+    while (l < nl) {
+        g_dpre_all.push(_dsko_zeros(n))
+        g_coeffs_all.push(_dsko_zeros(total_c))
+        g_alpha_all.push(_dsko_zeros(n))
+        l += 1
+    }
+
+    float g_sq = 0.0
+    l = nl - 1
+    while (l >= 0) {
+        list<float> dx = _dsko_zeros(n)
+        dsko_backward_cached(
+            net.layers[l],
+            caches[l],
+            grad,
+            g_dpre_all[l],
+            g_coeffs_all[l],
+            g_alpha_all[l],
+            dx
+        )
+        grad = dx
+        g_sq = g_sq + _dsko_vec_sum_sq(g_dpre_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_coeffs_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_alpha_all[l])
+        l -= 1
+    }
+
+    if (max_grad_norm > 0.0) {
+        float gnorm = sqrt(g_sq)
+        if (gnorm > max_grad_norm and gnorm > 0.0) {
+            float scale = max_grad_norm / gnorm
+            l = 0
+            while (l < nl) {
+                _dsko_vec_scale(g_dpre_all[l], scale)
+                _dsko_vec_scale(g_coeffs_all[l], scale)
+                _dsko_vec_scale(g_alpha_all[l], scale)
+                l += 1
+            }
+        }
+    }
+
+    net.adam_t = net.adam_t + 1
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    float b1t = pow_int(b1, net.adam_t)
+    float b2t = pow_int(b2, net.adam_t)
+    float bc1 = 1.0 - b1t
+    float bc2 = 1.0 - b2t
+
+    l = 0
+    while (l < nl) {
+        DskoLayer lay = net.layers[l]
+        _dsko_adamw_vec(lay.d_pre, g_dpre_all[l], net.m_dpre[l], net.v_dpre[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.coeffs, g_coeffs_all[l], net.m_coeffs[l], net.v_coeffs[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.alpha, g_alpha_all[l], net.m_alpha[l], net.v_alpha[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        l += 1
+    }
+    return loss
+}
+
+fn _dsko_append_vec(ptr sb, str key, list<float> xs) {
+    sb_append(sb, key)
+    int n = xs.length()
+    int i = 0
+    while (i < n) {
+        sb_append_byte(sb, 32)
+        sb_append(sb, cast(xs[i], str))
+        i += 1
+    }
+    sb_append_byte(sb, 10)
+}
+
+fn _dsko_parse_vec_line(str line) -> (list<float>, error) {
+    list<float> out = []
+    list<str> parts = line.split(" ")
+    int n = parts.length()
+    if (n < 2) {
+        return (out, error("dsko_load: malformed vector line"))
+    }
+    int i = 1
+    while (i < n) {
+        str tok = parts[i]
+        if (tok.length() == 0) {
+            i += 1
+            skip
+        }
+        float val = 0.0
+        error pe = none
+        val, pe = parse_float(tok)
+        if (pe != none) {
+            return (out, pe)
+        }
+        out.push(val)
+        i += 1
+    }
+    return (out, none)
+}
+
+fn _dsko_parse_int_kv(str line, str key) -> (int, error) {
+    list<str> parts = line.split(" ")
+    if (parts.length() < 2 or parts[0] != key) {
+        return (0, error("dsko_load: expected key " + key))
+    }
+    return parse_int(parts[1])
+}
+
+// Save a DskoNet checkpoint to disk in human-verifiable text format.
+fn dsko_net_save(DskoNet net, str file_path) -> error {
+    ptr sb = sb_new(4096)
+    sb_append(sb, "DSKO_NET_V1\n")
+    sb_append(sb, "dim " + cast(net.dim, str) + "\n")
+    sb_append(sb, "num_layers " + cast(net.num_layers, str) + "\n")
+    sb_append(sb, "degree " + cast(net.degree, str) + "\n")
+    sb_append(sb, "adam_t " + cast(net.adam_t, str) + "\n")
+    int l = 0
+    while (l < net.num_layers) {
+        DskoLayer lay = net.layers[l]
+        sb_append(sb, "layer " + cast(l, str) + "\n")
+        _dsko_append_vec(sb, "d_pre", lay.d_pre)
+        _dsko_append_vec(sb, "coeffs", lay.coeffs)
+        _dsko_append_vec(sb, "alpha", lay.alpha)
+        l += 1
+    }
+    str payload = sb_to_str(sb)
+    return write(file_path, payload)
+}
+
+// Load a DskoNet checkpoint from disk into a fresh DskoNet instance.
+fn dsko_net_load(str file_path) -> (DskoNet, error) {
+    DskoNet empty = dsko_net_new(0, 0, 0, 0)
+    str content = ""
+    error err = none
+    content, err = read(file_path)
+    if (err != none) {
+        return (empty, err)
+    }
+    list<str> lines = content.split("\n")
+    if (lines.length() < 5 or lines[0] != "DSKO_NET_V1") {
+        return (empty, error("dsko_net_load: invalid header"))
+    }
+    int dim = 0
+    int nl = 0
+    int deg = 0
+    int adam_t = 0
+    dim, err = _dsko_parse_int_kv(lines[1], "dim")
+    if (err != none) { return (empty, err) }
+    nl, err = _dsko_parse_int_kv(lines[2], "num_layers")
+    if (err != none) { return (empty, err) }
+    deg, err = _dsko_parse_int_kv(lines[3], "degree")
+    if (err != none) { return (empty, err) }
+    adam_t, err = _dsko_parse_int_kv(lines[4], "adam_t")
+    if (err != none) { return (empty, err) }
+
+    DskoNet net = dsko_net_new(dim, nl, deg, 1)
+    net.adam_t = adam_t
+    int idx = 5
+    int l = 0
+    while (l < nl) {
+        if (idx + 3 >= lines.length()) {
+            return (empty, error("dsko_net_load: truncated layer data"))
+        }
+        list<float> dp = []
+        list<float> cf = []
+        list<float> al = []
+        dp, err = _dsko_parse_vec_line(lines[idx + 1])
+        if (err != none) { return (empty, err) }
+        cf, err = _dsko_parse_vec_line(lines[idx + 2])
+        if (err != none) { return (empty, err) }
+        al, err = _dsko_parse_vec_line(lines[idx + 3])
+        if (err != none) { return (empty, err) }
+        net.layers[l].d_pre = dp
+        net.layers[l].coeffs = cf
+        net.layers[l].alpha = al
+        idx += 4
+        l += 1
+    }
+    return (net, none)
+}
+
+// ============================================================================
+// Pure-SN Zero-Matrix Sequence Language Model (`DskoLM`)
+//
+// ZERO N x N weight matrices and ZERO T x T attention matrices!
+// Components:
+//   1. Learned token embedding table E (vocab x dim, weight-tied with output!)
+//   2. Multi-scale causal exponential diagonal SSM:
+//        s_t = lambda * s_{t-1} + (1 - lambda) * e_t
+//        h0_t = e_t + ssm_gate * s_t
+//      (O(dim) per token, O(dim) decode state)
+//   3. L-layer DSKO-v2 channel mixer (`DskoNet` using AVX-512/AVX2 `fwht_f64`)
+//   4. Weight-tied output head: o_v = <y_t, E_v> + out_bias[v]
+//
+// Note on concurrency: For DskoLM (dim ~ 32-128, sequential causal BPTT),
+// single-threaded `-O 2` + Layer-0 SIMD `fwht_f64` inside `region` avoids
+// thread-sync overhead that dominates at this scale.
+// ============================================================================
+
+blueprint DskoLM {
+    int vocab
+    int dim
+    int num_layers
+    int degree
+    int adam_t
+    list<float> emb
+    list<float> out_bias
+    list<float> ssm_logit
+    list<float> ssm_gate
+    DskoNet backbone
+    list<float> m_emb
+    list<float> v_emb
+    list<float> m_bias
+    list<float> v_bias
+    list<float> m_ssm_logit
+    list<float> v_ssm_logit
+    list<float> m_ssm_gate
+    list<float> v_ssm_gate
+}
+
+fn dsko_lm_new(int vocab, int dim, int num_layers, int degree, int seed) -> DskoLM {
+    int safe_v = vocab
+    int safe_d = dim
+    int safe_l = num_layers
+    int safe_k = degree
+    if (safe_v < 2) { safe_v = 2 }
+    if (safe_d <= 0 or not _dsko_is_pow2(safe_d)) { safe_d = 0 }
+    if (safe_l < 1) { safe_l = 1 }
+    if (safe_k < 0) { safe_k = 0 }
+
+    int emb_size = safe_v * safe_d
+    list<float> emb = []
+    float emb_scale = 0.25
+    int rng = (seed * 1664525 + 1013904223 + safe_v * 53 + safe_d * 29) & 0x7FFFFFFF
+    int i = 0
+    while (i < emb_size) {
+        rng = _dsko_lcg_next(rng)
+        float u = (cast(rng, float) / 1073741823.5) - 1.0
+        emb.push(u * emb_scale)
+        i += 1
+    }
+
+    list<float> out_bias = _dsko_zeros(safe_v)
+    list<float> ssm_logit = []
+    list<float> ssm_gate = []
+    i = 0
+    while (i < safe_d) {
+        // Multi-scale decay rates lambda in ~[0.18, 0.96] across channels
+        int band = i % 8
+        float logit = -1.5 + 0.68 * cast(band, float)
+        ssm_logit.push(logit)
+        rng = _dsko_lcg_next(rng)
+        float ug = (cast(rng, float) / 1073741823.5) - 1.0
+        ssm_gate.push(0.5 + 0.1 * ug)
+        i += 1
+    }
+
+    DskoNet bb = dsko_net_new(safe_d, safe_l, safe_k, seed + 4099)
+
+    new DskoLM lm()
+    lm.vocab = safe_v
+    lm.dim = safe_d
+    lm.num_layers = safe_l
+    lm.degree = safe_k
+    lm.adam_t = 0
+    lm.emb = emb
+    lm.out_bias = out_bias
+    lm.ssm_logit = ssm_logit
+    lm.ssm_gate = ssm_gate
+    lm.backbone = bb
+    lm.m_emb = _dsko_zeros(emb_size)
+    lm.v_emb = _dsko_zeros(emb_size)
+    lm.m_bias = _dsko_zeros(safe_v)
+    lm.v_bias = _dsko_zeros(safe_v)
+    lm.m_ssm_logit = _dsko_zeros(safe_d)
+    lm.v_ssm_logit = _dsko_zeros(safe_d)
+    lm.m_ssm_gate = _dsko_zeros(safe_d)
+    lm.v_ssm_gate = _dsko_zeros(safe_d)
+    return lm
+}
+
+@pure
+fn dsko_lm_param_count(DskoLM lm) -> int {
+    int emb_p = lm.vocab * lm.dim
+    int bias_p = lm.vocab
+    int ssm_p = lm.dim * 2
+    int bb_p = lm.num_layers * lm.dim * (lm.degree + 3)
+    return emb_p + bias_p + ssm_p + bb_p
+}
+
+// Single O(1)-state causal decode step: updates `state` in place and returns logits (len = vocab).
+fn dsko_lm_step_logits(DskoLM lm, int tok, list<float> state) -> list<float> {
+    int v_sz = lm.vocab
+    int d = lm.dim
+    int nl = lm.num_layers
+    int safe_tok = tok
+    if (safe_tok < 0 or safe_tok >= v_sz) { safe_tok = 0 }
+
+    int e_base = safe_tok * d
+    list<float> h = []
+    int i = 0
+    while (i < d) {
+        float lam = _dsko_sigmoid(lm.ssm_logit[i])
+        float ei = lm.emb[e_base + i]
+        float si = lam * state[i] + (1.0 - lam) * ei
+        state[i] = si
+        h.push(ei + lm.ssm_gate[i] * si)
+        i += 1
+    }
+
+    int l = 0
+    while (l < nl) {
+        h = dsko_forward(lm.backbone.layers[l], h)
+        l += 1
+    }
+
+    list<float> logits = []
+    int v = 0
+    while (v < v_sz) {
+        int base = v * d
+        float acc = lm.out_bias[v]
+        i = 0
+        while (i < d) {
+            acc = acc + h[i] * lm.emb[base + i]
+            i += 1
+        }
+        logits.push(acc)
+        v += 1
+    }
+    return logits
+}
+
+// Evaluate mean cross-entropy loss and top-1 accuracy on `tokens` -> `targets` without updating weights.
+// Returns [mean_loss, top1_accuracy].
+fn dsko_lm_eval(DskoLM lm, list<int> tokens, list<int> targets) -> list<float> {
+    int t_len = tokens.length()
+    int v_sz = lm.vocab
+    int d = lm.dim
+    list<float> out = _dsko_zeros(2)
+    if (t_len <= 0 or targets.length() != t_len or d <= 0) {
+        return out
+    }
+
+    list<float> state = _dsko_zeros(d)
+    float total_loss = 0.0
+    int correct = 0
+    int t = 0
+    while (t < t_len) {
+        list<float> logits = dsko_lm_step_logits(lm, tokens[t], state)
+        int target = targets[t]
+        float max_l = logits[0]
+        int best_v = 0
+        int v = 1
+        while (v < v_sz) {
+            float lv = logits[v]
+            if (lv > max_l) {
+                max_l = lv
+                best_v = v
+            }
+            v += 1
+        }
+        if (best_v == target) {
+            correct += 1
+        }
+        float sum_e = 0.0
+        v = 0
+        while (v < v_sz) {
+            sum_e = sum_e + exp(logits[v] - max_l)
+            v += 1
+        }
+        float log_p = (logits[target] - max_l) - ln(sum_e)
+        total_loss = total_loss - log_p
+        t += 1
+    }
+    out[0] = total_loss / cast(t_len, float)
+    out[1] = cast(correct, float) / cast(t_len, float)
+    return out
+}
+
+// One exact BPTT + global gradient clipping + decoupled AdamW step on cross-entropy loss.
+// Returns pre-update [mean_loss, top1_accuracy].
+fn dsko_lm_train_step_adamw(
+    DskoLM lm,
+    list<int> tokens,
+    list<int> targets,
+    float lr,
+    float weight_decay,
+    float max_grad_norm
+) -> list<float> {
+    int t_len = tokens.length()
+    int v_sz = lm.vocab
+    int d = lm.dim
+    int nl = lm.num_layers
+    int deg = lm.degree
+    int total_c = d * (deg + 1)
+    int emb_size = v_sz * d
+    list<float> metrics = _dsko_zeros(2)
+    if (t_len <= 0 or targets.length() != t_len or d <= 0 or not _dsko_is_pow2(d)) {
+        return metrics
+    }
+
+    // Precompute decay rates lambda_i = sigmoid(ssm_logit[i])
+    list<float> lams = []
+    int i = 0
+    while (i < d) {
+        lams.push(_dsko_sigmoid(lm.ssm_logit[i]))
+        i += 1
+    }
+
+    // Gradient accumulators
+    list<float> g_emb = _dsko_zeros(emb_size)
+    list<float> g_bias = _dsko_zeros(v_sz)
+    list<float> g_ssm_logit = _dsko_zeros(d)
+    list<float> g_ssm_gate = _dsko_zeros(d)
+    list<list<float>> g_dpre_all = []
+    list<list<float>> g_coeffs_all = []
+    list<list<float>> g_alpha_all = []
+    int l = 0
+    while (l < nl) {
+        g_dpre_all.push(_dsko_zeros(d))
+        g_coeffs_all.push(_dsko_zeros(total_c))
+        g_alpha_all.push(_dsko_zeros(d))
+        l += 1
+    }
+
+    // Forward pass saving causal states, inputs, and per-layer DSKO caches
+    list<list<float>> e_hist = []
+    list<list<float>> s_hist = []
+    list<list<float>> y_hist = []
+    list<list<DskoCache>> all_caches = []
+    list<float> state = _dsko_zeros(d)
+
+    int t = 0
+    while (t < t_len) {
+        int tok = tokens[t]
+        int e_base = tok * d
+        list<float> e_t = []
+        list<float> s_t = []
+        list<float> h = []
+        i = 0
+        while (i < d) {
+            float ei = lm.emb[e_base + i]
+            float lam = lams[i]
+            float si = lam * state[i] + (1.0 - lam) * ei
+            state[i] = si
+            e_t.push(ei)
+            s_t.push(si)
+            h.push(ei + lm.ssm_gate[i] * si)
+            i += 1
+        }
+        e_hist.push(e_t)
+        s_hist.push(s_t)
+
+        list<DskoCache> t_caches = []
+        l = 0
+        while (l < nl) {
+            DskoCache c = dsko_cache_new()
+            h = dsko_forward_cache(lm.backbone.layers[l], h, c)
+            t_caches.push(c)
+            l += 1
+        }
+        all_caches.push(t_caches)
+        y_hist.push(h)
+        t += 1
+    }
+
+    // Loss + Output Head + DSKO backward + Causal SSM BPTT (reverse time)
+    float total_loss = 0.0
+    int correct = 0
+    float inv_t = 1.0 / cast(t_len, float)
+    list<float> ds_next = _dsko_zeros(d)
+
+    t = t_len - 1
+    while (t >= 0) {
+        list<float> yt = y_hist[t]
+        int target = targets[t]
+        list<float> logits = []
+        float max_l = -1e30
+        int best_v = 0
+        int v = 0
+        while (v < v_sz) {
+            int base = v * d
+            float acc = lm.out_bias[v]
+            i = 0
+            while (i < d) {
+                acc = acc + yt[i] * lm.emb[base + i]
+                i += 1
+            }
+            logits.push(acc)
+            if (acc > max_l) {
+                max_l = acc
+                best_v = v
+            }
+            v += 1
+        }
+        if (best_v == target) {
+            correct += 1
+        }
+
+        list<float> probs = []
+        float sum_e = 0.0
+        v = 0
+        while (v < v_sz) {
+            float ev = exp(logits[v] - max_l)
+            probs.push(ev)
+            sum_e = sum_e + ev
+            v += 1
+        }
+        float inv_sum = 1.0 / sum_e
+        float p_tgt = probs[target] * inv_sum
+        total_loss = total_loss - ln(p_tgt + 1e-12)
+
+        // Backprop through tied output projection
+        list<float> dy = _dsko_zeros(d)
+        v = 0
+        while (v < v_sz) {
+            float pv = probs[v] * inv_sum
+            float dov = pv
+            if (v == target) {
+                dov = dov - 1.0
+            }
+            dov = dov * inv_t
+            g_bias[v] = g_bias[v] + dov
+            int base = v * d
+            i = 0
+            while (i < d) {
+                g_emb[base + i] = g_emb[base + i] + dov * yt[i]
+                dy[i] = dy[i] + dov * lm.emb[base + i]
+                i += 1
+            }
+            v += 1
+        }
+
+        // Backprop through DSKO-v2 channel-mixing layers
+        list<float> grad = dy
+        list<DskoCache> t_caches = all_caches[t]
+        l = nl - 1
+        while (l >= 0) {
+            list<float> dx = _dsko_zeros(d)
+            dsko_backward_cached(
+                lm.backbone.layers[l],
+                t_caches[l],
+                grad,
+                g_dpre_all[l],
+                g_coeffs_all[l],
+                g_alpha_all[l],
+                dx
+            )
+            grad = dx
+            l -= 1
+        }
+
+        // Backprop through causal diagonal SSM
+        int tok = tokens[t]
+        int e_base = tok * d
+        list<float> e_t = e_hist[t]
+        list<float> s_t = s_hist[t]
+        i = 0
+        while (i < d) {
+            float dh0 = grad[i]
+            float lam = lams[i]
+            float s_prev = 0.0
+            if (t > 0) {
+                s_prev = s_hist[t - 1][i]
+            }
+            float ds_tot = ds_next[i] + dh0 * lm.ssm_gate[i]
+            g_ssm_gate[i] = g_ssm_gate[i] + dh0 * s_t[i]
+            float d_lam = ds_tot * (s_prev - e_t[i])
+            g_ssm_logit[i] = g_ssm_logit[i] + d_lam * lam * (1.0 - lam)
+            float de_t = dh0 + ds_tot * (1.0 - lam)
+            g_emb[e_base + i] = g_emb[e_base + i] + de_t
+            ds_next[i] = ds_tot * lam
+            i += 1
+        }
+        t -= 1
+    }
+
+    // Global L2 gradient norm clipping
+    if (max_grad_norm > 0.0) {
+        float g_sq = _dsko_vec_sum_sq(g_emb)
+        g_sq = g_sq + _dsko_vec_sum_sq(g_bias)
+        g_sq = g_sq + _dsko_vec_sum_sq(g_ssm_logit)
+        g_sq = g_sq + _dsko_vec_sum_sq(g_ssm_gate)
+        l = 0
+        while (l < nl) {
+            g_sq = g_sq + _dsko_vec_sum_sq(g_dpre_all[l])
+            g_sq = g_sq + _dsko_vec_sum_sq(g_coeffs_all[l])
+            g_sq = g_sq + _dsko_vec_sum_sq(g_alpha_all[l])
+            l += 1
+        }
+        float gnorm = sqrt(g_sq)
+        if (gnorm > max_grad_norm and gnorm > 0.0) {
+            float scale = max_grad_norm / gnorm
+            _dsko_vec_scale(g_emb, scale)
+            _dsko_vec_scale(g_bias, scale)
+            _dsko_vec_scale(g_ssm_logit, scale)
+            _dsko_vec_scale(g_ssm_gate, scale)
+            l = 0
+            while (l < nl) {
+                _dsko_vec_scale(g_dpre_all[l], scale)
+                _dsko_vec_scale(g_coeffs_all[l], scale)
+                _dsko_vec_scale(g_alpha_all[l], scale)
+                l += 1
+            }
+        }
+    }
+
+    // Decoupled AdamW update (0 weight decay on bias and ssm_logit)
+    lm.adam_t = lm.adam_t + 1
+    lm.backbone.adam_t = lm.adam_t
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    float bc1 = 1.0 - pow_int(b1, lm.adam_t)
+    float bc2 = 1.0 - pow_int(b2, lm.adam_t)
+
+    _dsko_adamw_vec(lm.emb, g_emb, lm.m_emb, lm.v_emb, lr, weight_decay, b1, b2, bc1, bc2, eps)
+    _dsko_adamw_vec(lm.out_bias, g_bias, lm.m_bias, lm.v_bias, lr, 0.0, b1, b2, bc1, bc2, eps)
+    _dsko_adamw_vec(lm.ssm_logit, g_ssm_logit, lm.m_ssm_logit, lm.v_ssm_logit, lr, 0.0, b1, b2, bc1, bc2, eps)
+    _dsko_adamw_vec(lm.ssm_gate, g_ssm_gate, lm.m_ssm_gate, lm.v_ssm_gate, lr, weight_decay, b1, b2, bc1, bc2, eps)
+
+    l = 0
+    while (l < nl) {
+        DskoLayer lay = lm.backbone.layers[l]
+        _dsko_adamw_vec(lay.d_pre, g_dpre_all[l], lm.backbone.m_dpre[l], lm.backbone.v_dpre[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.coeffs, g_coeffs_all[l], lm.backbone.m_coeffs[l], lm.backbone.v_coeffs[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.alpha, g_alpha_all[l], lm.backbone.m_alpha[l], lm.backbone.v_alpha[l], lr, weight_decay, b1, b2, bc1, bc2, eps)
+        l += 1
+    }
+
+    metrics[0] = total_loss / cast(t_len, float)
+    metrics[1] = cast(correct, float) / cast(t_len, float)
+    return metrics
+}
+
+// Autoregressive generation returning `max_new_tokens` newly generated token IDs.
+fn dsko_lm_generate(
+    DskoLM lm,
+    list<int> prompt_tokens,
+    int max_new_tokens,
+    float temperature,
+    int seed
+) -> list<int> {
+    list<int> generated = []
+    if (max_new_tokens <= 0 or lm.vocab <= 0 or lm.dim <= 0) {
+        return generated
+    }
+    list<float> state = _dsko_zeros(lm.dim)
+    list<float> logits = _dsko_zeros(lm.vocab)
+    int p_len = prompt_tokens.length()
+    int i = 0
+    while (i < p_len) {
+        logits = dsko_lm_step_logits(lm, prompt_tokens[i], state)
+        i += 1
+    }
+
+    int rng = (seed * 1664525 + 1013904223) & 0x7FFFFFFF
+    int step = 0
+    while (step < max_new_tokens) {
+        int next_tok = 0
+        if (temperature <= 1e-6) {
+            float best_l = logits[0]
+            int v = 1
+            while (v < lm.vocab) {
+                if (logits[v] > best_l) {
+                    best_l = logits[v]
+                    next_tok = v
+                }
+                v += 1
+            }
+        } else {
+            float max_l = logits[0]
+            int v = 1
+            while (v < lm.vocab) {
+                if (logits[v] > max_l) { max_l = logits[v] }
+                v += 1
+            }
+            list<float> probs = []
+            float sum_e = 0.0
+            v = 0
+            while (v < lm.vocab) {
+                float ev = exp((logits[v] - max_l) / temperature)
+                probs.push(ev)
+                sum_e = sum_e + ev
+                v += 1
+            }
+            rng = _dsko_lcg_next(rng)
+            float u = (cast(rng, float) / 2147483647.0) * sum_e
+            float cdf = 0.0
+            next_tok = lm.vocab - 1
+            v = 0
+            while (v < lm.vocab) {
+                cdf = cdf + probs[v]
+                if (u <= cdf) {
+                    next_tok = v
+                    stop
+                }
+                v += 1
+            }
+        }
+        generated.push(next_tok)
+        logits = dsko_lm_step_logits(lm, next_tok, state)
+        step += 1
+    }
+    return generated
+}
+
+// Save a DskoLM checkpoint to disk in human-verifiable text format.
+fn dsko_lm_save(DskoLM lm, str file_path) -> error {
+    ptr sb = sb_new(16384)
+    sb_append(sb, "DSKO_LM_V1\n")
+    sb_append(sb, "vocab " + cast(lm.vocab, str) + "\n")
+    sb_append(sb, "dim " + cast(lm.dim, str) + "\n")
+    sb_append(sb, "num_layers " + cast(lm.num_layers, str) + "\n")
+    sb_append(sb, "degree " + cast(lm.degree, str) + "\n")
+    sb_append(sb, "adam_t " + cast(lm.adam_t, str) + "\n")
+    _dsko_append_vec(sb, "ssm_logit", lm.ssm_logit)
+    _dsko_append_vec(sb, "ssm_gate", lm.ssm_gate)
+    _dsko_append_vec(sb, "emb", lm.emb)
+    _dsko_append_vec(sb, "out_bias", lm.out_bias)
+    int l = 0
+    while (l < lm.num_layers) {
+        DskoLayer lay = lm.backbone.layers[l]
+        sb_append(sb, "layer " + cast(l, str) + "\n")
+        _dsko_append_vec(sb, "d_pre", lay.d_pre)
+        _dsko_append_vec(sb, "coeffs", lay.coeffs)
+        _dsko_append_vec(sb, "alpha", lay.alpha)
+        l += 1
+    }
+    str payload = sb_to_str(sb)
+    return write(file_path, payload)
+}
+
+// Load a DskoLM checkpoint from disk into a fresh DskoLM instance.
+fn dsko_lm_load(str file_path) -> (DskoLM, error) {
+    DskoLM empty = dsko_lm_new(2, 0, 1, 0, 0)
+    str content = ""
+    error err = none
+    content, err = read(file_path)
+    if (err != none) {
+        return (empty, err)
+    }
+    list<str> lines = content.split("\n")
+    if (lines.length() < 10 or lines[0] != "DSKO_LM_V1") {
+        return (empty, error("dsko_lm_load: invalid header"))
+    }
+    int vocab = 0
+    int dim = 0
+    int nl = 0
+    int deg = 0
+    int adam_t = 0
+    vocab, err = _dsko_parse_int_kv(lines[1], "vocab")
+    if (err != none) { return (empty, err) }
+    dim, err = _dsko_parse_int_kv(lines[2], "dim")
+    if (err != none) { return (empty, err) }
+    nl, err = _dsko_parse_int_kv(lines[3], "num_layers")
+    if (err != none) { return (empty, err) }
+    deg, err = _dsko_parse_int_kv(lines[4], "degree")
+    if (err != none) { return (empty, err) }
+    adam_t, err = _dsko_parse_int_kv(lines[5], "adam_t")
+    if (err != none) { return (empty, err) }
+
+    list<float> ssm_logit = []
+    list<float> ssm_gate = []
+    list<float> emb = []
+    list<float> out_bias = []
+    ssm_logit, err = _dsko_parse_vec_line(lines[6])
+    if (err != none) { return (empty, err) }
+    ssm_gate, err = _dsko_parse_vec_line(lines[7])
+    if (err != none) { return (empty, err) }
+    emb, err = _dsko_parse_vec_line(lines[8])
+    if (err != none) { return (empty, err) }
+    out_bias, err = _dsko_parse_vec_line(lines[9])
+    if (err != none) { return (empty, err) }
+
+    DskoLM lm = dsko_lm_new(vocab, dim, nl, deg, 1)
+    lm.adam_t = adam_t
+    lm.backbone.adam_t = adam_t
+    lm.ssm_logit = ssm_logit
+    lm.ssm_gate = ssm_gate
+    lm.emb = emb
+    lm.out_bias = out_bias
+
+    int idx = 10
+    int l = 0
+    while (l < nl) {
+        if (idx + 3 >= lines.length()) {
+            return (empty, error("dsko_lm_load: truncated layer data"))
+        }
+        list<float> dp = []
+        list<float> cf = []
+        list<float> al = []
+        dp, err = _dsko_parse_vec_line(lines[idx + 1])
+        if (err != none) { return (empty, err) }
+        cf, err = _dsko_parse_vec_line(lines[idx + 2])
+        if (err != none) { return (empty, err) }
+        al, err = _dsko_parse_vec_line(lines[idx + 3])
+        if (err != none) { return (empty, err) }
+        lm.backbone.layers[l].d_pre = dp
+        lm.backbone.layers[l].coeffs = cf
+        lm.backbone.layers[l].alpha = al
+        idx += 4
+        l += 1
+    }
+    return (lm, none)
+}
+
+
+// ============================================================================
+// Dyadic Spectral-Kolmogorov Operator v3 (DSKO-v3) — Zero-Matrix Upgrades
+//
+// Upgrades over DSKO-v2:
+//   1. Paired-Mode Dyadic Spectral Gating:
+//        s_i = sigmoid(gamma_i * z_{i ^ 1}),  v_hat_i = s_i * v_i  (0 extra FWHTs)
+//   2. Multi-Resolution Haar DWT + FWHT Hybrid:
+//        eta_i = sigmoid(haar_xi_i)
+//        z_i = (1 - eta_i) * FWHT(d_pre * x_norm)_i + eta_i * Haar(d_pre * x_norm)_i
+//        (exact adjoint in backward!)
+//   3. Unconditionally Stable Test-Time Dyadic Fast-Weight Memory (Online Delta-Rule):
+//        lam = sigmoid(a), beta = lam * sigmoid(b), k_t = tanh(d_k * x_t)
+//        rho_t = lam - beta * k_t^2   (strictly in (0, 1) unconditionally!)
+//        S_t = rho_t * S_{t-1} + beta * k_t * v_t   (O(N) state, zero KV cache)
+//   4. Selective Sobolev AdamW (weight decay ONLY on Chebyshev c_{i,k} for k >= 1,
+//      NEVER on d_pre or alpha!) + O(1) incremental bias correction (b1_pow, b2_pow).
+// ============================================================================
+
+blueprint DskoV3Layer {
+    int dim
+    int degree
+    list<float> d_pre
+    list<float> coeffs
+    list<float> gamma
+    list<float> alpha
+    list<float> haar_xi
+}
+
+blueprint DskoV3Cache {
+    list<float> x_in
+    list<float> x_norm
+    list<float> f_out
+    list<float> w_out
+    list<float> eta
+    list<float> z
+    list<float> u
+    list<float> v
+    list<float> s_gate
+    float rms
+}
+
+blueprint DskoV3FastWeight {
+    int dim
+    list<float> a
+    list<float> b
+    list<float> d_k
+    list<float> d_v
+    list<float> g_m
+}
+
+blueprint DskoV3Net {
+    int dim
+    int num_layers
+    int degree
+    int adam_t
+    float b1_pow
+    float b2_pow
+    list<DskoV3Layer> layers
+    list<list<float>> m_dpre
+    list<list<float>> v_dpre
+    list<list<float>> m_coeffs
+    list<list<float>> v_coeffs
+    list<list<float>> m_gamma
+    list<list<float>> v_gamma
+    list<list<float>> m_alpha
+    list<list<float>> v_alpha
+    list<list<float>> m_xi
+    list<list<float>> v_xi
+}
+
+blueprint DskoV3LM {
+    int vocab
+    int dim
+    int num_layers
+    int degree
+    int adam_t
+    float b1_pow
+    float b2_pow
+    list<float> emb
+    list<float> out_bias
+    DskoV3FastWeight mem
+    list<DskoV3Layer> layers
+    list<float> m_emb
+    list<float> v_emb
+    list<float> m_bias
+    list<float> v_bias
+    list<float> m_fw_a
+    list<float> v_fw_a
+    list<float> m_fw_b
+    list<float> v_fw_b
+    list<float> m_fw_dk
+    list<float> v_fw_dk
+    list<float> m_fw_dv
+    list<float> v_fw_dv
+    list<float> m_fw_gm
+    list<float> v_fw_gm
+    list<list<float>> m_dpre
+    list<list<float>> v_dpre
+    list<list<float>> m_coeffs
+    list<list<float>> v_coeffs
+    list<list<float>> m_gamma
+    list<list<float>> v_gamma
+    list<list<float>> m_alpha
+    list<list<float>> v_alpha
+    list<list<float>> m_xi
+    list<list<float>> v_xi
+}
+
+// 1-level orthogonal Haar DWT on `src` -> `dst` (both f64 ptr buffers of length n).
+fn _dsko_haar_fwd_ptr(ptr src, ptr dst, int n) {
+    int half = n / 2
+    float inv_s2 = 0.70710678118655
+    int j = 0
+    while (j < half) {
+        float a = ptr_load_f64(src, (2 * j) * 8)
+        float b = ptr_load_f64(src, (2 * j + 1) * 8)
+        ptr_store_f64(dst, j * 8, (a + b) * inv_s2)
+        ptr_store_f64(dst, (half + j) * 8, (a - b) * inv_s2)
+        j += 1
+    }
+}
+
+// Adjoint (inverse) 1-level orthogonal Haar DWT on `src` -> `dst`.
+fn _dsko_haar_adj_ptr(ptr src, ptr dst, int n) {
+    int half = n / 2
+    float inv_s2 = 0.70710678118655
+    int j = 0
+    while (j < half) {
+        float lo = ptr_load_f64(src, j * 8)
+        float hi = ptr_load_f64(src, (half + j) * 8)
+        ptr_store_f64(dst, (2 * j) * 8, (lo + hi) * inv_s2)
+        ptr_store_f64(dst, (2 * j + 1) * 8, (lo - hi) * inv_s2)
+        j += 1
+    }
+}
+
+fn dsko_v3_cache_new() -> DskoV3Cache {
+    new DskoV3Cache c()
+    c.x_in = []
+    c.x_norm = []
+    c.f_out = []
+    c.w_out = []
+    c.eta = []
+    c.z = []
+    c.u = []
+    c.v = []
+    c.s_gate = []
+    c.rms = 1.0
+    return c
+}
+
+fn dsko_v3_layer_new(int dim, int degree, float alpha_init, float coeff_scale, int seed) -> DskoV3Layer {
+    int safe_dim = dim
+    int safe_deg = degree
+    if (safe_dim <= 0 or not _dsko_is_pow2(safe_dim)) { safe_dim = 0 }
+    if (safe_deg < 0) { safe_deg = 0 }
+    int stride = safe_deg + 1
+    list<float> d_pre = []
+    list<float> coeffs = []
+    list<float> gamma = []
+    list<float> alpha = []
+    list<float> haar_xi = []
+    int rng = (seed * 1664525 + 1013904223 + safe_dim * 37 + safe_deg * 19) & 0x7FFFFFFF
+    int i = 0
+    while (i < safe_dim) {
+        rng = _dsko_lcg_next(rng)
+        float ud = (cast(rng, float) / 1073741823.5) - 1.0
+        d_pre.push(1.0 + 0.25 * ud)
+
+        rng = _dsko_lcg_next(rng)
+        float ua = (cast(rng, float) / 1073741823.5) - 1.0
+        alpha.push(alpha_init + 0.05 * ua)
+
+        rng = _dsko_lcg_next(rng)
+        float ug = (cast(rng, float) / 1073741823.5) - 1.0
+        gamma.push(0.25 * ug)
+
+        rng = _dsko_lcg_next(rng)
+        float ux = (cast(rng, float) / 1073741823.5) - 1.0
+        haar_xi.push(-0.5 + 0.3 * ux)
+
+        int k = 0
+        while (k < stride) {
+            rng = _dsko_lcg_next(rng)
+            float u = (cast(rng, float) / 1073741823.5) - 1.0
+            float s = coeff_scale / (1.0 + 0.5 * cast(k, float))
+            coeffs.push(u * s)
+            k += 1
+        }
+        i += 1
+    }
+    new DskoV3Layer layer()
+    layer.dim = safe_dim
+    layer.degree = safe_deg
+    layer.d_pre = d_pre
+    layer.coeffs = coeffs
+    layer.gamma = gamma
+    layer.alpha = alpha
+    layer.haar_xi = haar_xi
+    return layer
+}
+
+fn dsko_v3_fast_weight_new(int dim, int seed) -> DskoV3FastWeight {
+    list<float> a = []
+    list<float> b = []
+    list<float> d_k = []
+    list<float> d_v = []
+    list<float> g_m = []
+    int rng = (seed * 1664525 + 1013904223 + dim * 41) & 0x7FFFFFFF
+    int i = 0
+    while (i < dim) {
+        // Multi-scale retention lambda in ~[0.38, 0.96]
+        int band = i % 8
+        a.push(-0.5 + 0.55 * cast(band, float))
+        b.push(-0.4)
+        rng = _dsko_lcg_next(rng)
+        float uk = (cast(rng, float) / 1073741823.5) - 1.0
+        d_k.push(0.8 + 0.2 * uk)
+        rng = _dsko_lcg_next(rng)
+        float uv = (cast(rng, float) / 1073741823.5) - 1.0
+        d_v.push(0.8 + 0.2 * uv)
+        rng = _dsko_lcg_next(rng)
+        float ug = (cast(rng, float) / 1073741823.5) - 1.0
+        g_m.push(0.5 + 0.1 * ug)
+        i += 1
+    }
+    new DskoV3FastWeight fw()
+    fw.dim = dim
+    fw.a = a
+    fw.b = b
+    fw.d_k = d_k
+    fw.d_v = d_v
+    fw.g_m = g_m
+    return fw
+}
+
+// One token step of the Unconditionally Stable Dyadic Fast-Weight Memory (online delta-rule).
+// Updates `state` in place and returns `h_t = x_t + g_m * S_t`.
+fn dsko_v3_fw_step(DskoV3FastWeight fw, list<float> x, list<float> state) -> list<float> {
+    int n = fw.dim
+    list<float> h = []
+    int i = 0
+    while (i < n) {
+        float xi = x[i]
+        float lam = _dsko_sigmoid(fw.a[i])
+        float beta = lam * _dsko_sigmoid(fw.b[i])
+        float kt = tanh(fw.d_k[i] * xi)
+        float vt = fw.d_v[i] * xi
+        float rho = lam - beta * kt * kt
+        float st = rho * state[i] + beta * kt * vt
+        state[i] = st
+        h.push(xi + fw.g_m[i] * st)
+        i += 1
+    }
+    return h
+}
+
+// Returns the minimum and maximum instantaneous spectral radius rho_t across channels.
+// Guaranteed strictly in (0, 1) for any input x and any parameter values.
+@pure
+fn dsko_v3_fw_rho_bounds(DskoV3FastWeight fw, list<float> x) -> list<float> {
+    int n = fw.dim
+    float rmin = 1.0
+    float rmax = 0.0
+    int i = 0
+    while (i < n) {
+        float lam = _dsko_sigmoid(fw.a[i])
+        float beta = lam * _dsko_sigmoid(fw.b[i])
+        float kt = tanh(fw.d_k[i] * x[i])
+        float rho = lam - beta * kt * kt
+        if (rho < rmin) { rmin = rho }
+        if (rho > rmax) { rmax = rho }
+        i += 1
+    }
+    list<float> out = []
+    out.push(rmin)
+    out.push(rmax)
+    return out
+}
+
+// Forward pass of a single DSKO-v3 layer saving intermediates into `cache`.
+fn dsko_v3_forward_cache(DskoV3Layer layer, list<float> x, DskoV3Cache cache) -> list<float> {
+    int n = layer.dim
+    int deg = layer.degree
+    int stride = deg + 1
+    list<float> y = []
+    if (n <= 1 or deg < 0 or not _dsko_is_pow2(n)) { return y }
+    if (x.length() != n or layer.coeffs.length() != n * stride) { return y }
+
+    float ss = 0.0
+    list<float> x_in = []
+    int i = 0
+    while (i < n) {
+        float xi = x[i]
+        x_in.push(xi)
+        ss = ss + xi * xi
+        i += 1
+    }
+    float rms = sqrt(ss / cast(n, float) + 1e-8)
+    float inv_rms = 1.0 / rms
+
+    list<float> x_norm = []
+    list<float> f_vec = []
+    list<float> w_vec = []
+    list<float> eta_vec = []
+    list<float> z_vec = []
+    list<float> u_vec = []
+    list<float> v_vec = []
+    list<float> s_vec = []
+
+    region {
+        ptr p_buf = lane_alloc(0, n * 8)
+        ptr f_buf = lane_alloc(0, n * 8)
+        ptr w_buf = lane_alloc(0, n * 8)
+        ptr vh_f = lane_alloc(0, n * 8)
+        ptr vh_w = lane_alloc(0, n * 8)
+        ptr w_adj = lane_alloc(0, n * 8)
+
+        i = 0
+        while (i < n) {
+            float xn = x_in[i] * inv_rms
+            x_norm.push(xn)
+            float pi = layer.d_pre[i] * xn
+            ptr_store_f64(p_buf, i * 8, pi)
+            ptr_store_f64(f_buf, i * 8, pi)
+            i += 1
+        }
+
+        _dsko_fwht_norm_inplace(f_buf, n)
+        _dsko_haar_fwd_ptr(p_buf, w_buf, n)
+
+        i = 0
+        while (i < n) {
+            float fi = ptr_load_f64(f_buf, i * 8)
+            float wi = ptr_load_f64(w_buf, i * 8)
+            float eta = _dsko_sigmoid(layer.haar_xi[i])
+            float zi = (1.0 - eta) * fi + eta * wi
+            f_vec.push(fi)
+            w_vec.push(wi)
+            eta_vec.push(eta)
+            z_vec.push(zi)
+            i += 1
+        }
+
+        i = 0
+        while (i < n) {
+            float zi = z_vec[i]
+            float u = tanh(zi)
+            u_vec.push(u)
+            int base = i * stride
+            float t0 = 1.0
+            float t1 = u
+            float acc = layer.coeffs[base] * t0
+            if (deg >= 1) {
+                acc = acc + layer.coeffs[base + 1] * t1
+            }
+            int k = 2
+            while (k <= deg) {
+                float tk = 2.0 * u * t1 - t0
+                acc = acc + layer.coeffs[base + k] * tk
+                t0 = t1
+                t1 = tk
+                k += 1
+            }
+            v_vec.push(acc)
+            int pair = i ^ 1
+            float si = _dsko_sigmoid(layer.gamma[i] * z_vec[pair])
+            s_vec.push(si)
+            float vh = si * acc
+            float eta = eta_vec[i]
+            ptr_store_f64(vh_f, i * 8, (1.0 - eta) * vh)
+            ptr_store_f64(vh_w, i * 8, eta * vh)
+            i += 1
+        }
+
+        _dsko_fwht_norm_inplace(vh_f, n)
+        _dsko_haar_adj_ptr(vh_w, w_adj, n)
+
+        i = 0
+        while (i < n) {
+            float mixed = ptr_load_f64(vh_f, i * 8) + ptr_load_f64(w_adj, i * 8)
+            y.push(mixed + layer.alpha[i] * x_in[i])
+            i += 1
+        }
+    }
+
+    cache.x_in = x_in
+    cache.x_norm = x_norm
+    cache.f_out = f_vec
+    cache.w_out = w_vec
+    cache.eta = eta_vec
+    cache.z = z_vec
+    cache.u = u_vec
+    cache.v = v_vec
+    cache.s_gate = s_vec
+    cache.rms = rms
+    return y
+}
+
+fn dsko_v3_forward(DskoV3Layer layer, list<float> x) -> list<float> {
+    DskoV3Cache c = dsko_v3_cache_new()
+    return dsko_v3_forward_cache(layer, x, c)
+}
+
+// Exact analytical backward pass for DSKO-v3 layer.
+// Accumulates (+=) into parameter gradients; overwrites `dx`.
+fn dsko_v3_backward_cached(
+    DskoV3Layer layer,
+    DskoV3Cache cache,
+    list<float> dy,
+    list<float> g_dpre,
+    list<float> g_coeffs,
+    list<float> g_gamma,
+    list<float> g_alpha,
+    list<float> g_xi,
+    list<float> dx
+) {
+    int n = layer.dim
+    int deg = layer.degree
+    int stride = deg + 1
+    if (n <= 1 or deg < 0 or not _dsko_is_pow2(n)) { return }
+
+    region {
+        ptr dy_buf = lane_alloc(0, n * 8)
+        ptr df_out = lane_alloc(0, n * 8)
+        ptr dw_out = lane_alloc(0, n * 8)
+        ptr dz_f = lane_alloc(0, n * 8)
+        ptr dz_w = lane_alloc(0, n * 8)
+        ptr gp_w = lane_alloc(0, n * 8)
+        ptr gxn_buf = lane_alloc(0, n * 8)
+        ptr darg_buf = lane_alloc(0, n * 8)
+        ptr dvh_buf = lane_alloc(0, n * 8)
+        ptr dv_buf = lane_alloc(0, n * 8)
+
+        int i = 0
+        while (i < n) {
+            float dyi = dy[i]
+            ptr_store_f64(dy_buf, i * 8, dyi)
+            ptr_store_f64(df_out, i * 8, dyi)
+            g_alpha[i] = g_alpha[i] + dyi * cache.x_in[i]
+            i += 1
+        }
+        _dsko_fwht_norm_inplace(df_out, n)
+        _dsko_haar_fwd_ptr(dy_buf, dw_out, n)
+
+        // Output hybrid + paired-mode gating gradients
+        i = 0
+        while (i < n) {
+            float dfo = ptr_load_f64(df_out, i * 8)
+            float dwo = ptr_load_f64(dw_out, i * 8)
+            float eta = cache.eta[i]
+            float si = cache.s_gate[i]
+            float vi = cache.v[i]
+            float vh = si * vi
+            float dvh = (1.0 - eta) * dfo + eta * dwo
+            ptr_store_f64(dvh_buf, i * 8, dvh)
+            ptr_store_f64(dv_buf, i * 8, dvh * si)
+            float darg = dvh * vi * si * (1.0 - si)
+            ptr_store_f64(darg_buf, i * 8, darg)
+            int pair = i ^ 1
+            g_gamma[i] = g_gamma[i] + darg * cache.z[pair]
+            // Store output-side dL/deta temporarily in g_xi accumulator? Better: keep directly via eta*(1-eta)
+            g_xi[i] = g_xi[i] + vh * (dwo - dfo) * eta * (1.0 - eta)
+            i += 1
+        }
+
+        // Chebyshev + tanh + gate dz_i^gate
+        i = 0
+        while (i < n) {
+            float dv = ptr_load_f64(dv_buf, i * 8)
+            float u = cache.u[i]
+            int base = i * stride
+            float t0 = 1.0
+            float t1 = u
+            float U0 = 1.0
+            float U1 = 2.0 * u
+
+            g_coeffs[base] = g_coeffs[base] + dv * t0
+            float du = 0.0
+            if (deg >= 1) {
+                g_coeffs[base + 1] = g_coeffs[base + 1] + dv * t1
+                du = du + layer.coeffs[base + 1]
+            }
+            int k = 2
+            while (k <= deg) {
+                float tk = 2.0 * u * t1 - t0
+                g_coeffs[base + k] = g_coeffs[base + k] + dv * tk
+                du = du + layer.coeffs[base + k] * cast(k, float) * U1
+                t0 = t1
+                t1 = tk
+                float Uk = 2.0 * u * U1 - U0
+                U0 = U1
+                U1 = Uk
+                k += 1
+            }
+
+            int pair = i ^ 1
+            float dz_gate = ptr_load_f64(darg_buf, pair * 8) * layer.gamma[pair]
+            float dz = dv * du * (1.0 - u * u) + dz_gate
+            float eta = cache.eta[i]
+            g_xi[i] = g_xi[i] + dz * (cache.w_out[i] - cache.f_out[i]) * eta * (1.0 - eta)
+            ptr_store_f64(dz_f, i * 8, (1.0 - eta) * dz)
+            ptr_store_f64(dz_w, i * 8, eta * dz)
+            i += 1
+        }
+
+        _dsko_fwht_norm_inplace(dz_f, n)
+        _dsko_haar_adj_ptr(dz_w, gp_w, n)
+
+        float inv_rms = 1.0 / cache.rms
+        float dot = 0.0
+        i = 0
+        while (i < n) {
+            float gp = ptr_load_f64(dz_f, i * 8) + ptr_load_f64(gp_w, i * 8)
+            float xn = cache.x_norm[i]
+            g_dpre[i] = g_dpre[i] + gp * xn
+            float gxn = gp * layer.d_pre[i]
+            ptr_store_f64(gxn_buf, i * 8, gxn)
+            dot = dot + gxn * xn
+            i += 1
+        }
+        float coeff = dot / cast(n, float)
+        i = 0
+        while (i < n) {
+            float gxn = ptr_load_f64(gxn_buf, i * 8)
+            dx[i] = (gxn - coeff * cache.x_norm[i]) * inv_rms + layer.alpha[i] * dy[i]
+            i += 1
+        }
+    }
+}
+
+// Selective Sobolev AdamW for Chebyshev coefficients:
+// Weight decay ONLY on k >= 1 (NEVER on k = 0 DC term!).
+fn _dsko_sobolev_adamw_coeffs(
+    list<float> w,
+    list<float> g,
+    list<float> m,
+    list<float> v,
+    int dim,
+    int degree,
+    float lr,
+    float wd,
+    float b1,
+    float b2,
+    float bc1,
+    float bc2,
+    float eps
+) {
+    int stride = degree + 1
+    float decay = 1.0 - lr * wd
+    float omb1 = 1.0 - b1
+    float omb2 = 1.0 - b2
+    int i = 0
+    while (i < dim) {
+        int base = i * stride
+        int k = 0
+        while (k < stride) {
+            int idx = base + k
+            float gi = g[idx]
+            float mi = b1 * m[idx] + omb1 * gi
+            float vi = b2 * v[idx] + omb2 * gi * gi
+            m[idx] = mi
+            v[idx] = vi
+            float mh = mi / bc1
+            float vh = vi / bc2
+            float wi = w[idx]
+            if (k >= 1 and wd > 0.0) {
+                wi = wi * decay
+            }
+            w[idx] = wi - lr * mh / (sqrt(vh) + eps)
+            k += 1
+        }
+        i += 1
+    }
+}
+
+fn dsko_v3_net_new(int dim, int num_layers, int degree, int seed) -> DskoV3Net {
+    int total_c = dim * (degree + 1)
+    list<DskoV3Layer> layers = []
+    list<list<float>> m_dpre = []
+    list<list<float>> v_dpre = []
+    list<list<float>> m_coeffs = []
+    list<list<float>> v_coeffs = []
+    list<list<float>> m_gamma = []
+    list<list<float>> v_gamma = []
+    list<list<float>> m_alpha = []
+    list<list<float>> v_alpha = []
+    list<list<float>> m_xi = []
+    list<list<float>> v_xi = []
+    int l = 0
+    while (l < num_layers) {
+        layers.push(dsko_v3_layer_new(dim, degree, 0.5, 0.15, seed + l * 997 + 29))
+        m_dpre.push(_dsko_zeros(dim))
+        v_dpre.push(_dsko_zeros(dim))
+        m_coeffs.push(_dsko_zeros(total_c))
+        v_coeffs.push(_dsko_zeros(total_c))
+        m_gamma.push(_dsko_zeros(dim))
+        v_gamma.push(_dsko_zeros(dim))
+        m_alpha.push(_dsko_zeros(dim))
+        v_alpha.push(_dsko_zeros(dim))
+        m_xi.push(_dsko_zeros(dim))
+        v_xi.push(_dsko_zeros(dim))
+        l += 1
+    }
+    new DskoV3Net net()
+    net.dim = dim
+    net.num_layers = num_layers
+    net.degree = degree
+    net.adam_t = 0
+    net.b1_pow = 1.0
+    net.b2_pow = 1.0
+    net.layers = layers
+    net.m_dpre = m_dpre
+    net.v_dpre = v_dpre
+    net.m_coeffs = m_coeffs
+    net.v_coeffs = v_coeffs
+    net.m_gamma = m_gamma
+    net.v_gamma = v_gamma
+    net.m_alpha = m_alpha
+    net.v_alpha = v_alpha
+    net.m_xi = m_xi
+    net.v_xi = v_xi
+    return net
+}
+
+fn dsko_v3_net_forward(DskoV3Net net, list<float> x) -> list<float> {
+    list<float> h = x
+    int l = 0
+    while (l < net.num_layers) {
+        h = dsko_v3_forward(net.layers[l], h)
+        l += 1
+    }
+    return h
+}
+
+// Selective Sobolev AdamW step with O(1) incremental bias correction.
+fn dsko_v3_net_train_step_sobolev_adamw(
+    DskoV3Net net,
+    list<float> x,
+    list<float> target,
+    float lr,
+    float wd_cheb,
+    float max_grad_norm
+) -> float {
+    int n = net.dim
+    int nl = net.num_layers
+    int deg = net.degree
+    int total_c = n * (deg + 1)
+    if (n <= 1 or nl <= 0 or deg < 0 or not _dsko_is_pow2(n)) { return 0.0 }
+
+    list<DskoV3Cache> caches = []
+    list<float> h = x
+    int l = 0
+    while (l < nl) {
+        DskoV3Cache c = dsko_v3_cache_new()
+        h = dsko_v3_forward_cache(net.layers[l], h, c)
+        caches.push(c)
+        l += 1
+    }
+
+    float loss = dsko_mse_loss(h, target)
+    float inv_n = 2.0 / cast(n, float)
+    list<float> grad = []
+    int i = 0
+    while (i < n) {
+        grad.push((h[i] - target[i]) * inv_n)
+        i += 1
+    }
+
+    list<list<float>> g_dpre_all = []
+    list<list<float>> g_coeffs_all = []
+    list<list<float>> g_gamma_all = []
+    list<list<float>> g_alpha_all = []
+    list<list<float>> g_xi_all = []
+    l = 0
+    while (l < nl) {
+        g_dpre_all.push(_dsko_zeros(n))
+        g_coeffs_all.push(_dsko_zeros(total_c))
+        g_gamma_all.push(_dsko_zeros(n))
+        g_alpha_all.push(_dsko_zeros(n))
+        g_xi_all.push(_dsko_zeros(n))
+        l += 1
+    }
+
+    float g_sq = 0.0
+    l = nl - 1
+    while (l >= 0) {
+        list<float> dx = _dsko_zeros(n)
+        dsko_v3_backward_cached(
+            net.layers[l],
+            caches[l],
+            grad,
+            g_dpre_all[l],
+            g_coeffs_all[l],
+            g_gamma_all[l],
+            g_alpha_all[l],
+            g_xi_all[l],
+            dx
+        )
+        grad = dx
+        g_sq = g_sq + _dsko_vec_sum_sq(g_dpre_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_coeffs_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_gamma_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_alpha_all[l])
+        g_sq = g_sq + _dsko_vec_sum_sq(g_xi_all[l])
+        l -= 1
+    }
+
+    if (max_grad_norm > 0.0) {
+        float gnorm = sqrt(g_sq)
+        if (gnorm > max_grad_norm and gnorm > 0.0) {
+            float scale = max_grad_norm / gnorm
+            l = 0
+            while (l < nl) {
+                _dsko_vec_scale(g_dpre_all[l], scale)
+                _dsko_vec_scale(g_coeffs_all[l], scale)
+                _dsko_vec_scale(g_gamma_all[l], scale)
+                _dsko_vec_scale(g_alpha_all[l], scale)
+                _dsko_vec_scale(g_xi_all[l], scale)
+                l += 1
+            }
+        }
+    }
+
+    // O(1) incremental Adam bias correction
+    float b1 = 0.9
+    float b2 = 0.999
+    float eps = 1e-8
+    net.adam_t = net.adam_t + 1
+    net.b1_pow = net.b1_pow * b1
+    net.b2_pow = net.b2_pow * b2
+    float bc1 = 1.0 - net.b1_pow
+    float bc2 = 1.0 - net.b2_pow
+
+    l = 0
+    while (l < nl) {
+        DskoV3Layer lay = net.layers[l]
+        _dsko_adamw_vec(lay.d_pre, g_dpre_all[l], net.m_dpre[l], net.v_dpre[l], lr, 0.0, b1, b2, bc1, bc2, eps)
+        _dsko_sobolev_adamw_coeffs(lay.coeffs, g_coeffs_all[l], net.m_coeffs[l], net.v_coeffs[l], n, deg, lr, wd_cheb, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.gamma, g_gamma_all[l], net.m_gamma[l], net.v_gamma[l], lr, 0.0, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.alpha, g_alpha_all[l], net.m_alpha[l], net.v_alpha[l], lr, 0.0, b1, b2, bc1, bc2, eps)
+        _dsko_adamw_vec(lay.haar_xi, g_xi_all[l], net.m_xi[l], net.v_xi[l], lr, 0.0, b1, b2, bc1, bc2, eps)
+        l += 1
+    }
+    return loss
+}
+
+fn dsko_v3_lm_new(int vocab, int dim, int num_layers, int degree, int seed) -> DskoV3LM {
+    int safe_v = vocab
+    int safe_d = dim
+    int safe_l = num_layers
+    int safe_k = degree
+    if (safe_v < 2) { safe_v = 2 }
+    if (safe_d <= 1 or not _dsko_is_pow2(safe_d)) { safe_d = 0 }
+    if (safe_l < 1) { safe_l = 1 }
+    if (safe_k < 0) { safe_k = 0 }
+
+    int emb_size = safe_v * safe_d
+    list<float> emb = []
+    float emb_scale = 0.25 / sqrt(cast(safe_d, float) / 64.0)
+    int rng = (seed * 1664525 + 1013904223 + safe_v * 59 + safe_d * 31) & 0x7FFFFFFF
+    int i = 0
+    while (i < emb_size) {
+        rng = _dsko_lcg_next(rng)
+        float u = (cast(rng, float) / 1073741823.5) - 1.0
+        emb.push(u * emb_scale)
+        i += 1
+    }
+
+    int total_c = safe_d * (safe_k + 1)
+    list<DskoV3Layer> layers = []
+    list<list<float>> m_dpre = []
+    list<list<float>> v_dpre = []
+    list<list<float>> m_coeffs = []
+    list<list<float>> v_coeffs = []
+    list<list<float>> m_gamma = []
+    list<list<float>> v_gamma = []
+    list<list<float>> m_alpha = []
+    list<list<float>> v_alpha = []
+    list<list<float>> m_xi = []
+    list<list<float>> v_xi = []
+    int l = 0
+    while (l < safe_l) {
+        layers.push(dsko_v3_layer_new(safe_d, safe_k, 0.85, 0.08, seed + l * 997 + 101))
+        m_dpre.push(_dsko_zeros(safe_d))
+        v_dpre.push(_dsko_zeros(safe_d))
+        m_coeffs.push(_dsko_zeros(total_c))
+        v_coeffs.push(_dsko_zeros(total_c))
+        m_gamma.push(_dsko_zeros(safe_d))
+        v_gamma.push(_dsko_zeros(safe_d))
+        m_alpha.push(_dsko_zeros(safe_d))
+        v_alpha.push(_dsko_zeros(safe_d))
+        m_xi.push(_dsko_zeros(safe_d))
+        v_xi.push(_dsko_zeros(safe_d))
+        l += 1
+    }
+
+    new DskoV3LM lm()
+    lm.vocab = safe_v
+    lm.dim = safe_d
+    lm.num_layers = safe_l
+    lm.degree = safe_k
+    lm.adam_t = 0
+    lm.b1_pow = 1.0
+    lm.b2_pow = 1.0
+    lm.emb = emb
+    lm.out_bias = _dsko_zeros(safe_v)
+    lm.mem = dsko_v3_fast_weight_new(safe_d, seed + 8191)
+    lm.layers = layers
+    lm.m_emb = _dsko_zeros(emb_size)
+    lm.v_emb = _dsko_zeros(emb_size)
+    lm.m_bias = _dsko_zeros(safe_v)
+    lm.v_bias = _dsko_zeros(safe_v)
+    lm.m_fw_a = _dsko_zeros(safe_d)
+    lm.v_fw_a = _dsko_zeros(safe_d)
+    lm.m_fw_b = _dsko_zeros(safe_d)
+    lm.v_fw_b = _dsko_zeros(safe_d)
+    lm.m_fw_dk = _dsko_zeros(safe_d)
+    lm.v_fw_dk = _dsko_zeros(safe_d)
+    lm.m_fw_dv = _dsko_zeros(safe_d)
+    lm.v_fw_dv = _dsko_zeros(safe_d)
+    lm.m_fw_gm = _dsko_zeros(safe_d)
+    lm.v_fw_gm = _dsko_zeros(safe_d)
+    lm.m_dpre = m_dpre
+    lm.v_dpre = v_dpre
+    lm.m_coeffs = m_coeffs
+    lm.v_coeffs = v_coeffs
+    lm.m_gamma = m_gamma
+    lm.v_gamma = v_gamma
+    lm.m_alpha = m_alpha
+    lm.v_alpha = v_alpha
+    lm.m_xi = m_xi
+    lm.v_xi = v_xi
+    return lm
+}
+
+@pure
+fn dsko_v3_lm_param_count(DskoV3LM lm) -> int {
+    int emb_p = lm.vocab * lm.dim
+    int bias_p = lm.vocab
+    int fw_p = lm.dim * 5
+    int bb_p = lm.num_layers * lm.dim * (lm.degree + 5)
+    return emb_p + bias_p + fw_p + bb_p
+}
+
+// Single O(N)-state causal decode step for DskoV3LM.
+fn dsko_v3_lm_step_logits(DskoV3LM lm, int tok, list<float> state) -> list<float> {
+    int v_sz = lm.vocab
+    int d = lm.dim
+    int nl = lm.num_layers
+    int safe_tok = tok
+    if (safe_tok < 0 or safe_tok >= v_sz) { safe_tok = 0 }
+    int e_base = safe_tok * d
+
+    list<float> x = []
+    int i = 0
+    while (i < d) {
+        x.push(lm.emb[e_base + i])
+        i += 1
+    }
+    list<float> h = dsko_v3_fw_step(lm.mem, x, state)
+    int l = 0
+    while (l < nl) {
+        h = dsko_v3_forward(lm.layers[l], h)
+        l += 1
+    }
+    list<float> logits = []
+    int v = 0
+    while (v < v_sz) {
+        int base = v * d
+        float acc = lm.out_bias[v]
+        i = 0
+        while (i < d) {
+            acc = acc + h[i] * lm.emb[base + i]
+            i += 1
+        }
+        logits.push(acc)
+        v += 1
+    }
+    return logits
+}
+
+// Evaluate mean cross-entropy loss and top-1 accuracy on `tokens` -> `targets`.
+fn dsko_v3_lm_eval(DskoV3LM lm, list<int> tokens, list<int> targets) -> list<float> {
+    int t_len = tokens.length()
+    int v_sz = lm.vocab
+    int d = lm.dim
+    list<float> out = _dsko_zeros(2)
+    if (t_len <= 0 or targets.length() != t_len or d <= 1) { return out }
+    list<float> state = _dsko_zeros(d)
+    float total_loss = 0.0
+    int correct = 0
+    int t = 0
+    while (t < t_len) {
+        list<float> logits = dsko_v3_lm_step_logits(lm, tokens[t], state)
+        int target = targets[t]
+        float max_l = logits[0]
+        int best_v = 0
+        int v = 1
+        while (v < v_sz) {
+            float lv = logits[v]
+            if (lv > max_l) {
+                max_l = lv
+                best_v = v
+            }
+            v += 1
+        }
+        if (best_v == target) { correct += 1 }
+        float sum_e = 0.0
+        v = 0
+        while (v < v_sz) {
+            sum_e = sum_e + exp(logits[v] - max_l)
+            v += 1
+        }
+        total_loss = total_loss - ((logits[target] - max_l) - ln(sum_e))
+        t += 1
+    }
+    out[0] = total_loss / cast(t_len, float)
+    out[1] = cast(correct, float) / cast(t_len, float)
+    return out
+}
+
+// Autoregressive generation returning `max_new_tokens` newly generated token IDs.
+fn dsko_v3_lm_generate(
+    DskoV3LM lm,
+    list<int> prompt_tokens,
+    int max_new_tokens,
+    float temperature,
+    int seed
+) -> list<int> {
+    list<int> generated = []
+    if (max_new_tokens <= 0 or lm.vocab <= 0 or lm.dim <= 1) { return generated }
+    list<float> state = _dsko_zeros(lm.dim)
+    list<float> logits = _dsko_zeros(lm.vocab)
+    int i = 0
+    while (i < prompt_tokens.length()) {
+        logits = dsko_v3_lm_step_logits(lm, prompt_tokens[i], state)
+        i += 1
+    }
+    int rng = (seed * 1664525 + 1013904223) & 0x7FFFFFFF
+    int step = 0
+    while (step < max_new_tokens) {
+        int next_tok = 0
+        if (temperature <= 1e-6) {
+            float best_l = logits[0]
+            int v = 1
+            while (v < lm.vocab) {
+                if (logits[v] > best_l) {
+                    best_l = logits[v]
+                    next_tok = v
+                }
+                v += 1
+            }
+        } else {
+            float max_l = logits[0]
+            int v = 1
+            while (v < lm.vocab) {
+                if (logits[v] > max_l) { max_l = logits[v] }
+                v += 1
+            }
+            list<float> probs = []
+            float sum_e = 0.0
+            v = 0
+            while (v < lm.vocab) {
+                float ev = exp((logits[v] - max_l) / temperature)
+                probs.push(ev)
+                sum_e = sum_e + ev
+                v += 1
+            }
+            rng = _dsko_lcg_next(rng)
+            float u = (cast(rng, float) / 2147483647.0) * sum_e
+            float cdf = 0.0
+            next_tok = lm.vocab - 1
+            v = 0
+            while (v < lm.vocab) {
+                cdf = cdf + probs[v]
+                if (u <= cdf) {
+                    next_tok = v
+                    stop
+                }
+                v += 1
+            }
+        }
+        generated.push(next_tok)
+        logits = dsko_v3_lm_step_logits(lm, next_tok, state)
+        step += 1
+    }
+    return generated
+}
+
+// Save DskoV3LM checkpoint to disk in compact text format.
+fn dsko_v3_lm_save(DskoV3LM lm, str file_path) -> error {
+    ptr sb = sb_new(65536)
+    sb_append(sb, "DSKO_V3_LM_V1\n")
+    sb_append(sb, "vocab " + cast(lm.vocab, str) + "\n")
+    sb_append(sb, "dim " + cast(lm.dim, str) + "\n")
+    sb_append(sb, "num_layers " + cast(lm.num_layers, str) + "\n")
+    sb_append(sb, "degree " + cast(lm.degree, str) + "\n")
+    sb_append(sb, "adam_t " + cast(lm.adam_t, str) + "\n")
+    _dsko_append_vec(sb, "fw_a", lm.mem.a)
+    _dsko_append_vec(sb, "fw_b", lm.mem.b)
+    _dsko_append_vec(sb, "fw_dk", lm.mem.d_k)
+    _dsko_append_vec(sb, "fw_dv", lm.mem.d_v)
+    _dsko_append_vec(sb, "fw_gm", lm.mem.g_m)
+    _dsko_append_vec(sb, "emb", lm.emb)
+    _dsko_append_vec(sb, "out_bias", lm.out_bias)
+    int l = 0
+    while (l < lm.num_layers) {
+        DskoV3Layer lay = lm.layers[l]
+        sb_append(sb, "layer " + cast(l, str) + "\n")
+        _dsko_append_vec(sb, "d_pre", lay.d_pre)
+        _dsko_append_vec(sb, "coeffs", lay.coeffs)
+        _dsko_append_vec(sb, "gamma", lay.gamma)
+        _dsko_append_vec(sb, "alpha", lay.alpha)
+        _dsko_append_vec(sb, "haar_xi", lay.haar_xi)
+        l += 1
+    }
+    return write(file_path, sb_to_str(sb))
+}
+
+// Load DskoV3LM checkpoint from disk into a fresh instance.
+fn dsko_v3_lm_load(str file_path) -> (DskoV3LM, error) {
+    DskoV3LM empty = dsko_v3_lm_new(2, 0, 1, 0, 0)
+    str content = ""
+    error err = none
+    content, err = read(file_path)
+    if (err != none) { return (empty, err) }
+    list<str> lines = content.split("\n")
+    if (lines.length() < 13 or lines[0] != "DSKO_V3_LM_V1") {
+        return (empty, error("dsko_v3_lm_load: invalid header"))
+    }
+    int vocab = 0
+    int dim = 0
+    int nl = 0
+    int deg = 0
+    int adam_t = 0
+    vocab, err = _dsko_parse_int_kv(lines[1], "vocab")
+    if (err != none) { return (empty, err) }
+    dim, err = _dsko_parse_int_kv(lines[2], "dim")
+    if (err != none) { return (empty, err) }
+    nl, err = _dsko_parse_int_kv(lines[3], "num_layers")
+    if (err != none) { return (empty, err) }
+    deg, err = _dsko_parse_int_kv(lines[4], "degree")
+    if (err != none) { return (empty, err) }
+    adam_t, err = _dsko_parse_int_kv(lines[5], "adam_t")
+    if (err != none) { return (empty, err) }
+
+    list<float> fw_a = []
+    list<float> fw_b = []
+    list<float> fw_dk = []
+    list<float> fw_dv = []
+    list<float> fw_gm = []
+    list<float> emb = []
+    list<float> out_bias = []
+    fw_a, err = _dsko_parse_vec_line(lines[6])
+    if (err != none) { return (empty, err) }
+    fw_b, err = _dsko_parse_vec_line(lines[7])
+    if (err != none) { return (empty, err) }
+    fw_dk, err = _dsko_parse_vec_line(lines[8])
+    if (err != none) { return (empty, err) }
+    fw_dv, err = _dsko_parse_vec_line(lines[9])
+    if (err != none) { return (empty, err) }
+    fw_gm, err = _dsko_parse_vec_line(lines[10])
+    if (err != none) { return (empty, err) }
+    emb, err = _dsko_parse_vec_line(lines[11])
+    if (err != none) { return (empty, err) }
+    out_bias, err = _dsko_parse_vec_line(lines[12])
+    if (err != none) { return (empty, err) }
+
+    DskoV3LM lm = dsko_v3_lm_new(vocab, dim, nl, deg, 1)
+    lm.adam_t = adam_t
+    lm.b1_pow = pow_int(0.9, adam_t)
+    lm.b2_pow = pow_int(0.999, adam_t)
+    lm.mem.a = fw_a
+    lm.mem.b = fw_b
+    lm.mem.d_k = fw_dk
+    lm.mem.d_v = fw_dv
+    lm.mem.g_m = fw_gm
+    lm.emb = emb
+    lm.out_bias = out_bias
+
+    int idx = 13
+    int l = 0
+    while (l < nl) {
+        if (idx + 5 >= lines.length()) {
+            return (empty, error("dsko_v3_lm_load: truncated layer data"))
+        }
+        list<float> dp = []
+        list<float> cf = []
+        list<float> gm = []
+        list<float> al = []
+        list<float> xi = []
+        dp, err = _dsko_parse_vec_line(lines[idx + 1])
+        if (err != none) { return (empty, err) }
+        cf, err = _dsko_parse_vec_line(lines[idx + 2])
+        if (err != none) { return (empty, err) }
+        gm, err = _dsko_parse_vec_line(lines[idx + 3])
+        if (err != none) { return (empty, err) }
+        al, err = _dsko_parse_vec_line(lines[idx + 4])
+        if (err != none) { return (empty, err) }
+        xi, err = _dsko_parse_vec_line(lines[idx + 5])
+        if (err != none) { return (empty, err) }
+        lm.layers[l].d_pre = dp
+        lm.layers[l].coeffs = cf
+        lm.layers[l].gamma = gm
+        lm.layers[l].alpha = al
+        lm.layers[l].haar_xi = xi
+        idx += 6
+        l += 1
+    }
+    return (lm, none)
+}
+
+// ============================================================================
+// Zero-GC Arena (region + lane_alloc + SIMD fwht_f64) DSKO-v3 Trainer
+//
+// Copies DskoV3LM weights once into contiguous f64 lane buffers inside a
+// single `region`, runs exact BPTT + Paired-Mode Gating + Haar/FWHT Hybrid +
+// Online Delta-Rule Fast-Weight Memory + Selective Sobolev AdamW with O(1)
+// incremental bias correction, and tracks the best held-out validation loss.
+// ============================================================================
+
+fn _dsko_copy_list_to_ptr(list<float> src, ptr dst, int dst_off) {
+    int n = src.length()
+    int i = 0
+    while (i < n) {
+        ptr_store_f64(dst, (dst_off + i) * 8, src[i])
+        i += 1
+    }
+}
+
+fn _dsko_copy_ptr_to_list(ptr src, int src_off, list<float> dst, int n) {
+    int i = 0
+    while (i < n) {
+        dst[i] = ptr_load_f64(src, (src_off + i) * 8)
+        i += 1
+    }
+}
+
+fn _dsko_ptr_zero(ptr p, int n) {
+    float z = 0.0
+    int i = 0
+    while (i < n) {
+        ptr_store_f64(p, i * 8, z)
+        i += 1
+    }
+}
+
+fn _dsko_ptr_copy(ptr src, ptr dst, int n) {
+    int i = 0
+    while (i < n) {
+        ptr_store_f64(dst, i * 8, ptr_load_f64(src, i * 8))
+        i += 1
+    }
+}
+
+fn _dsko_ptr_sum_sq(ptr g, int n) -> float {
+    float acc = 0.0
+    int i = 0
+    while (i < n) {
+        float gi = ptr_load_f64(g, i * 8)
+        acc = acc + gi * gi
+        i += 1
+    }
+    return acc
+}
+
+fn _dsko_ptr_scale(ptr g, int n, float s) {
+    int i = 0
+    while (i < n) {
+        ptr_store_f64(g, i * 8, ptr_load_f64(g, i * 8) * s)
+        i += 1
+    }
+}
+
+fn _dsko_ptr_adamw(
+    ptr w, ptr g, ptr m, ptr v, int n,
+    float lr, float wd, float b1, float b2, float bc1, float bc2, float eps
+) {
+    float omb1 = 1.0 - b1
+    float omb2 = 1.0 - b2
+    float decay = 1.0 - lr * wd
+    float inv_bc1 = 1.0 / bc1
+    float inv_bc2 = 1.0 / bc2
+    float zero_f = 0.0
+    int i = 0
+    while (i < n) {
+        int off = i * 8
+        float gi = ptr_load_f64(g, off)
+        float mi = b1 * ptr_load_f64(m, off) + omb1 * gi
+        float vi = b2 * ptr_load_f64(v, off) + omb2 * gi * gi
+        ptr_store_f64(m, off, mi)
+        ptr_store_f64(v, off, vi)
+        float wi = ptr_load_f64(w, off)
+        if (wd > zero_f) {
+            wi = wi * decay
+        }
+        ptr_store_f64(w, off, wi - lr * (mi * inv_bc1) / (sqrt(vi * inv_bc2) + eps))
+        i += 1
+    }
+}
+
+// Selective Sobolev AdamW on flat Chebyshev coefficient buffer (nl * dim * (deg + 1)):
+// Decays ONLY k >= 1, NEVER k = 0 DC term!
+fn _dsko_ptr_sobolev_adamw_coeffs(
+    ptr w, ptr g, ptr m, ptr v, int nl, int dim, int deg,
+    float lr, float wd, float b1, float b2, float bc1, float bc2, float eps
+) {
+    int stride = deg + 1
+    float omb1 = 1.0 - b1
+    float omb2 = 1.0 - b2
+    float decay = 1.0 - lr * wd
+    float inv_bc1 = 1.0 / bc1
+    float inv_bc2 = 1.0 / bc2
+    float zero_f = 0.0
+    int l = 0
+    while (l < nl) {
+        int l_base = l * dim * stride
+        int i = 0
+        while (i < dim) {
+            int base = l_base + i * stride
+            int k = 0
+            while (k < stride) {
+                int off = (base + k) * 8
+                float gi = ptr_load_f64(g, off)
+                float mi = b1 * ptr_load_f64(m, off) + omb1 * gi
+                float vi = b2 * ptr_load_f64(v, off) + omb2 * gi * gi
+                ptr_store_f64(m, off, mi)
+                ptr_store_f64(v, off, vi)
+                float wi = ptr_load_f64(w, off)
+                if (k >= 1 and wd > zero_f) {
+                    wi = wi * decay
+                }
+                ptr_store_f64(w, off, wi - lr * (mi * inv_bc1) / (sqrt(vi * inv_bc2) + eps))
+                k += 1
+            }
+            i += 1
+        }
+        l += 1
+    }
+}
+
+fn _dsko_ptr_fw_step(
+    ptr fw_a, ptr fw_b, ptr fw_dk, ptr fw_dv, ptr fw_gm,
+    ptr x_in, ptr state, ptr h_out, int d
+) {
+    int i = 0
+    while (i < d) {
+        int off = i * 8
+        float xi = ptr_load_f64(x_in, off)
+        float lam = _dsko_sigmoid(ptr_load_f64(fw_a, off))
+        float beta = lam * _dsko_sigmoid(ptr_load_f64(fw_b, off))
+        float kt = tanh(ptr_load_f64(fw_dk, off) * xi)
+        float vt = ptr_load_f64(fw_dv, off) * xi
+        float rho = lam - beta * kt * kt
+        float st = rho * ptr_load_f64(state, off) + beta * kt * vt
+        ptr_store_f64(state, off, st)
+        ptr_store_f64(h_out, off, xi + ptr_load_f64(fw_gm, off) * st)
+        i += 1
+    }
+}
+
+fn _dsko_ptr_layer_fwd(
+    ptr d_pre, ptr coeffs, ptr gamma, ptr alpha, ptr haar_xi, int l,
+    int d, int deg, ptr x_in, ptr y_out,
+    ptr p_buf, ptr f_buf, ptr w_buf, ptr vh_f, ptr vh_w, ptr w_adj,
+    ptr cache_x, ptr cache_xn, ptr cache_f, ptr cache_w,
+    ptr cache_z, ptr cache_u, ptr cache_v, ptr cache_s,
+    int c_off, ptr cache_rms, int r_off
+) {
+    int stride = deg + 1
+    int ld = l * d
+    int lc = l * d * stride
+    float ss = 0.0
+    int i = 0
+    while (i < d) {
+        float xi = ptr_load_f64(x_in, i * 8)
+        ptr_store_f64(cache_x, (c_off + i) * 8, xi)
+        ss = ss + xi * xi
+        i += 1
+    }
+    float rms = sqrt(ss / cast(d, float) + 1e-8)
+    float inv_rms = 1.0 / rms
+    ptr_store_f64(cache_rms, r_off * 8, rms)
+
+    i = 0
+    while (i < d) {
+        float xn = ptr_load_f64(x_in, i * 8) * inv_rms
+        ptr_store_f64(cache_xn, (c_off + i) * 8, xn)
+        float pi = ptr_load_f64(d_pre, (ld + i) * 8) * xn
+        ptr_store_f64(p_buf, i * 8, pi)
+        ptr_store_f64(f_buf, i * 8, pi)
+        i += 1
+    }
+    _dsko_fwht_norm_inplace(f_buf, d)
+    _dsko_haar_fwd_ptr(p_buf, w_buf, d)
+
+    i = 0
+    while (i < d) {
+        float fi = ptr_load_f64(f_buf, i * 8)
+        float wi = ptr_load_f64(w_buf, i * 8)
+        float eta = _dsko_sigmoid(ptr_load_f64(haar_xi, (ld + i) * 8))
+        float zi = (1.0 - eta) * fi + eta * wi
+        ptr_store_f64(cache_f, (c_off + i) * 8, fi)
+        ptr_store_f64(cache_w, (c_off + i) * 8, wi)
+        ptr_store_f64(cache_z, (c_off + i) * 8, zi)
+        i += 1
+    }
+
+    i = 0
+    while (i < d) {
+        float zi = ptr_load_f64(cache_z, (c_off + i) * 8)
+        float u = tanh(zi)
+        ptr_store_f64(cache_u, (c_off + i) * 8, u)
+        int base = lc + i * stride
+        float t0 = 1.0
+        float t1 = u
+        float acc = ptr_load_f64(coeffs, base * 8) * t0
+        if (deg >= 1) {
+            acc = acc + ptr_load_f64(coeffs, (base + 1) * 8) * t1
+        }
+        int k = 2
+        while (k <= deg) {
+            float tk = 2.0 * u * t1 - t0
+            acc = acc + ptr_load_f64(coeffs, (base + k) * 8) * tk
+            t0 = t1
+            t1 = tk
+            k += 1
+        }
+        ptr_store_f64(cache_v, (c_off + i) * 8, acc)
+        int pair = i ^ 1
+        float z_pair = ptr_load_f64(cache_z, (c_off + pair) * 8)
+        float si = _dsko_sigmoid(ptr_load_f64(gamma, (ld + i) * 8) * z_pair)
+        ptr_store_f64(cache_s, (c_off + i) * 8, si)
+        float vh = si * acc
+        float eta = _dsko_sigmoid(ptr_load_f64(haar_xi, (ld + i) * 8))
+        ptr_store_f64(vh_f, i * 8, (1.0 - eta) * vh)
+        ptr_store_f64(vh_w, i * 8, eta * vh)
+        i += 1
+    }
+
+    _dsko_fwht_norm_inplace(vh_f, d)
+    _dsko_haar_adj_ptr(vh_w, w_adj, d)
+
+    i = 0
+    while (i < d) {
+        float mixed = ptr_load_f64(vh_f, i * 8) + ptr_load_f64(w_adj, i * 8)
+        float xi = ptr_load_f64(x_in, i * 8)
+        ptr_store_f64(y_out, i * 8, mixed + ptr_load_f64(alpha, (ld + i) * 8) * xi)
+        i += 1
+    }
+}
+
+fn _dsko_ptr_layer_bwd(
+    ptr d_pre, ptr coeffs, ptr gamma, ptr alpha, ptr haar_xi,
+    ptr g_dpre, ptr g_coeffs, ptr g_gamma, ptr g_alpha, ptr g_xi,
+    int l, int d, int deg, ptr dy, ptr dx_out,
+    ptr df_out, ptr dw_out, ptr dz_f, ptr dz_w, ptr gp_w,
+    ptr gxn_buf, ptr darg_buf, ptr dv_buf,
+    ptr cache_x, ptr cache_xn, ptr cache_f, ptr cache_w,
+    ptr cache_z, ptr cache_u, ptr cache_v, ptr cache_s,
+    int c_off, ptr cache_rms, int r_off
+) {
+    int stride = deg + 1
+    int ld = l * d
+    int lc = l * d * stride
+    int i = 0
+    while (i < d) {
+        float dyi = ptr_load_f64(dy, i * 8)
+        ptr_store_f64(df_out, i * 8, dyi)
+        int gi = (ld + i) * 8
+        ptr_store_f64(g_alpha, gi, ptr_load_f64(g_alpha, gi) + dyi * ptr_load_f64(cache_x, (c_off + i) * 8))
+        i += 1
+    }
+    _dsko_haar_fwd_ptr(dy, dw_out, d)
+    _dsko_fwht_norm_inplace(df_out, d)
+
+    i = 0
+    while (i < d) {
+        int off = i * 8
+        int loff = (ld + i) * 8
+        int coff = (c_off + i) * 8
+        float dfo = ptr_load_f64(df_out, off)
+        float dwo = ptr_load_f64(dw_out, off)
+        float eta = _dsko_sigmoid(ptr_load_f64(haar_xi, loff))
+        float si = ptr_load_f64(cache_s, coff)
+        float vi = ptr_load_f64(cache_v, coff)
+        float vh = si * vi
+        float dvh = (1.0 - eta) * dfo + eta * dwo
+        ptr_store_f64(dv_buf, off, dvh * si)
+        float darg = dvh * vi * si * (1.0 - si)
+        ptr_store_f64(darg_buf, off, darg)
+        int pair = i ^ 1
+        float zp = ptr_load_f64(cache_z, (c_off + pair) * 8)
+        ptr_store_f64(g_gamma, loff, ptr_load_f64(g_gamma, loff) + darg * zp)
+        ptr_store_f64(g_xi, loff, ptr_load_f64(g_xi, loff) + vh * (dwo - dfo) * eta * (1.0 - eta))
+        i += 1
+    }
+
+    i = 0
+    while (i < d) {
+        int off = i * 8
+        int loff = (ld + i) * 8
+        int coff = (c_off + i) * 8
+        float dv = ptr_load_f64(dv_buf, off)
+        float u = ptr_load_f64(cache_u, coff)
+        int base = lc + i * stride
+        float t0 = 1.0
+        float t1 = u
+        float U0 = 1.0
+        float U1 = 2.0 * u
+        int b0 = base * 8
+        ptr_store_f64(g_coeffs, b0, ptr_load_f64(g_coeffs, b0) + dv * t0)
+        float du = 0.0
+        if (deg >= 1) {
+            int b1o = (base + 1) * 8
+            ptr_store_f64(g_coeffs, b1o, ptr_load_f64(g_coeffs, b1o) + dv * t1)
+            du = du + ptr_load_f64(coeffs, b1o)
+        }
+        int k = 2
+        while (k <= deg) {
+            float tk = 2.0 * u * t1 - t0
+            int bk = (base + k) * 8
+            ptr_store_f64(g_coeffs, bk, ptr_load_f64(g_coeffs, bk) + dv * tk)
+            du = du + ptr_load_f64(coeffs, bk) * cast(k, float) * U1
+            t0 = t1
+            t1 = tk
+            float Uk = 2.0 * u * U1 - U0
+            U0 = U1
+            U1 = Uk
+            k += 1
+        }
+
+        int pair = i ^ 1
+        float dz_gate = ptr_load_f64(darg_buf, pair * 8) * ptr_load_f64(gamma, (ld + pair) * 8)
+        float dz = dv * du * (1.0 - u * u) + dz_gate
+        float eta = _dsko_sigmoid(ptr_load_f64(haar_xi, loff))
+        float wf = ptr_load_f64(cache_w, coff) - ptr_load_f64(cache_f, coff)
+        ptr_store_f64(g_xi, loff, ptr_load_f64(g_xi, loff) + dz * wf * eta * (1.0 - eta))
+        ptr_store_f64(dz_f, off, (1.0 - eta) * dz)
+        ptr_store_f64(dz_w, off, eta * dz)
+        i += 1
+    }
+
+    _dsko_fwht_norm_inplace(dz_f, d)
+    _dsko_haar_adj_ptr(dz_w, gp_w, d)
+
+    float rms = ptr_load_f64(cache_rms, r_off * 8)
+    float inv_rms = 1.0 / rms
+    float dot = 0.0
+    i = 0
+    while (i < d) {
+        int off = i * 8
+        int loff = (ld + i) * 8
+        int coff = (c_off + i) * 8
+        float gp = ptr_load_f64(dz_f, off) + ptr_load_f64(gp_w, off)
+        float xn = ptr_load_f64(cache_xn, coff)
+        ptr_store_f64(g_dpre, loff, ptr_load_f64(g_dpre, loff) + gp * xn)
+        float gxn = gp * ptr_load_f64(d_pre, loff)
+        ptr_store_f64(gxn_buf, off, gxn)
+        dot = dot + gxn * xn
+        i += 1
+    }
+    float coeff = dot / cast(d, float)
+    i = 0
+    while (i < d) {
+        int off = i * 8
+        int loff = (ld + i) * 8
+        int coff = (c_off + i) * 8
+        float gxn = ptr_load_f64(gxn_buf, off)
+        float xn = ptr_load_f64(cache_xn, coff)
+        float gx_rms = (gxn - coeff * xn) * inv_rms
+        ptr_store_f64(dx_out, off, gx_rms + ptr_load_f64(alpha, loff) * ptr_load_f64(dy, off))
+        i += 1
+    }
+}
+
+fn _dsko_ptr_eval_lm(
+    ptr emb, ptr out_bias,
+    ptr fw_a, ptr fw_b, ptr fw_dk, ptr fw_dv, ptr fw_gm,
+    ptr d_pre, ptr coeffs, ptr gamma, ptr alpha, ptr haar_xi,
+    int v_sz, int d, int nl, int deg,
+    list<int> tokens, list<int> targets,
+    ptr state, ptr h1, ptr h2, ptr logits,
+    ptr p_buf, ptr f_buf, ptr w_buf, ptr vh_f, ptr vh_w, ptr w_adj,
+    ptr tmp_cx, ptr tmp_cxn, ptr tmp_cf, ptr tmp_cw,
+    ptr tmp_cz, ptr tmp_cu, ptr tmp_cv, ptr tmp_cs, ptr tmp_rms,
+    ptr metrics_out
+) {
+    float z0 = 0.0
+    int t_len = tokens.length()
+    if (t_len <= 0) {
+        ptr_store_f64(metrics_out, 0, z0)
+        ptr_store_f64(metrics_out, 8, z0)
+        return
+    }
+    _dsko_ptr_zero(state, d)
+    float total_loss = 0.0
+    int correct = 0
+    int t = 0
+    while (t < t_len) {
+        int tok = tokens[t]
+        int e_base = tok * d
+        int i = 0
+        while (i < d) {
+            ptr_store_f64(h1, i * 8, ptr_load_f64(emb, (e_base + i) * 8))
+            i += 1
+        }
+        _dsko_ptr_fw_step(fw_a, fw_b, fw_dk, fw_dv, fw_gm, h1, state, h2, d)
+        int l = 0
+        while (l < nl) {
+            if ((l & 1) == 0) {
+                _dsko_ptr_layer_fwd(d_pre, coeffs, gamma, alpha, haar_xi, l, d, deg, h2, h1,
+                    p_buf, f_buf, w_buf, vh_f, vh_w, w_adj,
+                    tmp_cx, tmp_cxn, tmp_cf, tmp_cw, tmp_cz, tmp_cu, tmp_cv, tmp_cs, 0, tmp_rms, 0)
+            } else {
+                _dsko_ptr_layer_fwd(d_pre, coeffs, gamma, alpha, haar_xi, l, d, deg, h1, h2,
+                    p_buf, f_buf, w_buf, vh_f, vh_w, w_adj,
+                    tmp_cx, tmp_cxn, tmp_cf, tmp_cw, tmp_cz, tmp_cu, tmp_cv, tmp_cs, 0, tmp_rms, 0)
+            }
+            l += 1
+        }
+        ptr y_ptr = h2
+        if ((nl & 1) == 1) { y_ptr = h1 }
+        float max_l = -1e30
+        int best_v = 0
+        int v = 0
+        while (v < v_sz) {
+            int base = v * d
+            float acc = ptr_load_f64(out_bias, v * 8)
+            i = 0
+            while (i < d) {
+                acc = acc + ptr_load_f64(y_ptr, i * 8) * ptr_load_f64(emb, (base + i) * 8)
+                i += 1
+            }
+            ptr_store_f64(logits, v * 8, acc)
+            if (acc > max_l) {
+                max_l = acc
+                best_v = v
+            }
+            v += 1
+        }
+        int target = targets[t]
+        if (best_v == target) { correct += 1 }
+        float sum_e = 0.0
+        v = 0
+        while (v < v_sz) {
+            sum_e = sum_e + exp(ptr_load_f64(logits, v * 8) - max_l)
+            v += 1
+        }
+        total_loss = total_loss - ((ptr_load_f64(logits, target * 8) - max_l) - ln(sum_e))
+        t += 1
+    }
+    ptr_store_f64(metrics_out, 0, total_loss / cast(t_len, float))
+    ptr_store_f64(metrics_out, 8, cast(correct, float) / cast(t_len, float))
+}
+
+// High-speed Zero-GC Arena Trainer for DskoV3LM.
+// Runs `epochs` epochs of exact BPTT + Selective Sobolev AdamW + O(1) bias correction
+// over `train_in`/`train_tg` in chunks of `seq_len`, evaluates on `val_in`/`val_tg`,
+// and restores the BEST validation checkpoint into `lm` before returning.
+// Returns [best_val_loss, best_val_acc, final_tr_loss, final_tr_acc, total_tokens_trained].
+fn dsko_v3_lm_train_arena(
+    DskoV3LM lm,
+    list<int> train_in,
+    list<int> train_tg,
+    list<int> val_in,
+    list<int> val_tg,
+    int epochs,
+    int seq_len,
+    int max_steps_per_epoch,
+    float base_lr,
+    float min_lr,
+    float wd_cheb,
+    float max_grad_norm,
+    int eval_every,
+    int t_start_ms
+) -> list<float> {
+    int v_sz = lm.vocab
+    int d = lm.dim
+    int nl = lm.num_layers
+    int deg = lm.degree
+    int stride = deg + 1
+    int emb_sz = v_sz * d
+    int ld_sz = nl * d
+    int lc_sz = nl * d * stride
+    int cache_sz = seq_len * nl * d
+    int rms_sz = seq_len * nl
+    int tr_len = train_in.length()
+    float best_va_loss = 1e30
+    float best_va_acc = 0.0
+    float last_tr_loss = 0.0
+    float last_tr_acc = 0.0
+    int total_tokens = 0
+    int total_steps = epochs * max_steps_per_epoch
+
+    region {
+        // Weights + best checkpoint snapshot
+        ptr emb = lane_alloc(0, emb_sz * 8)
+        ptr out_bias = lane_alloc(0, v_sz * 8)
+        ptr fw_a = lane_alloc(0, d * 8)
+        ptr fw_b = lane_alloc(0, d * 8)
+        ptr fw_dk = lane_alloc(0, d * 8)
+        ptr fw_dv = lane_alloc(0, d * 8)
+        ptr fw_gm = lane_alloc(0, d * 8)
+        ptr d_pre = lane_alloc(0, ld_sz * 8)
+        ptr coeffs = lane_alloc(0, lc_sz * 8)
+        ptr gamma = lane_alloc(0, ld_sz * 8)
+        ptr alpha = lane_alloc(0, ld_sz * 8)
+        ptr haar_xi = lane_alloc(0, ld_sz * 8)
+
+        ptr best_emb = lane_alloc(0, emb_sz * 8)
+        ptr best_bias = lane_alloc(0, v_sz * 8)
+        ptr best_fwa = lane_alloc(0, d * 8)
+        ptr best_fwb = lane_alloc(0, d * 8)
+        ptr best_fwdk = lane_alloc(0, d * 8)
+        ptr best_fwdv = lane_alloc(0, d * 8)
+        ptr best_fwgm = lane_alloc(0, d * 8)
+        ptr best_dpre = lane_alloc(0, ld_sz * 8)
+        ptr best_coeffs = lane_alloc(0, lc_sz * 8)
+        ptr best_gamma = lane_alloc(0, ld_sz * 8)
+        ptr best_alpha = lane_alloc(0, ld_sz * 8)
+        ptr best_xi = lane_alloc(0, ld_sz * 8)
+
+        // Gradients
+        ptr g_emb = lane_alloc(0, emb_sz * 8)
+        ptr g_bias = lane_alloc(0, v_sz * 8)
+        ptr g_fwa = lane_alloc(0, d * 8)
+        ptr g_fwb = lane_alloc(0, d * 8)
+        ptr g_fwdk = lane_alloc(0, d * 8)
+        ptr g_fwdv = lane_alloc(0, d * 8)
+        ptr g_fwgm = lane_alloc(0, d * 8)
+        ptr g_dpre = lane_alloc(0, ld_sz * 8)
+        ptr g_coeffs = lane_alloc(0, lc_sz * 8)
+        ptr g_gamma = lane_alloc(0, ld_sz * 8)
+        ptr g_alpha = lane_alloc(0, ld_sz * 8)
+        ptr g_xi = lane_alloc(0, ld_sz * 8)
+
+        // Adam moments (m, v)
+        ptr m_emb = lane_alloc(0, emb_sz * 8)
+        ptr v_emb = lane_alloc(0, emb_sz * 8)
+        ptr m_bias = lane_alloc(0, v_sz * 8)
+        ptr v_bias = lane_alloc(0, v_sz * 8)
+        ptr m_fwa = lane_alloc(0, d * 8)
+        ptr v_fwa = lane_alloc(0, d * 8)
+        ptr m_fwb = lane_alloc(0, d * 8)
+        ptr v_fwb = lane_alloc(0, d * 8)
+        ptr m_fwdk = lane_alloc(0, d * 8)
+        ptr v_fwdk = lane_alloc(0, d * 8)
+        ptr m_fwdv = lane_alloc(0, d * 8)
+        ptr v_fwdv = lane_alloc(0, d * 8)
+        ptr m_fwgm = lane_alloc(0, d * 8)
+        ptr v_fwgm = lane_alloc(0, d * 8)
+        ptr m_dpre = lane_alloc(0, ld_sz * 8)
+        ptr v_dpre = lane_alloc(0, ld_sz * 8)
+        ptr m_coeffs = lane_alloc(0, lc_sz * 8)
+        ptr v_coeffs = lane_alloc(0, lc_sz * 8)
+        ptr m_gamma = lane_alloc(0, ld_sz * 8)
+        ptr v_gamma = lane_alloc(0, ld_sz * 8)
+        ptr m_alpha = lane_alloc(0, ld_sz * 8)
+        ptr v_alpha = lane_alloc(0, ld_sz * 8)
+        ptr m_xi = lane_alloc(0, ld_sz * 8)
+        ptr v_xi = lane_alloc(0, ld_sz * 8)
+
+        // Sequence-level caches
+        ptr e_hist = lane_alloc(0, seq_len * d * 8)
+        ptr s_hist = lane_alloc(0, seq_len * d * 8)
+        ptr k_hist = lane_alloc(0, seq_len * d * 8)
+        ptr val_hist = lane_alloc(0, seq_len * d * 8)
+        ptr y_hist = lane_alloc(0, seq_len * d * 8)
+        ptr cx = lane_alloc(0, cache_sz * 8)
+        ptr cxn = lane_alloc(0, cache_sz * 8)
+        ptr cf = lane_alloc(0, cache_sz * 8)
+        ptr cw = lane_alloc(0, cache_sz * 8)
+        ptr cz = lane_alloc(0, cache_sz * 8)
+        ptr cu = lane_alloc(0, cache_sz * 8)
+        ptr cv = lane_alloc(0, cache_sz * 8)
+        ptr cs = lane_alloc(0, cache_sz * 8)
+        ptr crms = lane_alloc(0, rms_sz * 8)
+
+        // Scratch buffers
+        ptr state = lane_alloc(0, d * 8)
+        ptr ds_next = lane_alloc(0, d * 8)
+        ptr h1 = lane_alloc(0, d * 8)
+        ptr h2 = lane_alloc(0, d * 8)
+        ptr dy_a = lane_alloc(0, d * 8)
+        ptr dy_b = lane_alloc(0, d * 8)
+        ptr p_buf = lane_alloc(0, d * 8)
+        ptr f_buf = lane_alloc(0, d * 8)
+        ptr w_buf = lane_alloc(0, d * 8)
+        ptr vh_f = lane_alloc(0, d * 8)
+        ptr vh_w = lane_alloc(0, d * 8)
+        ptr w_adj = lane_alloc(0, d * 8)
+        ptr darg_buf = lane_alloc(0, d * 8)
+        ptr dv_buf = lane_alloc(0, d * 8)
+        ptr logits = lane_alloc(0, v_sz * 8)
+        ptr probs = lane_alloc(0, v_sz * 8)
+
+        // Copy initial weights into arena
+        _dsko_copy_list_to_ptr(lm.emb, emb, 0)
+        _dsko_copy_list_to_ptr(lm.out_bias, out_bias, 0)
+        _dsko_copy_list_to_ptr(lm.mem.a, fw_a, 0)
+        _dsko_copy_list_to_ptr(lm.mem.b, fw_b, 0)
+        _dsko_copy_list_to_ptr(lm.mem.d_k, fw_dk, 0)
+        _dsko_copy_list_to_ptr(lm.mem.d_v, fw_dv, 0)
+        _dsko_copy_list_to_ptr(lm.mem.g_m, fw_gm, 0)
+        _dsko_copy_list_to_ptr(lm.m_emb, m_emb, 0)
+        _dsko_copy_list_to_ptr(lm.v_emb, v_emb, 0)
+        _dsko_copy_list_to_ptr(lm.m_bias, m_bias, 0)
+        _dsko_copy_list_to_ptr(lm.v_bias, v_bias, 0)
+        _dsko_copy_list_to_ptr(lm.m_fw_a, m_fwa, 0)
+        _dsko_copy_list_to_ptr(lm.v_fw_a, v_fwa, 0)
+        _dsko_copy_list_to_ptr(lm.m_fw_b, m_fwb, 0)
+        _dsko_copy_list_to_ptr(lm.v_fw_b, v_fwb, 0)
+        _dsko_copy_list_to_ptr(lm.m_fw_dk, m_fwdk, 0)
+        _dsko_copy_list_to_ptr(lm.v_fw_dk, v_fwdk, 0)
+        _dsko_copy_list_to_ptr(lm.m_fw_dv, m_fwdv, 0)
+        _dsko_copy_list_to_ptr(lm.v_fw_dv, v_fwdv, 0)
+        _dsko_copy_list_to_ptr(lm.m_fw_gm, m_fwgm, 0)
+        _dsko_copy_list_to_ptr(lm.v_fw_gm, v_fwgm, 0)
+
+        int l = 0
+        while (l < nl) {
+            DskoV3Layer lay = lm.layers[l]
+            _dsko_copy_list_to_ptr(lay.d_pre, d_pre, l * d)
+            _dsko_copy_list_to_ptr(lay.coeffs, coeffs, l * d * stride)
+            _dsko_copy_list_to_ptr(lay.gamma, gamma, l * d)
+            _dsko_copy_list_to_ptr(lay.alpha, alpha, l * d)
+            _dsko_copy_list_to_ptr(lay.haar_xi, haar_xi, l * d)
+            _dsko_copy_list_to_ptr(lm.m_dpre[l], m_dpre, l * d)
+            _dsko_copy_list_to_ptr(lm.v_dpre[l], v_dpre, l * d)
+            _dsko_copy_list_to_ptr(lm.m_coeffs[l], m_coeffs, l * d * stride)
+            _dsko_copy_list_to_ptr(lm.v_coeffs[l], v_coeffs, l * d * stride)
+            _dsko_copy_list_to_ptr(lm.m_gamma[l], m_gamma, l * d)
+            _dsko_copy_list_to_ptr(lm.v_gamma[l], v_gamma, l * d)
+            _dsko_copy_list_to_ptr(lm.m_alpha[l], m_alpha, l * d)
+            _dsko_copy_list_to_ptr(lm.v_alpha[l], v_alpha, l * d)
+            _dsko_copy_list_to_ptr(lm.m_xi[l], m_xi, l * d)
+            _dsko_copy_list_to_ptr(lm.v_xi[l], v_xi, l * d)
+            l += 1
+        }
+
+        // Initial snapshot
+        _dsko_ptr_copy(emb, best_emb, emb_sz)
+        _dsko_ptr_copy(out_bias, best_bias, v_sz)
+        _dsko_ptr_copy(fw_a, best_fwa, d)
+        _dsko_ptr_copy(fw_b, best_fwb, d)
+        _dsko_ptr_copy(fw_dk, best_fwdk, d)
+        _dsko_ptr_copy(fw_dv, best_fwdv, d)
+        _dsko_ptr_copy(fw_gm, best_fwgm, d)
+        _dsko_ptr_copy(d_pre, best_dpre, ld_sz)
+        _dsko_ptr_copy(coeffs, best_coeffs, lc_sz)
+        _dsko_ptr_copy(gamma, best_gamma, ld_sz)
+        _dsko_ptr_copy(alpha, best_alpha, ld_sz)
+        _dsko_ptr_copy(haar_xi, best_xi, ld_sz)
+
+        // Initial eval
+        ptr ev_buf = lane_alloc(0, 16)
+        _dsko_ptr_eval_lm(
+            emb, out_bias, fw_a, fw_b, fw_dk, fw_dv, fw_gm,
+            d_pre, coeffs, gamma, alpha, haar_xi,
+            v_sz, d, nl, deg, val_in, val_tg,
+            state, h1, h2, logits, p_buf, f_buf, w_buf, vh_f, vh_w, w_adj,
+            cx, cxn, cf, cw, cz, cu, cv, cs, crms, ev_buf
+        )
+        float ev0_loss = ptr_load_f64(ev_buf, 0)
+        float ev0_acc = ptr_load_f64(ev_buf, 8)
+        best_va_loss = ev0_loss
+        best_va_acc = ev0_acc
+        print("step 0 | va_loss=" + cast(ev0_loss, str) + " | va_ppl=" + cast(exp(ev0_loss), str) + " | va_acc=" + cast(ev0_acc * 100.0, str) + "% | " + cast(now_ms() - t_start_ms, str) + "ms")
+
+        int g_step = 0
+        int rng = 20270101
+        float b1 = 0.9
+        float b2 = 0.999
+        float eps = 1e-8
+
+        int ep = 1
+        while (ep <= epochs) {
+            float ep_loss = 0.0
+            int ep_correct = 0
+            int ep_toks = 0
+            int s_idx = 0
+            while (s_idx < max_steps_per_epoch) {
+                float lr_now = dsko_cosine_lr(base_lr, min_lr, g_step, total_steps)
+                rng = _dsko_lcg_next(rng)
+                int max_start = tr_len - seq_len
+                int pos = 0
+                if (max_start > 0) {
+                    pos = rng % max_start
+                }
+                int t_len = seq_len
+                if (pos + t_len > tr_len) { t_len = tr_len - pos }
+
+                // Zero gradients
+                _dsko_ptr_zero(g_emb, emb_sz)
+                _dsko_ptr_zero(g_bias, v_sz)
+                _dsko_ptr_zero(g_fwa, d)
+                _dsko_ptr_zero(g_fwb, d)
+                _dsko_ptr_zero(g_fwdk, d)
+                _dsko_ptr_zero(g_fwdv, d)
+                _dsko_ptr_zero(g_fwgm, d)
+                _dsko_ptr_zero(g_dpre, ld_sz)
+                _dsko_ptr_zero(g_coeffs, lc_sz)
+                _dsko_ptr_zero(g_gamma, ld_sz)
+                _dsko_ptr_zero(g_alpha, ld_sz)
+                _dsko_ptr_zero(g_xi, ld_sz)
+                _dsko_ptr_zero(state, d)
+
+                // Forward pass over chunk
+                int t = 0
+                while (t < t_len) {
+                    int tok = train_in[pos + t]
+                    int e_base = tok * d
+                    int td = t * d
+                    int i = 0
+                    while (i < d) {
+                        int off = i * 8
+                        int toff = (td + i) * 8
+                        float xi = ptr_load_f64(emb, (e_base + i) * 8)
+                        float lam = _dsko_sigmoid(ptr_load_f64(fw_a, off))
+                        float beta = lam * _dsko_sigmoid(ptr_load_f64(fw_b, off))
+                        float kt = tanh(ptr_load_f64(fw_dk, off) * xi)
+                        float vt = ptr_load_f64(fw_dv, off) * xi
+                        float rho = lam - beta * kt * kt
+                        float st = rho * ptr_load_f64(state, off) + beta * kt * vt
+                        ptr_store_f64(state, off, st)
+                        ptr_store_f64(e_hist, toff, xi)
+                        ptr_store_f64(s_hist, toff, st)
+                        ptr_store_f64(k_hist, toff, kt)
+                        ptr_store_f64(val_hist, toff, vt)
+                        ptr_store_f64(h2, off, xi + ptr_load_f64(fw_gm, off) * st)
+                        i += 1
+                    }
+                    l = 0
+                    while (l < nl) {
+                        int c_off = (t * nl + l) * d
+                        int r_off = t * nl + l
+                        if ((l & 1) == 0) {
+                            _dsko_ptr_layer_fwd(d_pre, coeffs, gamma, alpha, haar_xi, l, d, deg, h2, h1,
+                                p_buf, f_buf, w_buf, vh_f, vh_w, w_adj,
+                                cx, cxn, cf, cw, cz, cu, cv, cs, c_off, crms, r_off)
+                        } else {
+                            _dsko_ptr_layer_fwd(d_pre, coeffs, gamma, alpha, haar_xi, l, d, deg, h1, h2,
+                                p_buf, f_buf, w_buf, vh_f, vh_w, w_adj,
+                                cx, cxn, cf, cw, cz, cu, cv, cs, c_off, crms, r_off)
+                        }
+                        l += 1
+                    }
+                    ptr y_ptr = h2
+                    if ((nl & 1) == 1) { y_ptr = h1 }
+                    i = 0
+                    while (i < d) {
+                        ptr_store_f64(y_hist, (td + i) * 8, ptr_load_f64(y_ptr, i * 8))
+                        i += 1
+                    }
+                    t += 1
+                }
+
+                // Reverse-time BPTT
+                _dsko_ptr_zero(ds_next, d)
+                float inv_t = 1.0 / cast(t_len, float)
+                float ch_loss = 0.0
+                int ch_corr = 0
+                t = t_len - 1
+                while (t >= 0) {
+                    int td = t * d
+                    int target = train_tg[pos + t]
+                    float max_l = -1e30
+                    int best_v = 0
+                    int v = 0
+                    while (v < v_sz) {
+                        int base = v * d
+                        float acc = ptr_load_f64(out_bias, v * 8)
+                        int i = 0
+                        while (i < d) {
+                            acc = acc + ptr_load_f64(y_hist, (td + i) * 8) * ptr_load_f64(emb, (base + i) * 8)
+                            i += 1
+                        }
+                        ptr_store_f64(logits, v * 8, acc)
+                        if (acc > max_l) {
+                            max_l = acc
+                            best_v = v
+                        }
+                        v += 1
+                    }
+                    if (best_v == target) { ch_corr += 1 }
+                    float sum_e = 0.0
+                    v = 0
+                    while (v < v_sz) {
+                        float ev = exp(ptr_load_f64(logits, v * 8) - max_l)
+                        ptr_store_f64(probs, v * 8, ev)
+                        sum_e = sum_e + ev
+                        v += 1
+                    }
+                    float inv_sum = 1.0 / sum_e
+                    float p_tgt = ptr_load_f64(probs, target * 8) * inv_sum
+                    ch_loss = ch_loss - ln(p_tgt + 1e-12)
+
+                    _dsko_ptr_zero(dy_a, d)
+                    v = 0
+                    while (v < v_sz) {
+                        float pv = ptr_load_f64(probs, v * 8) * inv_sum
+                        float dov = pv
+                        if (v == target) { dov = dov - 1.0 }
+                        dov = dov * inv_t
+                        ptr_store_f64(g_bias, v * 8, ptr_load_f64(g_bias, v * 8) + dov)
+                        int base = v * d
+                        int i = 0
+                        while (i < d) {
+                            int eoff = (base + i) * 8
+                            float yi = ptr_load_f64(y_hist, (td + i) * 8)
+                            ptr_store_f64(g_emb, eoff, ptr_load_f64(g_emb, eoff) + dov * yi)
+                            ptr_store_f64(dy_a, i * 8, ptr_load_f64(dy_a, i * 8) + dov * ptr_load_f64(emb, eoff))
+                            i += 1
+                        }
+                        v += 1
+                    }
+
+                    // Backward through L DSKO-v3 layers
+                    l = nl - 1
+                    while (l >= 0) {
+                        int c_off = (t * nl + l) * d
+                        int r_off = t * nl + l
+                        int rev_step = (nl - 1) - l
+                        if ((rev_step & 1) == 0) {
+                            _dsko_ptr_layer_bwd(d_pre, coeffs, gamma, alpha, haar_xi,
+                                g_dpre, g_coeffs, g_gamma, g_alpha, g_xi,
+                                l, d, deg, dy_a, dy_b,
+                                p_buf, f_buf, w_buf, vh_f, vh_w, w_adj, darg_buf, dv_buf,
+                                cx, cxn, cf, cw, cz, cu, cv, cs, c_off, crms, r_off)
+                        } else {
+                            _dsko_ptr_layer_bwd(d_pre, coeffs, gamma, alpha, haar_xi,
+                                g_dpre, g_coeffs, g_gamma, g_alpha, g_xi,
+                                l, d, deg, dy_b, dy_a,
+                                p_buf, f_buf, w_buf, vh_f, vh_w, w_adj, darg_buf, dv_buf,
+                                cx, cxn, cf, cw, cz, cu, cv, cs, c_off, crms, r_off)
+                        }
+                        l -= 1
+                    }
+                    ptr dh_ptr = dy_a
+                    if ((nl & 1) == 1) { dh_ptr = dy_b }
+
+                    // Backward through Fast-Weight online delta rule
+                    int tok = train_in[pos + t]
+                    int e_base = tok * d
+                    int i = 0
+                    while (i < d) {
+                        int off = i * 8
+                        int toff = (td + i) * 8
+                        float dh0 = ptr_load_f64(dh_ptr, off)
+                        float lam = _dsko_sigmoid(ptr_load_f64(fw_a, off))
+                        float sig_b = _dsko_sigmoid(ptr_load_f64(fw_b, off))
+                        float beta = lam * sig_b
+                        float kt = ptr_load_f64(k_hist, toff)
+                        float vt = ptr_load_f64(val_hist, toff)
+                        float xi = ptr_load_f64(e_hist, toff)
+                        float st = ptr_load_f64(s_hist, toff)
+                        float s_prev = 0.0
+                        if (t > 0) {
+                            s_prev = ptr_load_f64(s_hist, ((t - 1) * d + i) * 8)
+                        }
+                        float rho = lam - beta * kt * kt
+                        float ds_tot = ptr_load_f64(ds_next, off) + dh0 * ptr_load_f64(fw_gm, off)
+                        ptr_store_f64(g_fwgm, off, ptr_load_f64(g_fwgm, off) + dh0 * st)
+                        float d_rho = ds_tot * s_prev
+                        float d_beta = ds_tot * (kt * vt - kt * kt * s_prev)
+                        float d_lam = d_rho + d_beta * sig_b
+                        ptr_store_f64(g_fwa, off, ptr_load_f64(g_fwa, off) + d_lam * lam * (1.0 - lam))
+                        ptr_store_f64(g_fwb, off, ptr_load_f64(g_fwb, off) + d_beta * lam * sig_b * (1.0 - sig_b))
+                        float d_kt = ds_tot * beta * (vt - 2.0 * kt * s_prev)
+                        float d_vt = ds_tot * beta * kt
+                        float dtanh = 1.0 - kt * kt
+                        ptr_store_f64(g_fwdk, off, ptr_load_f64(g_fwdk, off) + d_kt * dtanh * xi)
+                        ptr_store_f64(g_fwdv, off, ptr_load_f64(g_fwdv, off) + d_vt * xi)
+                        float de = dh0 + d_kt * dtanh * ptr_load_f64(fw_dk, off) + d_vt * ptr_load_f64(fw_dv, off)
+                        int eoff = (e_base + i) * 8
+                        ptr_store_f64(g_emb, eoff, ptr_load_f64(g_emb, eoff) + de)
+                        ptr_store_f64(ds_next, off, ds_tot * rho)
+                        i += 1
+                    }
+                    t -= 1
+                }
+
+                // Global L2 gradient norm clipping
+                if (max_grad_norm > 0.0) {
+                    float g_sq = _dsko_ptr_sum_sq(g_emb, emb_sz)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_bias, v_sz)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_fwa, d)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_fwb, d)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_fwdk, d)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_fwdv, d)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_fwgm, d)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_dpre, ld_sz)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_coeffs, lc_sz)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_gamma, ld_sz)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_alpha, ld_sz)
+                    g_sq = g_sq + _dsko_ptr_sum_sq(g_xi, ld_sz)
+                    float gnorm = sqrt(g_sq)
+                    if (gnorm > max_grad_norm and gnorm > 0.0) {
+                        float sc = max_grad_norm / gnorm
+                        _dsko_ptr_scale(g_emb, emb_sz, sc)
+                        _dsko_ptr_scale(g_bias, v_sz, sc)
+                        _dsko_ptr_scale(g_fwa, d, sc)
+                        _dsko_ptr_scale(g_fwb, d, sc)
+                        _dsko_ptr_scale(g_fwdk, d, sc)
+                        _dsko_ptr_scale(g_fwdv, d, sc)
+                        _dsko_ptr_scale(g_fwgm, d, sc)
+                        _dsko_ptr_scale(g_dpre, ld_sz, sc)
+                        _dsko_ptr_scale(g_coeffs, lc_sz, sc)
+                        _dsko_ptr_scale(g_gamma, ld_sz, sc)
+                        _dsko_ptr_scale(g_alpha, ld_sz, sc)
+                        _dsko_ptr_scale(g_xi, ld_sz, sc)
+                    }
+                }
+
+                // O(1) incremental Adam bias correction + Selective Sobolev AdamW
+                lm.adam_t = lm.adam_t + 1
+                lm.b1_pow = lm.b1_pow * b1
+                lm.b2_pow = lm.b2_pow * b2
+                float bc1 = 1.0 - lm.b1_pow
+                float bc2 = 1.0 - lm.b2_pow
+
+                _dsko_ptr_adamw(emb, g_emb, m_emb, v_emb, emb_sz, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(out_bias, g_bias, m_bias, v_bias, v_sz, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(fw_a, g_fwa, m_fwa, v_fwa, d, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(fw_b, g_fwb, m_fwb, v_fwb, d, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(fw_dk, g_fwdk, m_fwdk, v_fwdk, d, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(fw_dv, g_fwdv, m_fwdv, v_fwdv, d, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(fw_gm, g_fwgm, m_fwgm, v_fwgm, d, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(d_pre, g_dpre, m_dpre, v_dpre, ld_sz, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_sobolev_adamw_coeffs(coeffs, g_coeffs, m_coeffs, v_coeffs, nl, d, deg, lr_now, wd_cheb, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(gamma, g_gamma, m_gamma, v_gamma, ld_sz, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(alpha, g_alpha, m_alpha, v_alpha, ld_sz, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+                _dsko_ptr_adamw(haar_xi, g_xi, m_xi, v_xi, ld_sz, lr_now, 0.0, b1, b2, bc1, bc2, eps)
+
+                ep_loss = ep_loss + ch_loss
+                ep_correct = ep_correct + ch_corr
+                ep_toks = ep_toks + t_len
+                total_tokens = total_tokens + t_len
+                g_step += 1
+                s_idx += 1
+            }
+
+            last_tr_loss = ep_loss / cast(ep_toks, float)
+            last_tr_acc = cast(ep_correct, float) / cast(ep_toks, float)
+
+            if (ep == 1 or ep == epochs or (eval_every > 0 and ep % eval_every == 0)) {
+                _dsko_ptr_eval_lm(
+                    emb, out_bias, fw_a, fw_b, fw_dk, fw_dv, fw_gm,
+                    d_pre, coeffs, gamma, alpha, haar_xi,
+                    v_sz, d, nl, deg, val_in, val_tg,
+                    state, h1, h2, logits, p_buf, f_buf, w_buf, vh_f, vh_w, w_adj,
+                    cx, cxn, cf, cw, cz, cu, cv, cs, crms, ev_buf
+                )
+                float ev_loss = ptr_load_f64(ev_buf, 0)
+                float ev_acc = ptr_load_f64(ev_buf, 8)
+                str mark = ""
+                if (ev_loss < best_va_loss) {
+                    best_va_loss = ev_loss
+                    best_va_acc = ev_acc
+                    _dsko_ptr_copy(emb, best_emb, emb_sz)
+                    _dsko_ptr_copy(out_bias, best_bias, v_sz)
+                    _dsko_ptr_copy(fw_a, best_fwa, d)
+                    _dsko_ptr_copy(fw_b, best_fwb, d)
+                    _dsko_ptr_copy(fw_dk, best_fwdk, d)
+                    _dsko_ptr_copy(fw_dv, best_fwdv, d)
+                    _dsko_ptr_copy(fw_gm, best_fwgm, d)
+                    _dsko_ptr_copy(d_pre, best_dpre, ld_sz)
+                    _dsko_ptr_copy(coeffs, best_coeffs, lc_sz)
+                    _dsko_ptr_copy(gamma, best_gamma, ld_sz)
+                    _dsko_ptr_copy(alpha, best_alpha, ld_sz)
+                    _dsko_ptr_copy(haar_xi, best_xi, ld_sz)
+                    mark = " *BEST*"
+                }
+                int el_ms = now_ms() - t_start_ms
+                float tps = 0.0
+                if (el_ms > 0) {
+                    tps = cast(total_tokens, float) * 1000.0 / cast(el_ms, float)
+                }
+                print(
+                    "ep " + cast(ep, str) + "/" + cast(epochs, str) +
+                    " (step " + cast(g_step, str) + ")" +
+                    " | tr_loss=" + cast(last_tr_loss, str) +
+                    " tr_ppl=" + cast(exp(last_tr_loss), str) +
+                    " tr_acc=" + cast(last_tr_acc * 100.0, str) + "%" +
+                    " | va_loss=" + cast(ev_loss, str) +
+                    " va_ppl=" + cast(exp(ev_loss), str) +
+                    " va_acc=" + cast(ev_acc * 100.0, str) + "%" +
+                    " | tok/s=" + cast(cast(tps, int), str) +
+                    " | " + cast(el_ms, str) + "ms" + mark
+                )
+            }
+            ep += 1
+        }
+
+        // Restore BEST validation checkpoint back into `lm`
+        _dsko_copy_ptr_to_list(best_emb, 0, lm.emb, emb_sz)
+        _dsko_copy_ptr_to_list(best_bias, 0, lm.out_bias, v_sz)
+        _dsko_copy_ptr_to_list(best_fwa, 0, lm.mem.a, d)
+        _dsko_copy_ptr_to_list(best_fwb, 0, lm.mem.b, d)
+        _dsko_copy_ptr_to_list(best_fwdk, 0, lm.mem.d_k, d)
+        _dsko_copy_ptr_to_list(best_fwdv, 0, lm.mem.d_v, d)
+        _dsko_copy_ptr_to_list(best_fwgm, 0, lm.mem.g_m, d)
+        l = 0
+        while (l < nl) {
+            DskoV3Layer lay = lm.layers[l]
+            _dsko_copy_ptr_to_list(best_dpre, l * d, lay.d_pre, d)
+            _dsko_copy_ptr_to_list(best_coeffs, l * d * stride, lay.coeffs, d * stride)
+            _dsko_copy_ptr_to_list(best_gamma, l * d, lay.gamma, d)
+            _dsko_copy_ptr_to_list(best_alpha, l * d, lay.alpha, d)
+            _dsko_copy_ptr_to_list(best_xi, l * d, lay.haar_xi, d)
+            l += 1
+        }
+    }
+
+    list<float> summary = []
+    summary.push(best_va_loss)
+    summary.push(best_va_acc)
+    summary.push(last_tr_loss)
+    summary.push(last_tr_acc)
+    summary.push(cast(total_tokens, float))
+    return summary
+}

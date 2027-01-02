@@ -879,6 +879,7 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "print" | "printn" => Some((1, usize::MAX)),
         "free" => Some((1, 1)),
         "panic" => Some((1, 1)),
+        "well_trap" => Some((2, 2)),
         "set" => Some((2, 2)),
         "input" => Some((0, 1)),
         "file_read" | "file_read_ex" | "file_exists" | "file_list" => Some((1, 1)),
@@ -897,7 +898,7 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "error" => Some((1, 1)),
         "json_parse" | "json_encode" => Some((1, 1)),
         "json_object_new" | "json_array_new" | "json_null_new" => Some((0, 0)),
-        "json_string_new" | "json_int_new" | "json_bool_new" => Some((1, 1)),
+        "json_string_new" | "json_int_new" | "json_float_new" | "json_bool_new" => Some((1, 1)),
         "json_set" => Some((3, 3)),
         "json_push" => Some((2, 2)),
         "http_get" => Some((1, 1)),
@@ -919,6 +920,10 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "ptr_int" | "int_ptr" | "ptr_alloc" | "ptr_free" => Some((1, 1)),
         "ptr_load" | "ptr_load_byte" | "ptr_load_f64" | "ptr_load_str" => Some((2, 2)),
         "ptr_store" | "ptr_store_byte" | "ptr_store_f64" | "ptr_store_str" => Some((3, 3)),
+        "gemm_f64" | "ntt_conv_i64" => Some((6, 6)),
+        "fwht_f64" => Some((2, 2)),
+        "tmac_pack_ternary" => Some((4, 4)),
+        "tmac_gemv_f64" => Some((6, 6)),
         "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64" | "raw_load_ptr" => Some((2, 2)),
         "raw_store_u8" | "raw_store_i32" | "raw_store_i64" | "raw_store_ptr" => Some((3, 3)),
         "raw_mem_copy" | "raw_mem_fill" => Some((3, 3)),
@@ -1099,7 +1104,7 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
                 }
                 Item::Extension(e) => {
                     let ext_key = extension_key(&e.ty);
-                    let self_ty = ast_to_type(&e.ty);
+                    let self_ty = resolve_type_ast(&e.ty, c.db);
                     for m in &e.methods {
                         c.push();
                         c.declare("self", self_ty.clone(), true, m.span);
@@ -1179,6 +1184,16 @@ pub fn check_programs_opts(programs: &[Program], diag: &mut Diagnostics, freesta
     // instances) has been checked, then evaluate the deferred Rule-1b
     // allocation-site checks (the E0802 wiring).
     scc_accum_fixpoint(&mut db, diag);
+    crate::toll::verify_programs(programs, &db, diag);
+    crate::warrant::verify_programs(programs, diag);
+    crate::ffi_belt::verify_programs_default(programs, diag);
+    crate::proof_ledger::verify_programs_default(programs, &db, diag);
+    crate::data_ledger::verify_programs_default(programs, diag);
+    crate::chronicle::verify_programs_default(programs, diag);
+    crate::wells_overlays::verify_programs_default(programs, diag);
+    crate::merge_gate::verify_merge_gate_default(programs, diag);
+    crate::intake::verify_gap_cards_default(programs, diag);
+    crate::check_codes::tag_uncoded_diagnostics(diag);
     // P2 (CERT-KERNEL, ARCH v3 ruling B2): the emitter's post-pass
     // sync point — every Discharged/Refuted verdict must have
     // produced exactly one certificate. This is the count
@@ -1861,7 +1876,7 @@ impl Checker<'_> {
             Stmt::Expr(e) => {
                 if let ExprKind::Call { callee, .. } = &e.kind {
                     if let ExprKind::Ident(f) = &callee.kind {
-                        return f == "panic" || f == "os_exit";
+                        return f == "panic" || f == "os_exit" || f == "well_trap";
                     }
                 }
                 false

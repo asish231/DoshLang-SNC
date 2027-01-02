@@ -1,0 +1,258 @@
+use yaml.yaml
+use std.test
+use std.file
+
+fn test_flat_and_nested_mappings() {
+    str src = "---\n# top-level comment\napp: snlang # inline comment\nversion: 3\n\nserver:\n  host: 127.0.0.1\n  port: 8080\n  tls:\n    enabled: TRUE\n    cert: /etc/ssl/cert.pem\n    key: /etc/ssl/key.pem\n  debug: Yes\n  auto_reload: oN\n  strict: False\n  legacy: NO\n  trace: off\n...\n"
+    YamlDoc doc = new_yaml()
+    error err = none
+    doc, err = parse_yaml(src)
+    assert_ok(err)
+
+    assert_true(doc.has("app"))
+    assert_true(doc.has("server.host"))
+    assert_true(doc.has("server.tls.enabled"))
+    assert_false(doc.has("missing.key"))
+
+    assert_eq_str(doc.get_str("app", ""), "snlang")
+    assert_eq_str(doc.get_str("missing", "fallback"), "fallback")
+    assert_eq_int(doc.get_int("version", 0), 3)
+    assert_eq_str(doc.get_str("server.host", ""), "127.0.0.1")
+    assert_eq_int(doc.get_int("server.port", 0), 8080)
+    assert_eq_int(doc.get_int("server.host", 99), 99)
+    assert_eq_int(doc.get_int("missing", 42), 42)
+    assert_eq_str(doc.get_str("server.tls.cert", ""), "/etc/ssl/cert.pem")
+    assert_eq_str(doc.get_str("server.tls.key", ""), "/etc/ssl/key.pem")
+
+    // Case-insensitive bool variants
+    assert_eq_bool(doc.get_bool("server.tls.enabled", false), true)
+    assert_eq_bool(doc.get_bool("server.debug", false), true)
+    assert_eq_bool(doc.get_bool("server.auto_reload", false), true)
+    assert_eq_bool(doc.get_bool("server.strict", true), false)
+    assert_eq_bool(doc.get_bool("server.legacy", true), false)
+    assert_eq_bool(doc.get_bool("server.trace", true), false)
+    assert_eq_bool(doc.get_bool("app", true), true)
+    assert_eq_bool(doc.get_bool("missing", false), false)
+
+    // Ordered keys
+    list<str> ks = doc.keys()
+    assert_eq_int(ks.length(), 12)
+    assert_eq_str(ks[0], "app")
+    assert_eq_str(ks[1], "version")
+    assert_eq_str(ks[2], "server.host")
+    assert_eq_str(ks[3], "server.port")
+    assert_eq_str(ks[4], "server.tls.enabled")
+}
+
+fn test_block_and_inline_lists() {
+    str src = "tags:\n  - fast\n  - safe\n  - \"native #1\" # comment\nfeatures: [a, b, c]\nempty_list: []\nserver:\n  ports:\n    - 80\n    - 443\n  origins: ['https://a.example', \"https://b.example\"]\n"
+    YamlDoc doc = new_yaml()
+    error err = none
+    doc, err = parse_yaml(src)
+    assert_ok(err)
+
+    list<str> tags = doc.get_list("tags")
+    assert_eq_int(tags.length(), 3)
+    assert_eq_str(tags[0], "fast")
+    assert_eq_str(tags[1], "safe")
+    assert_eq_str(tags[2], "native #1")
+
+    list<str> features = doc.get_list("features")
+    assert_eq_int(features.length(), 3)
+    assert_eq_str(features[0], "a")
+    assert_eq_str(features[1], "b")
+    assert_eq_str(features[2], "c")
+
+    list<str> empty_list = doc.get_list("empty_list")
+    assert_eq_int(empty_list.length(), 0)
+
+    list<str> ports = doc.get_list("server.ports")
+    assert_eq_int(ports.length(), 2)
+    assert_eq_str(ports[0], "80")
+    assert_eq_str(ports[1], "443")
+
+    list<str> origins = doc.get_list("server.origins")
+    assert_eq_int(origins.length(), 2)
+    assert_eq_str(origins[0], "https://a.example")
+    assert_eq_str(origins[1], "https://b.example")
+
+    list<str> missing_list = doc.get_list("nope")
+    assert_eq_int(missing_list.length(), 0)
+}
+
+fn test_quotes_escapes_and_comments() {
+    str src = "greeting: \"hello\\n\\t\\\"world\\\"\\\\end\"\n"
+    src = src + "hash_str: \"color #fff\" # trailing comment\n"
+    src = src + "literal: 'keep # and \\n raw' # trailing comment\n"
+    src = src + "url: https://example.com:8080/path\n"
+
+    YamlDoc doc = new_yaml()
+    error err = none
+    doc, err = parse_yaml(src)
+    assert_ok(err)
+
+    assert_eq_str(doc.get_str("greeting", ""), "hello\n\t\"world\"\\end")
+    assert_eq_str(doc.get_str("hash_str", ""), "color #fff")
+    assert_eq_str(doc.get_str("literal", ""), "keep # and \\n raw")
+    assert_eq_str(doc.get_str("url", ""), "https://example.com:8080/path")
+}
+
+fn test_encode_roundtrip() {
+    YamlDoc doc = new_yaml()
+    doc.set_str("app.name", "snlang")
+    doc.set_str("app.note", "line1\nline2\t\"quoted\" \\ # hash : colon")
+    doc.set_str("server.port", "8080")
+    doc.set_str("server.enabled", "yes")
+    doc.set_list("tags", ["fast", "safe", "zero-gc"])
+    doc.set_list("empty", [])
+
+    str encoded = encode_yaml(doc)
+    assert_contains(encoded, "app.name: snlang")
+    assert_contains(encoded, "tags:")
+    assert_contains(encoded, "  - fast")
+    assert_contains(encoded, "empty: []")
+
+    YamlDoc decoded = new_yaml()
+    error err = none
+    decoded, err = parse_yaml(encoded)
+    assert_ok(err)
+
+    assert_eq_str(decoded.get_str("app.name", ""), "snlang")
+    assert_eq_str(decoded.get_str("app.note", ""), "line1\nline2\t\"quoted\" \\ # hash : colon")
+    assert_eq_int(decoded.get_int("server.port", 0), 8080)
+    assert_eq_bool(decoded.get_bool("server.enabled", false), true)
+
+    list<str> tags = decoded.get_list("tags")
+    assert_eq_int(tags.length(), 3)
+    assert_eq_str(tags[0], "fast")
+    assert_eq_str(tags[1], "safe")
+    assert_eq_str(tags[2], "zero-gc")
+
+    list<str> empty = decoded.get_list("empty")
+    assert_eq_int(empty.length(), 0)
+
+    list<str> ks = decoded.keys()
+    assert_eq_int(ks.length(), 6)
+    assert_eq_str(ks[0], "app.name")
+    assert_eq_str(ks[4], "tags")
+    assert_eq_str(ks[5], "empty")
+
+    YamlDoc empty_doc = new_yaml()
+    assert_eq_str(encode_yaml(empty_doc), "")
+}
+
+fn test_load_yaml_file() {
+    str tmp_path = "/tmp/sn_yaml_test_sample.yaml"
+    str contents = "---\napp:\n  name: worker\n  threads: 4\n  enabled: on\n  tags:\n    - fast\n    - parallel\n"
+    assert_ok(write(tmp_path, contents))
+
+    YamlDoc doc = new_yaml()
+    error err = none
+    doc, err = load_yaml_file(tmp_path)
+    assert_ok(remove_if_exists(tmp_path))
+
+    assert_ok(err)
+    assert_eq_str(doc.get_str("app.name", ""), "worker")
+    assert_eq_int(doc.get_int("app.threads", 0), 4)
+    assert_eq_bool(doc.get_bool("app.enabled", false), true)
+    list<str> tags = doc.get_list("app.tags")
+    assert_eq_int(tags.length(), 2)
+    assert_eq_str(tags[0], "fast")
+    assert_eq_str(tags[1], "parallel")
+
+    YamlDoc missing = new_yaml()
+    error merr = none
+    missing, merr = load_yaml_file("/tmp/sn_yaml_definitely_missing_99999.yaml")
+    assert_err(merr)
+}
+
+fn test_error_cases() {
+    YamlDoc doc = new_yaml()
+    error err = none
+
+    // Tab in indentation
+    doc, err = parse_yaml("server:\n\thost: localhost\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+    assert_contains(err.message(), "tab")
+
+    // Missing colon
+    doc, err = parse_yaml("a: 1\nno_colon_here\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+
+    // Empty key
+    doc, err = parse_yaml(": value\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 1")
+
+    // Unclosed double quote
+    doc, err = parse_yaml("a: 1\nmsg: \"unclosed\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 2")
+
+    // Unclosed single quote
+    doc, err = parse_yaml("msg: 'unclosed\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 1")
+
+    // Unclosed flow list
+    doc, err = parse_yaml("tags: [a, b\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 1")
+
+    // Orphan sequence item
+    doc, err = parse_yaml("- orphan\n")
+    assert_err(err)
+    assert_contains(err.message(), "line 1")
+}
+
+fn test_parse_yaml_batch() {
+    // Empty batch
+    list<YamlDoc> empty_out = parse_yaml_batch([])
+    assert_eq_int(empty_out.length(), 0)
+
+    // Small sequential fast-path (< 4)
+    list<str> small_srcs = ["node:\n  id: 1\n", "node:\n  id: 2\n"]
+    list<YamlDoc> small_out = parse_yaml_batch(small_srcs)
+    assert_eq_int(small_out.length(), 2)
+    assert_eq_int(small_out[0].get_int("node.id", 0), 1)
+    assert_eq_int(small_out[1].get_int("node.id", 0), 2)
+
+    // Parallel 4-worker nursery batch (20 docs) preserving exact order
+    list<str> srcs = []
+    int i = 0
+    while (i < 20) {
+        int port = 9000 + i
+        str cfg = "node:\n  id: {i}\n  port: {port}\n  name: \"node_{i}\"\n  active: yes\n  tags: [t{i}, ok]\n"
+        srcs.push(cfg)
+        i += 1
+    }
+
+    list<YamlDoc> parsed = parse_yaml_batch(srcs)
+    assert_eq_int(parsed.length(), 20)
+    int j = 0
+    while (j < 20) {
+        YamlDoc d = parsed[j]
+        assert_eq_int(d.get_int("node.id", -1), j)
+        assert_eq_int(d.get_int("node.port", 0), 9000 + j)
+        assert_eq_str(d.get_str("node.name", ""), "node_{j}")
+        assert_eq_bool(d.get_bool("node.active", false), true)
+        list<str> tags = d.get_list("node.tags")
+        assert_eq_int(tags.length(), 2)
+        assert_eq_str(tags[0], "t{j}")
+        assert_eq_str(tags[1], "ok")
+        j += 1
+    }
+}
+
+fn main() {
+    test_flat_and_nested_mappings()
+    test_block_and_inline_lists()
+    test_quotes_escapes_and_comments()
+    test_encode_roundtrip()
+    test_load_yaml_file()
+    test_error_cases()
+    test_parse_yaml_batch()
+    print("yaml_test: all assertions passed")
+}

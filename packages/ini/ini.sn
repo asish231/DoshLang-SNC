@@ -1,0 +1,641 @@
+// ini — fast INI/CFG parser, serializer, file loader, and parallel batch parser for SNlang.
+// Supports:
+//   - Global keys (section == "") and named [section] headers
+//   - `key = value` and `key : value` separators
+//   - `;` and `#` full-line and inline comments (respecting quoted values)
+//   - Double-quoted strings "..." with \n, \t, \r, \", \\ escapes
+//   - Single-quoted literal strings '...'
+//   - Deterministic encoding via encode_ini(doc)
+//   - Parallel batch parsing via parse_ini_batch(sources) using `nursery`
+
+use std.file
+
+fn _ini_is_ws_byte(int b) -> bool {
+    return b == 32 or b == 9 or b == 13 or b == 10
+}
+
+fn _ini_is_ws_h(int b) -> bool {
+    return b == 32 or b == 9 or b == 13
+}
+
+fn _ini_trim_bytes_range(ptr ba, int lo, int hi) -> (int, int) {
+    int a = lo
+    int b = hi
+    while (a < b and _ini_is_ws_h(bytearray_get(ba, a))) {
+        a += 1
+    }
+    while (b > a and _ini_is_ws_h(bytearray_get(ba, b - 1))) {
+        b -= 1
+    }
+    return (a, b)
+}
+
+fn _ini_slice_to_str(ptr ba, int lo, int hi) -> str {
+    if (lo >= hi) {
+        return ""
+    }
+    ptr sb = sb_new(hi - lo)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn _ini_parse_int_or(str raw, int fallback) -> int {
+    int n = raw.length()
+    if (n == 0) {
+        return fallback
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, raw)
+    int lo = 0
+    int hi = n
+    lo, hi = _ini_trim_bytes_range(ba, lo, hi)
+    if (lo >= hi) {
+        return fallback
+    }
+    bool neg = false
+    int i = lo
+    int first = bytearray_get(ba, i)
+    if (first == 45) {
+        neg = true
+        i += 1
+    } else if (first == 43) {
+        i += 1
+    }
+    if (i >= hi) {
+        return fallback
+    }
+    int acc = 0
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b < 48 or b > 57) {
+            return fallback
+        }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    if (neg) {
+        return 0 - acc
+    }
+    return acc
+}
+
+fn _ini_map_key(str section, str key) -> str {
+    return section + "\n" + key
+}
+
+fn _ini_trim_lower(str raw) -> str {
+    int n = raw.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, raw)
+    int lo = 0
+    int hi = n
+    lo, hi = _ini_trim_bytes_range(ba, lo, hi)
+    if (lo >= hi) {
+        return ""
+    }
+    ptr sb = sb_new(hi - lo)
+    int i = lo
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b >= 65 and b <= 90) {
+            sb_append_byte(sb, b + 32)
+        } else {
+            sb_append_byte(sb, b)
+        }
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+blueprint IniDoc {
+    list<str> sec_order = []
+    list<str> entry_secs = []
+    list<str> entry_keys = []
+    list<str> entry_vals = []
+    map<str, int> index_map = {}
+
+    static fn create() -> IniDoc {
+        new IniDoc doc()
+        doc.sec_order = []
+        doc.entry_secs = []
+        doc.entry_keys = []
+        doc.entry_vals = []
+        doc.index_map = {}
+        return doc
+    }
+
+    fn _ensure_section(str section) {
+        if (section.length() == 0) {
+            return
+        }
+        int i = 0
+        int n = self.sec_order.length()
+        while (i < n) {
+            if (self.sec_order[i] == section) {
+                return
+            }
+            i += 1
+        }
+        self.sec_order.push(section)
+    }
+
+    fn set(str section, str key, str value) {
+        self._ensure_section(section)
+        str mk = _ini_map_key(section, key)
+        if (mk in self.index_map) {
+            int idx = self.index_map[mk]
+            self.entry_vals[idx] = value
+            return
+        }
+        int new_idx = self.entry_vals.length()
+        self.entry_secs.push(section)
+        self.entry_keys.push(key)
+        self.entry_vals.push(value)
+        self.index_map[mk] = new_idx
+    }
+
+    fn has(str section, str key) -> bool {
+        str mk = _ini_map_key(section, key)
+        return mk in self.index_map
+    }
+
+    fn get(str section, str key, str fallback) -> str {
+        str mk = _ini_map_key(section, key)
+        if (mk in self.index_map) {
+            return self.entry_vals[self.index_map[mk]]
+        }
+        return fallback
+    }
+
+    fn get_int(str section, str key, int fallback) -> int {
+        str mk = _ini_map_key(section, key)
+        if (not (mk in self.index_map)) {
+            return fallback
+        }
+        return _ini_parse_int_or(self.entry_vals[self.index_map[mk]], fallback)
+    }
+
+    fn get_bool(str section, str key, bool fallback) -> bool {
+        str mk = _ini_map_key(section, key)
+        if (not (mk in self.index_map)) {
+            return fallback
+        }
+        str s = _ini_trim_lower(self.entry_vals[self.index_map[mk]])
+        if (s == "true" or s == "yes" or s == "on" or s == "1") {
+            return true
+        }
+        if (s == "false" or s == "no" or s == "off" or s == "0") {
+            return false
+        }
+        return fallback
+    }
+
+    fn sections() -> list<str> {
+        list<str> out = []
+        int i = 0
+        int n = self.sec_order.length()
+        while (i < n) {
+            out.push(self.sec_order[i])
+            i += 1
+        }
+        return out
+    }
+
+    fn keys(str section) -> list<str> {
+        list<str> out = []
+        int i = 0
+        int n = self.entry_keys.length()
+        while (i < n) {
+            if (self.entry_secs[i] == section) {
+                out.push(self.entry_keys[i])
+            }
+            i += 1
+        }
+        return out
+    }
+}
+
+fn new_ini() -> IniDoc {
+    return IniDoc.create()
+}
+
+fn _ini_parse_double_quoted(ptr ba, int lo, int hi, int line_no) -> (str, error) {
+    ptr sb = sb_new(hi - lo)
+    int i = lo + 1
+    bool is_closed = false
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b == 34) {
+            is_closed = true
+            i += 1
+            stop
+        }
+        if (b == 92) {
+            if (i + 1 >= hi) {
+                return ("", error("ini line {line_no}: trailing backslash in double-quoted value"))
+            }
+            int esc = bytearray_get(ba, i + 1)
+            if (esc == 110) {
+                sb_append_byte(sb, 10)
+            } else if (esc == 116) {
+                sb_append_byte(sb, 9)
+            } else if (esc == 114) {
+                sb_append_byte(sb, 13)
+            } else if (esc == 34) {
+                sb_append_byte(sb, 34)
+            } else if (esc == 92) {
+                sb_append_byte(sb, 92)
+            } else {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, esc)
+            }
+            i += 2
+            skip
+        }
+        sb_append_byte(sb, b)
+        i += 1
+    }
+    if (not is_closed) {
+        return ("", error("ini line {line_no}: unclosed double-quoted value"))
+    }
+    int rlo = i
+    int rhi = hi
+    rlo, rhi = _ini_trim_bytes_range(ba, rlo, rhi)
+    if (rlo < rhi) {
+        int rb = bytearray_get(ba, rlo)
+        if (rb != 59 and rb != 35) {
+            return ("", error("ini line {line_no}: unexpected trailing text after closing quote"))
+        }
+    }
+    return (sb_to_str(sb), none)
+}
+
+fn _ini_parse_single_quoted(ptr ba, int lo, int hi, int line_no) -> (str, error) {
+    int close_idx = -1
+    int i = lo + 1
+    while (i < hi) {
+        if (bytearray_get(ba, i) == 39) {
+            close_idx = i
+            stop
+        }
+        i += 1
+    }
+    if (close_idx < 0) {
+        return ("", error("ini line {line_no}: unclosed single-quoted value"))
+    }
+    int rlo = close_idx + 1
+    int rhi = hi
+    rlo, rhi = _ini_trim_bytes_range(ba, rlo, rhi)
+    if (rlo < rhi) {
+        int rb = bytearray_get(ba, rlo)
+        if (rb != 59 and rb != 35) {
+            return ("", error("ini line {line_no}: unexpected trailing text after closing quote"))
+        }
+    }
+    return (_ini_slice_to_str(ba, lo + 1, close_idx), none)
+}
+
+fn _ini_parse_unquoted(ptr ba, int lo, int hi) -> str {
+    int i = lo
+    int end_idx = hi
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (b == 59 or b == 35) {
+            end_idx = i
+            stop
+        }
+        i += 1
+    }
+    int tlo = lo
+    int thi = end_idx
+    tlo, thi = _ini_trim_bytes_range(ba, tlo, thi)
+    return _ini_slice_to_str(ba, tlo, thi)
+}
+
+fn parse_ini(str src) -> (IniDoc, error) {
+    IniDoc doc = new_ini()
+    int n = src.length()
+    if (n == 0) {
+        return (doc, none)
+    }
+
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, src)
+
+    str current_section = ""
+    int line_start = 0
+    int line_no = 1
+    int pos = 0
+
+    while (pos <= n) {
+        if (pos < n and bytearray_get(ba, pos) != 10) {
+            pos += 1
+            skip
+        }
+
+        int line_end = pos
+        int lo = line_start
+        int hi = line_end
+        lo, hi = _ini_trim_bytes_range(ba, lo, hi)
+
+        if (lo < hi) {
+            int first = bytearray_get(ba, lo)
+            if (first == 59 or first == 35) {
+                // Full-line comment
+                line_start = pos + 1
+                line_no += 1
+                pos += 1
+                skip
+            }
+
+            if (first == 91) {
+                // Section header: [section]
+                int close_bracket = -1
+                int j = lo + 1
+                while (j < hi) {
+                    if (bytearray_get(ba, j) == 93) {
+                        close_bracket = j
+                        stop
+                    }
+                    j += 1
+                }
+                if (close_bracket < 0) {
+                    return (doc, error("ini line {line_no}: unclosed section header"))
+                }
+                int slo = lo + 1
+                int shi = close_bracket
+                slo, shi = _ini_trim_bytes_range(ba, slo, shi)
+                if (slo >= shi) {
+                    return (doc, error("ini line {line_no}: empty section header"))
+                }
+                int rlo = close_bracket + 1
+                int rhi = hi
+                rlo, rhi = _ini_trim_bytes_range(ba, rlo, rhi)
+                if (rlo < rhi) {
+                    int rb = bytearray_get(ba, rlo)
+                    if (rb != 59 and rb != 35) {
+                        return (doc, error("ini line {line_no}: unexpected trailing text after section header"))
+                    }
+                }
+                current_section = _ini_slice_to_str(ba, slo, shi)
+                doc._ensure_section(current_section)
+                line_start = pos + 1
+                line_no += 1
+                pos += 1
+                skip
+            }
+
+            // Key-value pair: find first '=' or ':'
+            int sep_idx = -1
+            int k = lo
+            while (k < hi) {
+                int kb = bytearray_get(ba, k)
+                if (kb == 61 or kb == 58) {
+                    sep_idx = k
+                    stop
+                }
+                k += 1
+            }
+            if (sep_idx < 0) {
+                return (doc, error("ini line {line_no}: missing '=' or ':' separator"))
+            }
+
+            int klo = lo
+            int khi = sep_idx
+            klo, khi = _ini_trim_bytes_range(ba, klo, khi)
+            if (klo >= khi) {
+                return (doc, error("ini line {line_no}: empty key"))
+            }
+            str key = _ini_slice_to_str(ba, klo, khi)
+
+            int vlo = sep_idx + 1
+            int vhi = hi
+            vlo, vhi = _ini_trim_bytes_range(ba, vlo, vhi)
+
+            str val = ""
+            error verr = none
+            if (vlo < vhi) {
+                int vfirst = bytearray_get(ba, vlo)
+                if (vfirst == 34) {
+                    val, verr = _ini_parse_double_quoted(ba, vlo, vhi, line_no)
+                    if (verr != none) {
+                        return (doc, verr)
+                    }
+                } else if (vfirst == 39) {
+                    val, verr = _ini_parse_single_quoted(ba, vlo, vhi, line_no)
+                    if (verr != none) {
+                        return (doc, verr)
+                    }
+                } else {
+                    val = _ini_parse_unquoted(ba, vlo, vhi)
+                }
+            }
+
+            doc.set(current_section, key, val)
+        }
+
+        line_start = pos + 1
+        line_no += 1
+        pos += 1
+    }
+
+    return (doc, none)
+}
+
+fn load_ini_file(str path) -> (IniDoc, error) {
+    str content = ""
+    error err = none
+    content, err = read(path)
+    if (err != none) {
+        return (new_ini(), err)
+    }
+    return parse_ini(content)
+}
+
+fn _ini_needs_quoting(str val) -> bool {
+    int n = val.length()
+    if (n == 0) {
+        return false
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, val)
+    int i = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        if (b == 32 or b == 9 or b == 10 or b == 13 or b == 34 or b == 39 or b == 35 or b == 59 or b == 92 or b == 61 or b == 58) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn _ini_append_quoted(ptr sb, str val) {
+    sb_append_byte(sb, 34)
+    int n = val.length()
+    if (n > 0) {
+        ptr ba = bytearray_new(n)
+        bytearray_append_str(ba, val)
+        int i = 0
+        while (i < n) {
+            int b = bytearray_get(ba, i)
+            if (b == 92) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 92)
+            } else if (b == 34) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 34)
+            } else if (b == 10) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 110)
+            } else if (b == 9) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 116)
+            } else if (b == 13) {
+                sb_append_byte(sb, 92)
+                sb_append_byte(sb, 114)
+            } else {
+                sb_append_byte(sb, b)
+            }
+            i += 1
+        }
+    }
+    sb_append_byte(sb, 34)
+}
+
+fn _ini_append_kv(ptr sb, str key, str val) {
+    sb_append(sb, key)
+    sb_append(sb, " = ")
+    if (_ini_needs_quoting(val)) {
+        _ini_append_quoted(sb, val)
+    } else {
+        sb_append(sb, val)
+    }
+    sb_append_byte(sb, 10)
+}
+
+fn encode_ini(IniDoc doc) -> str {
+    list<str> global_keys = doc.keys("")
+    list<str> secs = doc.sections()
+    if (global_keys.length() == 0 and secs.length() == 0) {
+        return ""
+    }
+
+    ptr sb = sb_new(128)
+    bool wrote_block = false
+
+    // 1. Global keys first
+    int gi = 0
+    int gn = global_keys.length()
+    if (gn > 0) {
+        while (gi < gn) {
+            str gk = global_keys[gi]
+            _ini_append_kv(sb, gk, doc.get("", gk, ""))
+            gi += 1
+        }
+        wrote_block = true
+    }
+
+    // 2. Named sections in insertion order
+    int si = 0
+    int sn = secs.length()
+    while (si < sn) {
+        str sec = secs[si]
+        if (wrote_block) {
+            sb_append_byte(sb, 10)
+        }
+        sb_append_byte(sb, 91)
+        sb_append(sb, sec)
+        sb_append_byte(sb, 93)
+        sb_append_byte(sb, 10)
+        list<str> ks = doc.keys(sec)
+        int ki = 0
+        int kn = ks.length()
+        while (ki < kn) {
+            str k = ks[ki]
+            _ini_append_kv(sb, k, doc.get(sec, k, ""))
+            ki += 1
+        }
+        wrote_block = true
+        si += 1
+    }
+
+    return sb_to_str(sb)
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch INI Parsing (`nursery` work-stealing pool)
+// =========================================================================
+
+// Parse multiple INI payloads concurrently via chunked `nursery`.
+// Preserves exact input order with zero per-item lock contention.
+fn parse_ini_batch(list<str> sources) -> list<IniDoc> {
+    int n = sources.length()
+    if (n == 0) { return [] }
+    if (n < 4) {
+        list<IniDoc> seq = []
+        int i = 0
+        while (i < n) {
+            IniDoc doc = new_ini()
+            error err = none
+            doc, err = parse_ini(sources[i])
+            seq.push(doc)
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<IniDoc>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<IniDoc> local = []
+                int i = lo
+                while (i < hi) {
+                    IniDoc pdoc = new_ini()
+                    error perr = none
+                    pdoc, perr = parse_ini(sources[i])
+                    local.push(pdoc)
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<IniDoc> out = []
+    int b = 0
+    while (b < workers) {
+        list<IniDoc> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

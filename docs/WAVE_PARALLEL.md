@@ -67,15 +67,32 @@ At the join barrier $J(W)$ (`sn_wave_join`), all staged contributions from all t
 
 ---
 
-## 3. Deterministic `(sender, seq)` K-Way Ordered Stream Merge
+## 3. Deterministic `(sender, seq)` K-Way Ordered Stream Merge (`wave_stream_*`)
 
-For workloads where parallel tiles emit ordered streams of records rather than scalar lattice joins, `compiler/runtime.c` provides a deterministic k-way merge stream API (declared in `compiler/src/llvm.rs` and verified under ASan + TSan in `tests/systems/test_wave.c`):
+For workloads where parallel tiles emit ordered streams of `(a, b)` record pairs rather than scalar lattice joins, SNlang exposes a deterministic, lock-free per-tile stream surface (verified under TSan in `tests/systems/test_wave.c` and end-to-end in `compiler/tests/sfc3_and_wave_stream.rs`):
 
-- `sn_wave_stream_new(int64_t num_senders) -> ptr` — allocates a per-sender partitioned stream buffer.
-- `sn_wave_emit(ptr stream, int64_t sender, int64_t seq, int64_t val)` — appends `(sender, seq, val)` lock-free into sender `sender`'s partition.
-- `sn_wave_stream_drain(ptr stream, int64_t *out_vals, int64_t cap) -> int64_t` — merges all sender partitions in canonical `(seq, sender)` ascending order into `out_vals`, producing an identical output sequence regardless of thread interleaving.
-- `sn_wave_stream_free(ptr stream)` — releases stream buffers.
-- `sn_wave_tile_range(int64_t tid, int64_t n_tiles, int64_t total, int64_t *out_lo, int64_t *out_hi)` — computes balanced contiguous `[lo, hi)` partitions for tile `tid`.
+- `wave_stream_new(ntiles: int) -> ptr` — allocates a per-tile partitioned stream buffer (`ntiles` independent sender partitions; inline storage for $\le 16$ tiles).
+- `wave_emit(stream: ptr, tid: int, seq: int, a: int, b: int)` — lock-free append into tile `tid`'s partition; explicitly permitted inside `wave (tid in lo..hi) { ... }` bodies under the `E0812` purity gate.
+- `wave_stream_len(stream: ptr) -> int` — total number of emitted records across all tiles.
+- `wave_stream_drain_a(stream: ptr) -> list<int>` — non-destructively merges all tile partitions via a binary min-heap in canonical `(sender, seq)` ascending order (auto-sorting any out-of-order per-tile sequences) and returns the ordered `a` payloads.
+- `wave_stream_drain_b(stream: ptr) -> list<int>` — returns the corresponding `b` payloads in identical canonical `(sender, seq)` order.
+- `wave_stream_free(stream: ptr)` — releases the stream buffers.
+
+```sn
+ptr st = wave_stream_new(8)
+wave (tid in 0..8) {
+    int i = 0
+    while (i < 500) {
+        wave_emit(st, tid, i, tid * 1000 + i, i)
+        i = i + 1
+    }
+}
+list<int> a = wave_stream_drain_a(st) // deterministic 4,000-element list
+list<int> b = wave_stream_drain_b(st)
+wave_stream_free(st)
+```
+
+- **Benchmark (100 rounds × 8 parallel tiles × 500 records = 400,000 merged records, `snc -O 2`):** **8.64 ms** (~46.3M records/sec).
 
 ---
 

@@ -1,0 +1,100 @@
+// Unit test suite for `packages/router/router.sn`
+
+use std.test
+use router.router
+
+fn main() {
+    Router r = new_router()
+
+    // Register wildcard FIRST, param SECOND, static THIRD to prove priority ordering
+    r.get("/files/*filepath", "serve_static")
+    r.get("/users/:id", "get_user")
+    r.get("/users/me", "get_current_user")
+    r.get("/users/:id/posts/:post_id", "get_user_post")
+    r.post("/users", "create_user")
+    r.put("/users/:id", "update_user")
+    r.delete("/users/:id", "delete_user")
+    r.get("/", "index")
+
+    assert_eq_int(r.route_count(), 8)
+
+    // 1. Root & static
+    RouteMatch m_root = r.route("GET", "/")
+    assert_true(m_root.matched)
+    assert_eq_str(m_root.handler, "index")
+
+    // 2. Static beats :param even when registered after :param
+    RouteMatch m_me = r.route("GET", "/users/me")
+    assert_true(m_me.matched)
+    assert_eq_str(m_me.handler, "get_current_user")
+
+    // 3. Query string & trailing slash normalization
+    RouteMatch m_q = r.route("get", "/users/42/?expand=true#top")
+    assert_true(m_q.matched)
+    assert_eq_str(m_q.handler, "get_user")
+    assert_eq_str(m_q.param("id", ""), "42")
+    assert_eq_str(m_q.param("missing", "def"), "def")
+
+    // 4. Multi-param extraction
+    RouteMatch m_post = r.route("GET", "/users/99/posts/hello-world")
+    assert_true(m_post.matched)
+    assert_eq_str(m_post.handler, "get_user_post")
+    assert_eq_str(m_post.param("id", ""), "99")
+    assert_eq_str(m_post.param("post_id", ""), "hello-world")
+
+    // 5. Wildcard catch-all
+    RouteMatch m_wild = r.route("GET", "/files/assets/css/app.min.css?v=3")
+    assert_true(m_wild.matched)
+    assert_eq_str(m_wild.handler, "serve_static")
+    assert_eq_str(m_wild.param("filepath", ""), "assets/css/app.min.css")
+
+    // 6. Method isolation
+    RouteMatch m_post_u = r.route("POST", "/users")
+    assert_true(m_post_u.matched)
+    assert_eq_str(m_post_u.handler, "create_user")
+
+    RouteMatch m_put_u = r.route("PUT", "/users/7")
+    assert_true(m_put_u.matched)
+    assert_eq_str(m_put_u.handler, "update_user")
+    assert_eq_str(m_put_u.param("id", ""), "7")
+
+    RouteMatch m_del_u = r.route("DELETE", "/users/7")
+    assert_true(m_del_u.matched)
+    assert_eq_str(m_del_u.handler, "delete_user")
+
+    RouteMatch m_405 = r.route("POST", "/users/7")
+    assert_false(m_405.matched)
+
+    RouteMatch m_404 = r.route("GET", "/nope/missing")
+    assert_false(m_404.matched)
+
+    // 7. Parallel nursery batch routing (32 requests)
+    list<str> b_methods = []
+    list<str> b_paths = []
+    int i = 0
+    while (i < 32) {
+        b_methods.push("GET")
+        if (i % 4 == 0) {
+            b_paths.push("/users/me")
+        } else if (i % 4 == 1) {
+            b_paths.push("/users/" + cast(i, str))
+        } else if (i % 4 == 2) {
+            b_paths.push("/files/dir/" + cast(i, str) + ".txt")
+        } else {
+            b_paths.push("/unknown/" + cast(i, str))
+        }
+        i = i + 1
+    }
+
+    list<RouteMatch> b_res = route_batch(r, b_methods, b_paths)
+    assert_eq_int(b_res.length(), 32)
+    assert_true(b_res[0].matched)
+    assert_eq_str(b_res[0].handler, "get_current_user")
+    assert_true(b_res[1].matched)
+    assert_eq_str(b_res[1].param("id", ""), "1")
+    assert_true(b_res[2].matched)
+    assert_eq_str(b_res[2].param("filepath", ""), "dir/2.txt")
+    assert_false(b_res[3].matched)
+    assert_true(b_res[29].matched)
+    assert_eq_str(b_res[29].param("id", ""), "29")
+}

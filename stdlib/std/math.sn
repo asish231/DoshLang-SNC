@@ -1,47 +1,669 @@
+// Complete pure integer and floating-point mathematics library.
+// Benchmarked against C `<math.h>` and Rust `f64` / `i64`.
+
+// ============================================================================
+// 1. Constants & Angle Conversion
+// ============================================================================
+
+@pure
+fn pi() -> float { return 3.141592653589793 }
+
+@pure
+fn tau() -> float { return 6.283185307179586 }
+
+@pure
+fn half_pi() -> float { return 1.5707963267948966 }
+
+@pure
+fn e() -> float { return 2.718281828459045 }
+
+@pure
+fn ln2() -> float { return 0.6931471805599453 }
+
+@pure
+fn ln10() -> float { return 2.302585092994046 }
+
+@pure
+fn sqrt2() -> float { return 1.4142135623730951 }
+
+@pure
+fn deg_to_rad(float deg) -> float {
+    return deg * 0.017453292519943295
+}
+
+@pure
+fn rad_to_deg(float rad) -> float {
+    return rad * 57.29577951308232
+}
+
+// ============================================================================
+// 2. Integer Math
+// ============================================================================
+
+@pure
 fn abs(int x) -> int {
-    if (x < 0) {
-        return 0 - x
+    if (x < 0) { return 0 - x }
+    return x
+}
+
+@pure
+fn max(int a, int b) -> int {
+    if (a > b) { return a }
+    return b
+}
+
+@pure
+fn min(int a, int b) -> int {
+    if (a < b) { return a }
+    return b
+}
+
+@pure
+fn clamp(int n, int lo, int hi) -> int {
+    if (n < lo) { return lo }
+    if (n > hi) { return hi }
+    return n
+}
+
+@pure
+fn sign(int x) -> int {
+    if (x < 0) { return -1 }
+    if (x > 0) { return 1 }
+    return 0
+}
+
+// Fast iterative binary exponentiation: O(log exp).
+@pure
+fn pow(int base, int exp) -> int {
+    if (exp <= 0) { return 1 }
+    int result = 1
+    int b = base
+    int e_rem = exp
+    while (e_rem > 0) {
+        if (e_rem % 2 == 1) {
+            result = result * b
+        }
+        e_rem = e_rem / 2
+        if (e_rem > 0) {
+            b = b * b
+        }
+    }
+    return result
+}
+
+// Modular exponentiation: (base^exp) mod m for m > 0, exp >= 0.
+@pure
+fn mod_pow(int base, int exp, int m) -> int {
+    if (m <= 1) { return 0 }
+    if (exp <= 0) { return 1 % m }
+    int result = 1
+    int b = ((base % m) + m) % m
+    int e_rem = exp
+    while (e_rem > 0) {
+        if (e_rem % 2 == 1) {
+            result = (result * b) % m
+        }
+        e_rem = e_rem / 2
+        if (e_rem > 0) {
+            b = (b * b) % m
+        }
+    }
+    return result
+}
+
+@pure
+fn gcd(int a, int b) -> int {
+    int x = abs(a)
+    int y = abs(b)
+    while (y != 0) {
+        int t = x % y
+        x = y
+        y = t
     }
     return x
 }
 
-fn max(int a, int b) -> int {
-    if (a > b) {
-        return a
+@pure
+fn lcm(int a, int b) -> int {
+    if (a == 0 or b == 0) { return 0 }
+    int g = gcd(a, b)
+    return abs((a / g) * b)
+}
+
+@pure
+fn is_even(int n) -> bool { return (n % 2) == 0 }
+
+@pure
+fn is_odd(int n) -> bool { return (n % 2) != 0 }
+
+@pure
+fn isqrt(int n) -> int {
+    if (n <= 0) { return 0 }
+    if (n == 1) { return 1 }
+    int x = n
+    int y = (x + 1) / 2
+    while (y < x) {
+        x = y
+        y = (x + n / x) / 2
     }
+    return x
+}
+
+@pure
+fn is_prime(int n) -> bool {
+    if (n < 2) { return false }
+    if (n == 2 or n == 3) { return true }
+    if (n % 2 == 0 or n % 3 == 0) { return false }
+    int i = 5
+    while (i * i <= n) {
+        if (n % i == 0 or n % (i + 2) == 0) { return false }
+        i += 6
+    }
+    return true
+}
+
+@pure
+fn factorial(int n) -> int {
+    if (n <= 1) { return 1 }
+    int acc = 1
+    int i = 2
+    while (i <= n) {
+        acc = acc * i
+        i += 1
+    }
+    return acc
+}
+
+@pure
+fn binomial(int n, int k) -> int {
+    if (k < 0 or k > n) { return 0 }
+    int kk = k
+    if (kk > n - kk) { kk = n - kk }
+    int res = 1
+    int i = 1
+    while (i <= kk) {
+        res = (res * (n - kk + i)) / i
+        i += 1
+    }
+    return res
+}
+
+// ============================================================================
+// 3. Float Basics, Rounding & Interpolation
+// ============================================================================
+
+@pure
+fn fabs(float x) -> float {
+    if (x < 0.0) { return 0.0 - x }
+    return x
+}
+
+@pure
+fn fmin(float a, float b) -> float {
+    if (a < b) { return a }
     return b
 }
 
-fn min(int a, int b) -> int {
-    if (a < b) {
-        return a
-    }
+@pure
+fn fmax(float a, float b) -> float {
+    if (a > b) { return a }
     return b
 }
 
-fn pow(int base, int exp) -> int {
-    if (exp <= 0) {
-        return 1
-    }
-    return base * pow(base, exp - 1)
+@pure
+fn fclamp(float x, float lo, float hi) -> float {
+    if (x < lo) { return lo }
+    if (x > hi) { return hi }
+    return x
 }
 
-fn clamp(int n, int lo, int hi) -> int {
-    if (n < lo) {
-        return lo
-    }
-    if (n > hi) {
-        return hi
-    }
-    return n
+@pure
+fn fsign(float x) -> float {
+    if (x < 0.0) { return -1.0 }
+    if (x > 0.0) { return 1.0 }
+    return 0.0
 }
 
-fn sign(int x) -> int {
-    if (x < 0) {
-        return -1
+@pure
+fn copysign(float x, float y) -> float {
+    float mag = fabs(x)
+    if (y < 0.0) { return 0.0 - mag }
+    return mag
+}
+
+@pure
+fn approx_eq(float a, float b, float eps) -> bool {
+    return fabs(a - b) <= eps
+}
+
+@pure
+fn floor(float x) -> int {
+    int i = cast(x, int)
+    if (cast(i, float) > x) { return i - 1 }
+    return i
+}
+
+@pure
+fn ceil(float x) -> int {
+    int i = cast(x, int)
+    if (cast(i, float) < x) { return i + 1 }
+    return i
+}
+
+@pure
+fn trunc(float x) -> int {
+    return cast(x, int)
+}
+
+@pure
+fn fract(float x) -> float {
+    return x - cast(trunc(x), float)
+}
+
+@pure
+fn round(float x) -> int {
+    if (x >= 0.0) { return floor(x + 0.5) }
+    return ceil(x - 0.5)
+}
+
+@pure
+fn fmod(float x, float y) -> float {
+    if (y == 0.0) { return 0.0 }
+    int q = cast(x / y, int)
+    return x - cast(q, float) * y
+}
+
+@pure
+fn lerp(float a, float b, float t) -> float {
+    return a + (b - a) * t
+}
+
+// ============================================================================
+// 4. Roots, Exponentials & Logarithms (C <math.h> parity)
+// ============================================================================
+
+@pure
+fn sqrt(float x) -> float {
+    if (x <= 0.0) { return 0.0 }
+    float guess = x
+    if (guess < 1.0) { guess = 1.0 }
+    int i = 0
+    while (i < 64) {
+        float next = 0.5 * (guess + x / guess)
+        if (fabs(next - guess) <= 1e-15 * fabs(next)) {
+            return next
+        }
+        guess = next
+        i += 1
     }
-    if (x > 0) {
-        return 1
+    return guess
+}
+
+@pure
+fn cbrt(float x) -> float {
+    if (x == 0.0) { return 0.0 }
+    bool neg = x < 0.0
+    float a = fabs(x)
+    float guess = a
+    if (guess < 1.0) { guess = 1.0 }
+    int i = 0
+    while (i < 64) {
+        float next = (2.0 * guess + a / (guess * guess)) / 3.0
+        if (fabs(next - guess) <= 1e-15 * fabs(next)) {
+            if (neg) { return 0.0 - next }
+            return next
+        }
+        guess = next
+        i += 1
     }
-    return 0
+    if (neg) { return 0.0 - guess }
+    return guess
+}
+
+@pure
+fn hypot(float x, float y) -> float {
+    float ax = fabs(x)
+    float ay = fabs(y)
+    float hi = fmax(ax, ay)
+    float lo = fmin(ax, ay)
+    if (hi == 0.0) { return 0.0 }
+    float r = lo / hi
+    return hi * sqrt(1.0 + r * r)
+}
+
+@pure
+fn pow_int(float base, int exp) -> float {
+    if (exp == 0) { return 1.0 }
+    bool neg = exp < 0
+    int e_rem = abs(exp)
+    float result = 1.0
+    float b = base
+    while (e_rem > 0) {
+        if (e_rem % 2 == 1) { result = result * b }
+        e_rem = e_rem / 2
+        if (e_rem > 0) { b = b * b }
+    }
+    if (neg) { return 1.0 / result }
+    return result
+}
+
+// Range-reduced exp(x) = 2^k * exp(r), where |r| <= ln(2)/2.
+@pure
+fn exp(float x) -> float {
+    if (x == 0.0) { return 1.0 }
+    int k = round(x / ln2())
+    float r = x - cast(k, float) * ln2()
+    float term = 1.0
+    float sum = 1.0
+    int n = 1
+    while (n <= 24) {
+        term = term * r / cast(n, float)
+        sum = sum + term
+        if (fabs(term) <= 1e-16 * fabs(sum)) {
+            stop
+        }
+        n += 1
+    }
+    return sum * pow_int(2.0, k)
+}
+
+@pure
+fn exp2(float x) -> float {
+    return exp(x * ln2())
+}
+
+@pure
+fn expm1(float x) -> float {
+    if (fabs(x) < 1e-5) {
+        return x + 0.5 * x * x + (x * x * x) / 6.0
+    }
+    return exp(x) - 1.0
+}
+
+// Range-reduced natural logarithm ln(x) for x > 0.
+@pure
+fn ln(float x) -> float {
+    if (x <= 0.0) { return 0.0 }
+    if (x == 1.0) { return 0.0 }
+    float m = x
+    int k = 0
+    while (m >= sqrt2()) {
+        m = m * 0.5
+        k += 1
+    }
+    while (m < 0.7071067811865476) {
+        m = m * 2.0
+        k -= 1
+    }
+    float u = (m - 1.0) / (m + 1.0)
+    float u2 = u * u
+    float term = u
+    float sum = u
+    int n = 1
+    while (n <= 30) {
+        term = term * u2
+        float add = term / cast(2 * n + 1, float)
+        sum = sum + add
+        if (fabs(add) <= 1e-16 * fabs(sum)) {
+            stop
+        }
+        n += 1
+    }
+    return 2.0 * sum + cast(k, float) * ln2()
+}
+
+@pure
+fn ln1p(float x) -> float {
+    if (fabs(x) < 1e-5) {
+        return x - 0.5 * x * x + (x * x * x) / 3.0
+    }
+    return ln(1.0 + x)
+}
+
+@pure
+fn log2(float x) -> float {
+    return ln(x) / ln2()
+}
+
+@pure
+fn log10(float x) -> float {
+    return ln(x) / ln10()
+}
+
+@pure
+fn log_base(float x, float base) -> float {
+    return ln(x) / ln(base)
+}
+
+@pure
+fn pow_f(float base, float exponent) -> float {
+    if (exponent == 0.0) { return 1.0 }
+    if (base == 0.0) { return 0.0 }
+    if (base == 1.0) { return 1.0 }
+    int ei = trunc(exponent)
+    if (cast(ei, float) == exponent) {
+        return pow_int(base, ei)
+    }
+    if (base < 0.0) {
+        return 0.0
+    }
+    return exp(exponent * ln(base))
+}
+
+// ============================================================================
+// 5. Trigonometry & Inverse Trigonometry
+// ============================================================================
+
+@pure
+fn sin_kernel(float r) -> float {
+    float r2 = r * r
+    float term = r
+    float sum = r
+    int n = 1
+    while (n <= 15) {
+        float denom = cast((2 * n) * (2 * n + 1), float)
+        term = (0.0 - term) * r2 / denom
+        sum = sum + term
+        if (fabs(term) <= 1e-16 * fabs(sum)) {
+            stop
+        }
+        n += 1
+    }
+    return sum
+}
+
+@pure
+fn cos_kernel(float r) -> float {
+    float r2 = r * r
+    float term = 1.0
+    float sum = 1.0
+    int n = 1
+    while (n <= 15) {
+        float denom = cast((2 * n - 1) * (2 * n), float)
+        term = (0.0 - term) * r2 / denom
+        sum = sum + term
+        if (fabs(term) <= 1e-16 * fabs(sum)) {
+            stop
+        }
+        n += 1
+    }
+    return sum
+}
+
+@pure
+fn sin(float x) -> float {
+    int q = round(x / half_pi())
+    float r = x - cast(q, float) * half_pi()
+    int quad = ((q % 4) + 4) % 4
+    if (quad == 0) { return sin_kernel(r) }
+    if (quad == 1) { return cos_kernel(r) }
+    if (quad == 2) { return 0.0 - sin_kernel(r) }
+    return 0.0 - cos_kernel(r)
+}
+
+@pure
+fn cos(float x) -> float {
+    int q = round(x / half_pi())
+    float r = x - cast(q, float) * half_pi()
+    int quad = ((q % 4) + 4) % 4
+    if (quad == 0) { return cos_kernel(r) }
+    if (quad == 1) { return 0.0 - sin_kernel(r) }
+    if (quad == 2) { return 0.0 - cos_kernel(r) }
+    return sin_kernel(r)
+}
+
+@pure
+fn tan(float x) -> float {
+    return sin(x) / cos(x)
+}
+
+// Range-reduced atan(x) via reciprocal & pi/6 shift so |t| <= 2 - sqrt(3) ~ 0.268.
+@pure
+fn atan_small(float t) -> float {
+    float t2 = t * t
+    float term = t
+    float sum = t
+    int n = 1
+    while (n <= 20) {
+        term = (0.0 - term) * t2
+        float add = term / cast(2 * n + 1, float)
+        sum = sum + add
+        if (fabs(add) <= 1e-16 * fabs(sum)) {
+            stop
+        }
+        n += 1
+    }
+    return sum
+}
+
+@pure
+fn atan(float x) -> float {
+    bool neg = x < 0.0
+    float a = fabs(x)
+    bool inv = false
+    if (a > 1.0) {
+        a = 1.0 / a
+        inv = true
+    }
+    float res = 0.0
+    float sqrt3 = 1.7320508075688772
+    if (a > 0.2679491924311227) {
+        float shifted = (sqrt3 * a - 1.0) / (sqrt3 + a)
+        res = 0.5235987755982989 + atan_small(shifted)
+    } else {
+        res = atan_small(a)
+    }
+    if (inv) {
+        res = half_pi() - res
+    }
+    if (neg) {
+        return 0.0 - res
+    }
+    return res
+}
+
+@pure
+fn atan2(float y, float x) -> float {
+    if (x > 0.0) { return atan(y / x) }
+    if (x < 0.0 and y >= 0.0) { return atan(y / x) + pi() }
+    if (x < 0.0 and y < 0.0) { return atan(y / x) - pi() }
+    if (y > 0.0) { return half_pi() }
+    if (y < 0.0) { return 0.0 - half_pi() }
+    return 0.0
+}
+
+@pure
+fn asin(float x) -> float {
+    if (x <= -1.0) { return 0.0 - half_pi() }
+    if (x >= 1.0) { return half_pi() }
+    return atan2(x, sqrt(1.0 - x * x))
+}
+
+@pure
+fn acos(float x) -> float {
+    if (x <= -1.0) { return pi() }
+    if (x >= 1.0) { return 0.0 }
+    return half_pi() - asin(x)
+}
+
+// ============================================================================
+// 6. Hyperbolic Functions
+// ============================================================================
+
+@pure
+fn sinh(float x) -> float {
+    if (fabs(x) < 1e-5) {
+        return x + (x * x * x) / 6.0
+    }
+    float ep = exp(x)
+    float em = exp(0.0 - x)
+    return 0.5 * (ep - em)
+}
+
+@pure
+fn cosh(float x) -> float {
+    float ep = exp(x)
+    float em = exp(0.0 - x)
+    return 0.5 * (ep + em)
+}
+
+@pure
+fn tanh(float x) -> float {
+    if (x > 20.0) { return 1.0 }
+    if (x < -20.0) { return -1.0 }
+    float e2 = exp(2.0 * x)
+    return (e2 - 1.0) / (e2 + 1.0)
+}
+
+@pure
+fn asinh(float x) -> float {
+    return ln(x + sqrt(x * x + 1.0))
+}
+
+@pure
+fn acosh(float x) -> float {
+    if (x < 1.0) { return 0.0 }
+    return ln(x + sqrt(x * x - 1.0))
+}
+
+@pure
+fn atanh(float x) -> float {
+    if (x <= -1.0 or x >= 1.0) { return 0.0 }
+    return 0.5 * ln((1.0 + x) / (1.0 - x))
+}
+
+// =========================================================================
+// SNlang-Native Compile-Time Verified Contracted Math (`requires`/`ensures`)
+// =========================================================================
+
+@pure
+fn mod_pow_checked(int base, int exp, int m) -> int requires(exp >= 0 and m > 0) {
+    return mod_pow(base, exp, m)
+}
+
+@pure
+fn isqrt_checked(int n) -> int requires(n >= 0) {
+    return isqrt(n)
+}
+
+@pure
+fn factorial_checked(int n) -> int requires(0 <= n <= 20) {
+    return factorial(n)
+}
+
+@pure
+fn binomial_checked(int n, int k) -> int requires(0 <= k <= n) {
+    return binomial(n, k)
+}
+
+@pure
+fn rem_checked(int a, int m) -> int requires(m > 0) ensures(result < m) {
+    return a % m
+}
+
+@pure
+fn clamp_int_checked(int x, int lo, int hi) -> int requires(lo <= hi) {
+    if (x < lo) { return lo }
+    if (x > hi) { return hi }
+    return x
 }

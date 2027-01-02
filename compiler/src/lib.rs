@@ -10,6 +10,17 @@ pub mod cert;
 // time only; the runtime sees just the degraded assertions).
 pub mod dbm;
 pub mod octagon;
+pub mod toll;
+pub mod caps;
+pub mod warrant;
+pub mod ffi_belt;
+pub mod proof_ledger;
+pub mod data_ledger;
+pub mod chronicle;
+pub mod wells_overlays;
+pub mod check_codes;
+pub mod merge_gate;
+pub mod intake;
 pub mod diag;
 pub mod ecodes;
 pub mod lexer;
@@ -25,6 +36,10 @@ pub mod cache;
 pub mod driver;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fmt;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod map;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fuzz_contracts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ir;
 #[cfg(not(target_arch = "wasm32"))]

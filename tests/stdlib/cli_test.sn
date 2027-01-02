@@ -1,0 +1,20 @@
+use std.test
+use std.cli
+
+fn main() {
+    list<str> argv = ["--verbose", "--out=app.bin", "-n", "42", "main.sn", "--", "--literal"]
+    CliArgs parsed = parse_args(argv)
+
+    assert_true(parsed.has_flag("verbose"))
+    assert_true(parsed.has_flag("out"))
+    assert_true(parsed.has_opt("out"))
+    assert_eq_str(parsed.get_opt("out", ""), "app.bin")
+    assert_eq_str(parsed.get_opt("n", "0"), "42")
+    assert_eq_str(parsed.get_opt("missing", "def"), "def")
+    assert_false(parsed.has_flag("literal"))
+
+    assert_eq_int(parsed.positional_count(), 2)
+    assert_eq_str(parsed.positional(0, ""), "main.sn")
+    assert_eq_str(parsed.positional(1, ""), "--literal")
+    assert_eq_str(parsed.positional(9, "none"), "none")
+}

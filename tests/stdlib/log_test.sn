@@ -1,0 +1,20 @@
+use std.test
+use std.log
+
+fn main() {
+    assert_eq_str(level_name(level_debug()), "DEBUG")
+    assert_eq_str(level_name(level_info()), "INFO")
+    assert_eq_str(level_name(level_warn()), "WARN")
+    assert_eq_str(level_name(level_error()), "ERROR")
+
+    Logger lg = logger("snc", level_warn())
+    assert_false(lg.should_log(level_debug()))
+    assert_false(lg.should_log(level_info()))
+    assert_true(lg.should_log(level_warn()))
+    assert_true(lg.should_log(level_error()))
+
+    assert_eq_str(lg.format_entry(level_warn(), "cache miss"), "[WARN] snc: cache miss")
+
+    lg.set_level(level_off())
+    assert_false(lg.should_log(level_error()))
+}

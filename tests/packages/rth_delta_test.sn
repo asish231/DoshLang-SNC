@@ -1,0 +1,252 @@
+use std.test
+use std.math
+use rth_delta.rth_delta
+
+fn dot_f(list<float> a, list<float> b) -> float {
+    float s = 0.0
+    int i = 0
+    while (i < a.length()) {
+        s = s + a[i] * b[i]
+        i = i + 1
+    }
+    return s
+}
+
+fn norm_f(list<float> a) -> float {
+    return sqrt(dot_f(a, a))
+}
+
+fn main() {
+    print("Running R-TH-Delta test suite...")
+
+    // 1. FWHT Orthogonality & Norm Preservation
+    list<float> x = []
+    list<float> signs = []
+    int i = 0
+    while (i < 32) {
+        x.push(sin(cast(i, float) * 0.7) + 0.3 * cos(cast(i, float) * 1.3))
+        if ((i % 2) == 0) {
+            signs.push(1.0 + 0.0)
+        } else {
+            signs.push(0.0 - 1.0)
+        }
+        i = i + 1
+    }
+    list<float> rx = fwht_rotate(x, signs)
+    float diff_norm = norm_f(x) - norm_f(rx)
+    if (diff_norm < 0.0) {
+        diff_norm = 0.0 - diff_norm
+    }
+    assert_true(diff_norm < 0.000001)
+
+    // 2. Clipped RMS Ternary Quantization & T-MAC LUT Exact Parity
+    int rows = 8
+    int cols = 16
+    list<float> w_full = []
+    int idx = 0
+    while (idx < rows * cols) {
+        float v = sin(cast(idx, float) * 1.17) * 1.5
+        if (idx == 3) {
+            v = 12.0 // outlier spike to verify clipped RMS stability
+        }
+        w_full.push(v)
+        idx = idx + 1
+    }
+    list<int> q_full = ternary_quantize_clipped(w_full)
+    float scale = ternary_scale_clipped(w_full)
+    list<int> tmac_bytes = pack_ternary_tmac(q_full)
+    assert_true((tmac_bytes.length()) == ((rows * cols) / 4))
+
+    list<float> x16 = []
+    int j = 0
+    while (j < cols) {
+        x16.push(cos(cast(j, float) * 0.5) * 0.8)
+        j = j + 1
+    }
+    list<float> y_tmac = tmac_lut_gemv(rows, cols, tmac_bytes, x16, scale)
+
+    // Compare against direct ternary dot reference
+    float max_err = 0.0
+    int r = 0
+    while (r < rows) {
+        float ref_val = 0.0
+        int c = 0
+        while (c < cols) {
+            ref_val = ref_val + cast(q_full[r * cols + c], float) * x16[c]
+            c = c + 1
+        }
+        ref_val = ref_val * scale
+        float e = y_tmac[r] - ref_val
+        if (e < 0.0) {
+            e = 0.0 - e
+        }
+        if (e > max_err) {
+            max_err = e
+        }
+        r = r + 1
+    }
+    assert_true(max_err < 0.000001)
+
+    // 3. 32x32 Gated DeltaNet Multi-Query Associative Recall (16 orthogonal keys)
+    GatedDeltaNet dn = gated_deltanet_new(32)
+    list<list<float>> keys = []
+    list<list<float>> vals = []
+    int m = 0
+    while (m < 16) {
+        list<float> kv = []
+        list<float> vv = []
+        int c = 0
+        while (c < 32) {
+            // Orthogonal Hadamard-like / one-hot-shifted basis keys for clean MQAR test
+            if (c == m) {
+                kv.push(1.0 + 0.0)
+            } else {
+                kv.push(0.0 + 0.0)
+            }
+            vv.push(sin(cast((m + 1) * (c + 1), float) * 0.37))
+            c = c + 1
+        }
+        list<float> vn = l2_normalize(vv)
+        keys.push(kv)
+        vals.push(vn)
+        gated_deltanet_step(dn, kv, vn, 1.0, 1.0)
+        m = m + 1
+    }
+
+    int exact_hits = 0
+    int q_idx = 0
+    while (q_idx < 16) {
+        list<float> pred = gated_deltanet_query(dn, keys[q_idx])
+        float cos_sim = dot_f(l2_normalize(pred), vals[q_idx])
+        if (cos_sim > 0.9999) {
+            exact_hits = exact_hits + 1
+        }
+        q_idx = q_idx + 1
+    }
+    assert_true((exact_hits) == (16))
+
+    // 4. Key Overwrite Test (Delta Rule erases stale value cleanly)
+    list<float> new_v0 = []
+    int c2 = 0
+    while (c2 < 32) {
+        new_v0.push(cos(cast(c2 + 1, float) * 0.91))
+        c2 = c2 + 1
+    }
+    list<float> new_v0_n = l2_normalize(new_v0)
+    gated_deltanet_step(dn, keys[0], new_v0_n, 1.0, 1.0)
+    list<float> pred0 = gated_deltanet_query(dn, keys[0])
+    float overwrite_cos = dot_f(l2_normalize(pred0), new_v0_n)
+    assert_true(overwrite_cos > 0.9999)
+
+    // 5. Householder Reflection (beta = 2.0) Exact Parity Tracking
+    GatedDeltaNet parity = gated_deltanet_new(4)
+    list<float> e0 = []
+    e0.push(1.0 + 0.0)
+    e0.push(0.0 + 0.0)
+    e0.push(0.0 + 0.0)
+    e0.push(0.0 + 0.0)
+    list<float> v_init = []
+    v_init.push(1.0 + 0.0)
+    v_init.push(0.0 + 0.0)
+    v_init.push(0.0 + 0.0)
+    v_init.push(0.0 + 0.0)
+    list<float> v_zero = []
+    v_zero.push(0.0 + 0.0)
+    v_zero.push(0.0 + 0.0)
+    v_zero.push(0.0 + 0.0)
+    v_zero.push(0.0 + 0.0)
+    // Initialize state to +1 on e0
+    gated_deltanet_step(parity, e0, v_init, 1.0, 1.0)
+    // Apply 5 odd reflections (beta = 2.0, v = 0 => S <- S(I - 2 e0 e0^T) flips sign!)
+    int p = 0
+    while (p < 5) {
+        gated_deltanet_step(parity, e0, v_zero, 1.0, 2.0)
+        p = p + 1
+    }
+    list<float> pout = gated_deltanet_query(parity, e0)
+    assert_true(pout[0] < -0.999)
+
+    // Apply 1 more reflection (6 total, even => +1.0)
+    gated_deltanet_step(parity, e0, v_zero, 1.0, 2.0)
+    list<float> pout2 = gated_deltanet_query(parity, e0)
+    assert_true(pout2[0] > 0.999)
+
+    
+    // 6. Layer-0 SIMD `tmac_pack_ternary` + `tmac_gemv_f64` Parity (tail rows m=19, k=64 + multi-tile m=96, k=256)
+    int sm = 96
+    int sk = 256
+    list<int> sq = []
+    int si = 0
+    while (si < sm * sk) {
+        int m3 = (si * 7 + 3) % 3
+        sq.push(m3 - 1)
+        si = si + 1
+    }
+    list<float> sx = []
+    int sj = 0
+    while (sj < sk) {
+        // Exact multiples of 1/60 so int8 activation quantization is lossless for strict parity test
+        int qi = ((sj * 13 + 5) % 121) - 60
+        float fv = cast(qi, float) / 60.0
+        sx.push(fv)
+        sj = sj + 1
+    }
+    float s_scale = 0.75
+    list<float> sy_simd = tmac_lut_gemv_simd(sm, sk, sq, sx, s_scale)
+    assert_true(sy_simd.length() == sm)
+    float max_simd_err = 0.0
+    int sr = 0
+    while (sr < sm) {
+        float ref_s = 0.0
+        int sc = 0
+        while (sc < sk) {
+            ref_s = ref_s + cast(sq[sr * sk + sc], float) * sx[sc]
+            sc = sc + 1
+        }
+        ref_s = ref_s * s_scale
+        float e_s = sy_simd[sr] - ref_s
+        if (e_s < 0.0) { e_s = 0.0 - e_s }
+        if (e_s > max_simd_err) { max_simd_err = e_s }
+        sr = sr + 1
+    }
+    assert_true(max_simd_err < 0.000001)
+
+    // Non-multiple-of-32 tail test (m = 19, k = 64)
+    int tm = 19
+    int tk = 64
+    list<int> tq = []
+    int ti = 0
+    while (ti < tm * tk) {
+        tq.push(((ti * 5 + 1) % 3) - 1)
+        ti = ti + 1
+    }
+    list<float> tx = []
+    int tj = 0
+    while (tj < tk) {
+        int qi = ((tj * 11 + 2) % 121) - 60
+        tx.push(cast(qi, float) / 60.0)
+        tj = tj + 1
+    }
+    float one_tx = 1.0
+    tx[0] = one_tx
+    list<float> ty_simd = tmac_lut_gemv_simd(tm, tk, tq, tx, 1.25)
+    assert_true(ty_simd.length() == tm)
+    float max_tail_err = 0.0
+    int tr = 0
+    while (tr < tm) {
+        float ref_t = 0.0
+        int tc = 0
+        while (tc < tk) {
+            ref_t = ref_t + cast(tq[tr * tk + tc], float) * tx[tc]
+            tc = tc + 1
+        }
+        ref_t = ref_t * 1.25
+        float e_t = ty_simd[tr] - ref_t
+        if (e_t < 0.0) { e_t = 0.0 - e_t }
+        if (e_t > max_tail_err) { max_tail_err = e_t }
+        tr = tr + 1
+    }
+    assert_true(max_tail_err < 0.000001)
+
+    print("ALL R-TH-Delta tests PASSED!")
+}

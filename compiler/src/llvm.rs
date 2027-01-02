@@ -114,6 +114,7 @@ pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String
     // The unit's own content-addressed string globals are definitions.
     for lit in &module.strings {
         g_defined.insert(crate::ir::str_global(lit));
+        g_defined.insert(crate::ir::str_obj_global(lit));
     }
     let mut referenced: HashSet<String> = HashSet::new();
     for f in &module.functions {
@@ -174,9 +175,14 @@ pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String
     lits.sort();
     for lit in lits {
         let (esc, n) = llvm_escape(lit);
+        let byte_len = lit.len();
         s.push_str(&format!(
             "@{} = linkonce_odr unnamed_addr constant [{n} x i8] c\"{esc}\"\n",
             crate::ir::str_global(lit)
+        ));
+        s.push_str(&format!(
+            "@{} = linkonce_odr unnamed_addr constant {{ i64, i64, i64, [{n} x i8] }} {{ i64 -1, i64 1, i64 {byte_len}, [{n} x i8] c\"{esc}\" }}, align 8\n",
+            crate::ir::str_obj_global(lit)
         ));
     }
     s.push('\n');
@@ -191,6 +197,35 @@ pub fn emit_module_llvm(module: &IrModule, triple: &str, db: &CheckDb) -> String
     }
     s.push_str(&emit_debug_info(module));
     s
+}
+
+/// Strip unused `@sn_gc_*` declarations from freestanding LLVM IR while
+/// preserving any declaration that the module body actually references.
+pub fn strip_unused_gc_decls(llvm_ir: String) -> String {
+    let mut referenced: HashSet<String> = HashSet::new();
+    for line in llvm_ir.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("declare ") {
+            continue;
+        }
+        if trimmed.contains("@sn_gc_") {
+            scan_referenced(trimmed, &mut referenced);
+        }
+    }
+    let mut out = String::with_capacity(llvm_ir.len());
+    for line in llvm_ir.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("declare ") {
+            if let Some(name) = defined_fn_name(trimmed) {
+                if name.starts_with("sn_gc_") && !referenced.contains(name) {
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
@@ -247,9 +282,14 @@ pub fn emit_llvm(module: &IrModule, triple: &str) -> String {
     lits.sort();
     for lit in lits {
         let (esc, n) = llvm_escape(lit);
+        let byte_len = lit.len();
         s.push_str(&format!(
             "@{} = linkonce_odr unnamed_addr constant [{n} x i8] c\"{esc}\"\n",
             crate::ir::str_global(lit)
+        ));
+        s.push_str(&format!(
+            "@{} = linkonce_odr unnamed_addr constant {{ i64, i64, i64, [{n} x i8] }} {{ i64 -1, i64 1, i64 {byte_len}, [{n} x i8] c\"{esc}\" }}, align 8\n",
+            crate::ir::str_obj_global(lit)
         ));
     }
     s.push('\n');
@@ -528,6 +568,7 @@ declare i64 @sn_list_contains_str(ptr, ptr)
 declare ptr @sn_error_new(ptr)
 declare ptr @sn_error_msg(ptr)
 declare void @sn_panic(ptr)
+declare void @sn_well_trap(ptr, ptr)
 ; SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt ε — the
 ; numeric contract layer's degraded runtime assertion (the boundary
 ; rule's fail-fast; the compile-time DBM engine never reaches the
@@ -589,6 +630,7 @@ declare void @sn_rt_shutdown(i64)
 declare void @sn_retain(ptr)
 declare void @sn_release(ptr)
 declare ptr @sn_clos_new(ptr, ptr)
+declare ptr @sn_clos_new_env(ptr, ptr, i64)
 declare ptr @sn_clos_fn(ptr)
 declare ptr @sn_clos_env(ptr)
 declare void @sn_json_parse(ptr, ptr, ptr)
@@ -596,6 +638,7 @@ declare ptr @sn_json_object()
 declare ptr @sn_json_array()
 declare ptr @sn_json_string(ptr)
 declare ptr @sn_json_int(i64)
+declare ptr @sn_json_float(double)
 declare ptr @sn_json_bool(i64)
 declare ptr @sn_json_null()
 declare void @sn_json_set(ptr, ptr, ptr)
@@ -603,10 +646,13 @@ declare void @sn_json_push(ptr, ptr)
 declare ptr @sn_json_encode(ptr)
 declare ptr @sn_json_as_str(ptr)
 declare i64 @sn_json_as_int(ptr)
+declare double @sn_json_as_float(ptr)
 declare i64 @sn_json_as_bool(ptr)
 declare i64 @sn_json_is_null(ptr)
 declare i64 @sn_json_is_object(ptr)
 declare i64 @sn_json_is_list(ptr)
+declare i64 @sn_json_is_int(ptr)
+declare i64 @sn_json_is_float(ptr)
 declare i64 @sn_json_len(ptr)
 declare ptr @sn_json_get(ptr, ptr)
 declare ptr @sn_json_at(ptr, i64)
@@ -649,6 +695,11 @@ declare i64 @sn_ptr_load_byte(ptr, i64)
 declare void @sn_ptr_store_byte(ptr, i64, i64)
 declare double @sn_ptr_load_f64(ptr, i64)
 declare void @sn_ptr_store_f64(ptr, i64, double)
+declare void @sn_gemm_f64(ptr, ptr, ptr, i64, i64, i64)
+declare void @sn_fwht_f64(ptr, i64)
+declare void @sn_tmac_pack_ternary(ptr, ptr, i64, i64)
+declare void @sn_tmac_gemv_f64(ptr, ptr, ptr, i64, i64, double)
+declare void @sn_ntt_conv_i64(ptr, ptr, ptr, i64, i64, i64)
 declare ptr @sn_ptr_load_str(ptr, i64)
 declare void @sn_ptr_store_str(ptr, i64, ptr, i64)
 declare ptr @sn_ptr_alloc(i64)
@@ -783,6 +834,9 @@ declare ptr @sn_wave_stream_new(i64)
 declare void @sn_wave_emit(ptr, i64, i64, i64, i64)
 declare void @sn_wave_stream_drain(ptr, ptr, ptr)
 declare void @sn_wave_stream_free(ptr)
+declare i64 @sn_wave_stream_len(ptr)
+declare ptr @sn_wave_stream_drain_a(ptr)
+declare ptr @sn_wave_stream_drain_b(ptr)
 ; SWARM RABBIT HOLE — Wave 14 (Impl-S, Cohort Delta): the SFC
 ; layouts — A2's space-filling-geometry decision table executable
 ; (morton list = tensor iteration; hilbert map = range queries).
@@ -824,6 +878,38 @@ declare i64 @sn_hilbert_rebuild(ptr)
 declare i64 @sn_hilbert_is_dirty(ptr)
 declare i64 @sn_hilbert_epoch(ptr)
 declare i64 @sn_sfc_path()
+declare i64 @sn_morton3_index(i64, i64, i64)
+declare i64 @sn_morton3_x(i64)
+declare i64 @sn_morton3_y(i64)
+declare i64 @sn_morton3_z(i64)
+declare ptr @sn_morton3_new(i64, i64, i64)
+declare i64 @sn_morton3_get(ptr, i64, i64, i64)
+declare void @sn_morton3_set(ptr, i64, i64, i64, i64)
+declare i64 @sn_morton3_len(ptr)
+declare i64 @sn_morton3_logical_len(ptr)
+declare i64 @sn_morton3_scan_get(ptr, i64)
+declare i64 @sn_hilbert_nd_code(ptr, i64)
+declare ptr @sn_hilbert_nd_decode(i64, i64, i64)
+declare i64 @sn_hilbert3_code(i64, i64, i64, i64)
+declare i64 @sn_hilbert3_dx(i64, i64)
+declare i64 @sn_hilbert3_dy(i64, i64)
+declare i64 @sn_hilbert3_dz(i64, i64)
+declare ptr @sn_hilbert3_new(i64)
+declare void @sn_hilbert3_insert(ptr, i64, i64, i64, i64)
+declare void @sn_hilbert3_insert_unordered(ptr, i64, i64, i64, i64)
+declare i64 @sn_hilbert3_rebuild(ptr)
+declare i64 @sn_hilbert3_is_dirty(ptr)
+declare i64 @sn_hilbert3_epoch(ptr)
+declare i64 @sn_hilbert3_get(ptr, i64, i64, i64)
+declare i64 @sn_hilbert3_has(ptr, i64, i64, i64)
+declare i64 @sn_hilbert3_len(ptr)
+declare i64 @sn_hilbert3_entry_key(ptr, i64)
+declare i64 @sn_hilbert3_entry_x(ptr, i64)
+declare i64 @sn_hilbert3_entry_y(ptr, i64)
+declare i64 @sn_hilbert3_entry_z(ptr, i64)
+declare i64 @sn_hilbert3_entry_val(ptr, i64)
+declare i64 @sn_hilbert3_box_first(ptr, i64, i64, i64, i64, i64, i64)
+declare i64 @sn_hilbert3_box_next(ptr, i64, i64, i64, i64, i64, i64, i64)
 ; SWARM RABBIT HOLE — Wave 16 (Impl-U, Cohort Delta): the tape —
 ; W2C's P5↔P2 elevation plan executable (§36–§38, §48 item 4). The
 ; lane-backed chronicle header + the three record kinds; the two

@@ -1,0 +1,215 @@
+use url.url
+use std.test
+
+fn main() {
+    // 1. Full URL with userinfo, port, path, query, and fragment
+    Url u1 = _url_empty()
+    error e1 = none
+    u1, e1 = parse_url("HTTPS://alice:s3cr3t@example.com:8443/api/v1/items?page=2&sort=asc#results")
+    assert_ok(e1)
+    assert_eq_str(u1.scheme, "https")
+    assert_eq_str(u1.userinfo, "alice:s3cr3t")
+    assert_eq_str(u1.host, "example.com")
+    assert_eq_int(u1.port, 8443)
+    assert_eq_int(u1.effective_port(), 8443)
+    assert_eq_str(u1.path, "/api/v1/items")
+    assert_eq_str(u1.raw_query, "page=2&sort=asc")
+    assert_eq_str(u1.fragment, "results")
+    assert_eq_str(u1.query_get("page", ""), "2")
+    assert_eq_str(u1.query_get("sort", ""), "asc")
+    assert_eq_str(u1.query_get("missing", "default"), "default")
+    assert_eq_str(u1.to_str(), "https://alice:s3cr3t@example.com:8443/api/v1/items?page=2&sort=asc#results")
+
+    // 2. Effective ports for http, https, ftp, and unknown scheme
+    Url u_http = _url_empty()
+    error e_http = none
+    u_http, e_http = parse_url("http://example.com/hello")
+    assert_ok(e_http)
+    assert_eq_int(u_http.port, -1)
+    assert_eq_int(u_http.effective_port(), 80)
+
+    Url u_https = _url_empty()
+    error e_https = none
+    u_https, e_https = parse_url("https://example.com")
+    assert_ok(e_https)
+    assert_eq_int(u_https.port, -1)
+    assert_eq_int(u_https.effective_port(), 443)
+
+    Url u_ftp = _url_empty()
+    error e_ftp = none
+    u_ftp, e_ftp = parse_url("ftp://files.example.com/pub")
+    assert_ok(e_ftp)
+    assert_eq_int(u_ftp.port, -1)
+    assert_eq_int(u_ftp.effective_port(), 21)
+
+    Url u_ws = _url_empty()
+    error e_ws = none
+    u_ws, e_ws = parse_url("ws://chat.example.com/socket")
+    assert_ok(e_ws)
+    assert_eq_int(u_ws.effective_port(), -1)
+
+    // 3. IPv6 bracketed hosts [::1]:8080 and [::1]
+    Url u_v6 = _url_empty()
+    error e_v6 = none
+    u_v6, e_v6 = parse_url("http://[::1]:8080/status?verbose=1#top")
+    assert_ok(e_v6)
+    assert_eq_str(u_v6.scheme, "http")
+    assert_eq_str(u_v6.host, "[::1]")
+    assert_eq_int(u_v6.port, 8080)
+    assert_eq_int(u_v6.effective_port(), 8080)
+    assert_eq_str(u_v6.path, "/status")
+    assert_eq_str(u_v6.raw_query, "verbose=1")
+    assert_eq_str(u_v6.fragment, "top")
+    assert_eq_str(u_v6.to_str(), "http://[::1]:8080/status?verbose=1#top")
+
+    Url u_v6_no_port = _url_empty()
+    error e_v6_np = none
+    u_v6_no_port, e_v6_np = parse_url("https://[2001:db8::1]/index.html")
+    assert_ok(e_v6_np)
+    assert_eq_str(u_v6_no_port.host, "[2001:db8::1]")
+    assert_eq_int(u_v6_no_port.port, -1)
+    assert_eq_int(u_v6_no_port.effective_port(), 443)
+    assert_eq_str(u_v6_no_port.to_str(), "https://[2001:db8::1]/index.html")
+
+    // 4. Relative URLs
+    Url u_rel = _url_empty()
+    error e_rel = none
+    u_rel, e_rel = parse_url("/a/b?k=v&empty#frag")
+    assert_ok(e_rel)
+    assert_eq_str(u_rel.scheme, "")
+    assert_eq_str(u_rel.host, "")
+    assert_eq_int(u_rel.port, -1)
+    assert_eq_str(u_rel.path, "/a/b")
+    assert_eq_str(u_rel.raw_query, "k=v&empty")
+    assert_eq_str(u_rel.fragment, "frag")
+    assert_eq_str(u_rel.query_get("k", ""), "v")
+    assert_eq_str(u_rel.query_get("empty", "x"), "")
+    assert_eq_str(u_rel.to_str(), "/a/b?k=v&empty#frag")
+
+    // 5. parse_query and encode_query round-trip with percent-encoding and '+'
+    map<str, str> qp = parse_query("name=Alice+Smith&msg=hello%20world%21&tag=a%26b")
+    assert_eq_str(qp["name"], "Alice Smith")
+    assert_eq_str(qp["msg"], "hello world!")
+    assert_eq_str(qp["tag"], "a&b")
+
+    str enc = encode_query(qp)
+    map<str, str> qp2 = parse_query(enc)
+    assert_eq_str(qp2["name"], "Alice Smith")
+    assert_eq_str(qp2["msg"], "hello world!")
+    assert_eq_str(qp2["tag"], "a&b")
+
+    // Leading '?' tolerated in parse_query
+    map<str, str> qp3 = parse_query("?x=1&y=2")
+    assert_eq_str(qp3["x"], "1")
+    assert_eq_str(qp3["y"], "2")
+
+    // 6. url_normalize_path
+    assert_eq_str(url_normalize_path("/a/b/c/./../../g"), "/a/g")
+    assert_eq_str(url_normalize_path("mid/content=5/../6"), "mid/6")
+    assert_eq_str(url_normalize_path("/a/b/.."), "/a/")
+    assert_eq_str(url_normalize_path("/./"), "/")
+    assert_eq_str(url_normalize_path("/.."), "/")
+
+    // 7. url_join (RFC 3986 §5.2)
+    str base = "http://a/b/c/d;p?q"
+    str j1 = ""
+    error ej1 = none
+    j1, ej1 = url_join(base, "g")
+    assert_ok(ej1)
+    assert_eq_str(j1, "http://a/b/c/g")
+
+    str j2 = ""
+    error ej2 = none
+    j2, ej2 = url_join(base, "./g")
+    assert_ok(ej2)
+    assert_eq_str(j2, "http://a/b/c/g")
+
+    str j3 = ""
+    error ej3 = none
+    j3, ej3 = url_join(base, "../g")
+    assert_ok(ej3)
+    assert_eq_str(j3, "http://a/b/g")
+
+    str j4 = ""
+    error ej4 = none
+    j4, ej4 = url_join(base, "../../g")
+    assert_ok(ej4)
+    assert_eq_str(j4, "http://a/g")
+
+    str j5 = ""
+    error ej5 = none
+    j5, ej5 = url_join(base, "/abs/path?new=1#h")
+    assert_ok(ej5)
+    assert_eq_str(j5, "http://a/abs/path?new=1#h")
+
+    str j6 = ""
+    error ej6 = none
+    j6, ej6 = url_join(base, "?override=true")
+    assert_ok(ej6)
+    assert_eq_str(j6, "http://a/b/c/d;p?override=true")
+
+    str j7 = ""
+    error ej7 = none
+    j7, ej7 = url_join(base, "#onlyfrag")
+    assert_ok(ej7)
+    assert_eq_str(j7, "http://a/b/c/d;p?q#onlyfrag")
+
+    // 8. Invalid scheme, port, and IPv6 bracket errors
+    Url bad_u = _url_empty()
+    error eb1 = none
+    bad_u, eb1 = parse_url("1http://example.com")
+    assert_err(eb1)
+
+    error eb2 = none
+    bad_u, eb2 = parse_url("ht!tp://example.com")
+    assert_err(eb2)
+
+    error eb3 = none
+    bad_u, eb3 = parse_url("://example.com")
+    assert_err(eb3)
+
+    error eb4 = none
+    bad_u, eb4 = parse_url("http://example.com:70000/a")
+    assert_err(eb4)
+
+    error eb5 = none
+    bad_u, eb5 = parse_url("http://example.com:abc/a")
+    assert_err(eb5)
+
+    error eb6 = none
+    bad_u, eb6 = parse_url("http://[::1/a")
+    assert_err(eb6)
+
+    // 9. Contract-checked url_with_port_checked
+    Url u_port = url_with_port_checked(u_http, 8080)
+    assert_eq_int(u_port.port, 8080)
+    assert_eq_str(u_port.to_str(), "http://example.com:8080/hello")
+    assert_eq_int(u_http.port, -1)
+
+    // 10. parse_url_batch sequential fast-path (< 8)
+    list<str> small = ["https://a.test/1", "http://b.test:8080/2", "/rel/3"]
+    list<Url> small_res = parse_url_batch(small)
+    assert_eq_int(small_res.length(), 3)
+    assert_eq_str(small_res[0].host, "a.test")
+    assert_eq_int(small_res[1].port, 8080)
+    assert_eq_str(small_res[2].path, "/rel/3")
+
+    // 11. parse_url_batch parallel nursery path (24 URLs, exact order preserved)
+    list<str> batch = []
+    int i = 0
+    while (i < 24) {
+        batch.push("https://svc" + cast(i, str) + ".example.com:" + cast(8000 + i, str) + "/v1/item/" + cast(i, str) + "?id=" + cast(i, str))
+        i += 1
+    }
+    list<Url> batch_res = parse_url_batch(batch)
+    assert_eq_int(batch_res.length(), 24)
+    int k = 0
+    while (k < 24) {
+        assert_eq_str(batch_res[k].scheme, "https")
+        assert_eq_str(batch_res[k].host, "svc" + cast(k, str) + ".example.com")
+        assert_eq_int(batch_res[k].port, 8000 + k)
+        assert_eq_str(batch_res[k].path, "/v1/item/" + cast(k, str))
+        assert_eq_str(batch_res[k].query_get("id", ""), cast(k, str))
+        k += 1
+    }
+}

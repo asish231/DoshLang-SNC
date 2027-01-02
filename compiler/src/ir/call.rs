@@ -463,6 +463,10 @@ impl Cx<'_> {
                 self.line(&format!("call void @sn_panic(ptr {})", vs[0].0));
                 ("0".into(), Type::Void)
             }
+            "well_trap" => {
+                self.line(&format!("call void @sn_well_trap(ptr {}, ptr {})", vs[0].0, vs[1].0));
+                ("0".into(), Type::Void)
+            }
             "error" => {
                 let r = self.t();
                 self.line(&format!("{r} = call ptr @sn_error_new(ptr {})", vs[0].0));
@@ -506,6 +510,31 @@ impl Cx<'_> {
             "json_int_new" => {
                 let r = self.t();
                 self.line(&format!("{r} = call ptr @sn_json_int(i64 {})", vs[0].0));
+                (r, Type::Json)
+            }
+            "json_float_new" => {
+                let fv = match vs[0].1 {
+                    Type::Float => vs[0].0.clone(),
+                    Type::Dec(scale) => {
+                        let c = self.t();
+                        self.line(&format!("{c} = sitofp i64 {} to double", vs[0].0));
+                        if scale == 0 {
+                            c
+                        } else {
+                            let div = 10f64.powi(scale as i32);
+                            let d = self.t();
+                            self.line(&format!("{d} = fdiv double {c}, {div:.1}"));
+                            d
+                        }
+                    }
+                    _ => {
+                        let c = self.t();
+                        self.line(&format!("{c} = sitofp i64 {} to double", vs[0].0));
+                        c
+                    }
+                };
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_json_float(double {fv})"));
                 (r, Type::Json)
             }
             "json_bool_new" => {
@@ -1195,7 +1224,27 @@ impl Cx<'_> {
                         continue; // storage does not dominate this point
                     }
                     if let Some((an, t)) = self.locals.get(&nm).cloned() {
-                        if t.is_ptr()
+                        if let Type::Record(rn) = &t {
+                            // Local record is stored inline in alloca `%an`: push every
+                            // pointer field at its exact byte offset (never offset 0 blindly).
+                            let mut stack_recs: Vec<(String, i64)> = vec![(rn.clone(), 0)];
+                            while let Some((rec_name, base_off)) = stack_recs.pop() {
+                                if let Some(info) = self.db.records.get(&rec_name).cloned() {
+                                    for f in &info.fields {
+                                        let off = base_off + f.offset as i64;
+                                        if let Type::Record(inner_rn) = &f.ty {
+                                            stack_recs.push((inner_rn.clone(), off));
+                                        } else if f.ty.is_ptr() || matches!(f.ty, Type::Optional(_)) {
+                                            let fp = self.t();
+                                            self.line(&format!("{fp} = getelementptr i8, ptr {an}, i64 {off}"));
+                                            let val = self.t();
+                                            self.line(&format!("{val} = load ptr, ptr {fp}"));
+                                            self.line(&format!("call void @sn_gc_root_push(ptr {val})"));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if t.is_ptr()
                             || matches!(
                                 t,
                                 Type::Str
@@ -1280,6 +1329,50 @@ impl Cx<'_> {
                         "call void @sn_ptr_store(ptr {base}, i64 {off}, i64 {val})"
                     )),
                 }
+                ("0".into(), Type::Void)
+            }
+            "gemm_f64" => {
+                let pa = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pb = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pc = self.as_ptr(vs.get(2).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(2).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let m = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                let k = vs.get(4).map(|x| x.0.clone()).unwrap_or("0".into());
+                let nn = vs.get(5).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_gemm_f64(ptr {pa}, ptr {pb}, ptr {pc}, i64 {m}, i64 {k}, i64 {nn})"));
+                ("0".into(), Type::Void)
+            }
+            "fwht_f64" => {
+                let px = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let nn = vs.get(1).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_fwht_f64(ptr {px}, i64 {nn})"));
+                ("0".into(), Type::Void)
+            }
+            "tmac_pack_ternary" => {
+                let pw = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pp = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let m = vs.get(2).map(|x| x.0.clone()).unwrap_or("0".into());
+                let k = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_tmac_pack_ternary(ptr {pw}, ptr {pp}, i64 {m}, i64 {k})"));
+                ("0".into(), Type::Void)
+            }
+            "tmac_gemv_f64" => {
+                let pp = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let px = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let py = self.as_ptr(vs.get(2).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(2).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let m = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                let k = vs.get(4).map(|x| x.0.clone()).unwrap_or("0".into());
+                let sc = vs.get(5).map(|x| x.0.clone()).unwrap_or("1.0".into());
+                self.line(&format!("call void @sn_tmac_gemv_f64(ptr {pp}, ptr {px}, ptr {py}, i64 {m}, i64 {k}, double {sc})"));
+                ("0".into(), Type::Void)
+            }
+            "ntt_conv_i64" => {
+                let pa = self.as_ptr(vs.first().map(|x| x.0.clone()).unwrap_or("null".into()), vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let pb = self.as_ptr(vs.get(1).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(1).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let po = self.as_ptr(vs.get(2).map(|x| x.0.clone()).unwrap_or("null".into()), vs.get(2).map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let nn = vs.get(3).map(|x| x.0.clone()).unwrap_or("0".into());
+                let pp = vs.get(4).map(|x| x.0.clone()).unwrap_or("0".into());
+                let gg = vs.get(5).map(|x| x.0.clone()).unwrap_or("0".into());
+                self.line(&format!("call void @sn_ntt_conv_i64(ptr {pa}, ptr {pb}, ptr {po}, i64 {nn}, i64 {pp}, i64 {gg})"));
                 ("0".into(), Type::Void)
             }
             "ptr_load_str" => {
@@ -2033,6 +2126,222 @@ impl Cx<'_> {
             "sfc_path" => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_sfc_path()"));
+                (r, Type::Int)
+            }
+            "wave_stream_new" => {
+                let n = self.sfc_i(&vs, 0);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_wave_stream_new(i64 {n})"));
+                (r, Type::Ptr)
+            }
+            "wave_emit" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let tid = self.sfc_i(&vs, 1);
+                let seq = self.sfc_i(&vs, 2);
+                let a = self.sfc_i(&vs, 3);
+                let b = self.sfc_i(&vs, 4);
+                self.line(&format!("call void @sn_wave_emit(ptr {p}, i64 {tid}, i64 {seq}, i64 {a}, i64 {b})"));
+                ("0".into(), Type::Void)
+            }
+            "wave_stream_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_wave_stream_len(ptr {p})"));
+                (r, Type::Int)
+            }
+            "wave_stream_drain_a" | "wave_stream_drain_b" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let f = if n == "wave_stream_drain_a" { "sn_wave_stream_drain_a" } else { "sn_wave_stream_drain_b" };
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @{f}(ptr {p})"));
+                (r, Type::List(Box::new(Type::Int)))
+            }
+            "wave_stream_free" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                self.line(&format!("call void @sn_wave_stream_free(ptr {p})"));
+                ("0".into(), Type::Void)
+            }
+            "morton3_index" => {
+                let x = self.sfc_i(&vs, 0);
+                let y = self.sfc_i(&vs, 1);
+                let z = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton3_index(i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Int)
+            }
+            "morton3_x" | "morton3_y" | "morton3_z" => {
+                let c = self.sfc_i(&vs, 0);
+                let f = match n { "morton3_x" => "sn_morton3_x", "morton3_y" => "sn_morton3_y", _ => "sn_morton3_z" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(i64 {c})"));
+                (r, Type::Int)
+            }
+            "morton3_new" => {
+                let d1 = self.sfc_i(&vs, 0);
+                let d2 = self.sfc_i(&vs, 1);
+                let d3 = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_morton3_new(i64 {d1}, i64 {d2}, i64 {d3})"));
+                (r, Type::Ptr)
+            }
+            "morton3_get" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton3_get(ptr {p}, i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Int)
+            }
+            "morton3_set" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let v = self.sfc_i(&vs, 4);
+                self.line(&format!("call void @sn_morton3_set(ptr {p}, i64 {x}, i64 {y}, i64 {z}, i64 {v})"));
+                ("0".into(), Type::Void)
+            }
+            "morton3_len" | "morton3_logical_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let f = if n == "morton3_len" { "sn_morton3_len" } else { "sn_morton3_logical_len" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(ptr {p})"));
+                (r, Type::Int)
+            }
+            "morton3_scan_get" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let k = self.sfc_i(&vs, 1);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_morton3_scan_get(ptr {p}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert_nd_code" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let k = self.sfc_i(&vs, 1);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert_nd_code(ptr {p}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert_nd_decode" => {
+                let code = self.sfc_i(&vs, 0);
+                let dims = self.sfc_i(&vs, 1);
+                let k = self.sfc_i(&vs, 2);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_hilbert_nd_decode(i64 {code}, i64 {dims}, i64 {k})"));
+                (r, Type::List(Box::new(Type::Int)))
+            }
+            "hilbert3_code" => {
+                let x = self.sfc_i(&vs, 0);
+                let y = self.sfc_i(&vs, 1);
+                let z = self.sfc_i(&vs, 2);
+                let k = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_code(i64 {x}, i64 {y}, i64 {z}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert3_dx" | "hilbert3_dy" | "hilbert3_dz" => {
+                let c = self.sfc_i(&vs, 0);
+                let k = self.sfc_i(&vs, 1);
+                let f = match n { "hilbert3_dx" => "sn_hilbert3_dx", "hilbert3_dy" => "sn_hilbert3_dy", _ => "sn_hilbert3_dz" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(i64 {c}, i64 {k})"));
+                (r, Type::Int)
+            }
+            "hilbert3_new" => {
+                let k = self.sfc_i(&vs, 0);
+                let r = self.t();
+                self.line(&format!("{r} = call ptr @sn_hilbert3_new(i64 {k})"));
+                (r, Type::Ptr)
+            }
+            "hilbert3_insert" | "hilbert3_insert_unordered" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let v = self.sfc_i(&vs, 4);
+                let f = if n == "hilbert3_insert" { "sn_hilbert3_insert" } else { "sn_hilbert3_insert_unordered" };
+                self.line(&format!("call void @{f}(ptr {p}, i64 {x}, i64 {y}, i64 {z}, i64 {v})"));
+                ("0".into(), Type::Void)
+            }
+            "hilbert3_rebuild" | "hilbert3_epoch" | "hilbert3_len" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let f = match n { "hilbert3_rebuild" => "sn_hilbert3_rebuild", "hilbert3_epoch" => "sn_hilbert3_epoch", _ => "sn_hilbert3_len" };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(ptr {p})"));
+                (r, Type::Int)
+            }
+            "hilbert3_is_dirty" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_is_dirty(ptr {p})"));
+                (r, Type::Bool)
+            }
+            "hilbert3_get" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_get(ptr {p}, i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Int)
+            }
+            "hilbert3_has" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x = self.sfc_i(&vs, 1);
+                let y = self.sfc_i(&vs, 2);
+                let z = self.sfc_i(&vs, 3);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_has(ptr {p}, i64 {x}, i64 {y}, i64 {z})"));
+                (r, Type::Bool)
+            }
+            "hilbert3_entry_key" | "hilbert3_entry_x" | "hilbert3_entry_y"
+            | "hilbert3_entry_z" | "hilbert3_entry_val" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let idx = self.sfc_i(&vs, 1);
+                let f = match n {
+                    "hilbert3_entry_key" => "sn_hilbert3_entry_key",
+                    "hilbert3_entry_x" => "sn_hilbert3_entry_x",
+                    "hilbert3_entry_y" => "sn_hilbert3_entry_y",
+                    "hilbert3_entry_z" => "sn_hilbert3_entry_z",
+                    _ => "sn_hilbert3_entry_val",
+                };
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @{f}(ptr {p}, i64 {idx})"));
+                (r, Type::Int)
+            }
+            "hilbert3_box_first" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x0 = self.sfc_i(&vs, 1); let y0 = self.sfc_i(&vs, 2); let z0 = self.sfc_i(&vs, 3);
+                let x1 = self.sfc_i(&vs, 4); let y1 = self.sfc_i(&vs, 5); let z1 = self.sfc_i(&vs, 6);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_box_first(ptr {p}, i64 {x0}, i64 {y0}, i64 {z0}, i64 {x1}, i64 {y1}, i64 {z1})"));
+                (r, Type::Int)
+            }
+            "hilbert3_box_next" => {
+                let p0 = vs.first().map(|x| x.0.clone()).unwrap_or("null".into());
+                let p = self.as_ptr(p0, vs.first().map(|x| x.1.clone()).unwrap_or(Type::Ptr));
+                let x0 = self.sfc_i(&vs, 1); let y0 = self.sfc_i(&vs, 2); let z0 = self.sfc_i(&vs, 3);
+                let x1 = self.sfc_i(&vs, 4); let y1 = self.sfc_i(&vs, 5); let z1 = self.sfc_i(&vs, 6);
+                let idx = self.sfc_i(&vs, 7);
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_hilbert3_box_next(ptr {p}, i64 {x0}, i64 {y0}, i64 {z0}, i64 {x1}, i64 {y1}, i64 {z1}, i64 {idx})"));
                 (r, Type::Int)
             }
             /* Tape builtins (SWARM RABBIT HOLE, Wave 16, Impl-U,
@@ -2881,6 +3190,11 @@ impl Cx<'_> {
                 self.line(&format!("{r} = call i64 @sn_json_as_int(ptr {b})"));
                 (r, Type::Int)
             }
+            (Type::Json, "as_float") => {
+                let r = self.t();
+                self.line(&format!("{r} = call double @sn_json_as_float(ptr {b})"));
+                (r, Type::Float)
+            }
             (Type::Json, "as_bool") => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_json_as_bool(ptr {b})"));
@@ -2899,6 +3213,16 @@ impl Cx<'_> {
             (Type::Json, "is_list") => {
                 let r = self.t();
                 self.line(&format!("{r} = call i64 @sn_json_is_list(ptr {b})"));
+                (r, Type::Bool)
+            }
+            (Type::Json, "is_int") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_json_is_int(ptr {b})"));
+                (r, Type::Bool)
+            }
+            (Type::Json, "is_float") => {
+                let r = self.t();
+                self.line(&format!("{r} = call i64 @sn_json_is_float(ptr {b})"));
                 (r, Type::Bool)
             }
             (Type::Json, "length") => {
@@ -3016,6 +3340,38 @@ impl Cx<'_> {
                 }
 
                 self.vcall(&b, m, &sig, &vs)
+            }
+            (Type::Record(rn), m) | (Type::Enum(rn), m) => {
+                let key = format!("{rn}::{m}");
+                if let Some(sig) = self.db.funcs.get(&key).cloned() {
+                    let self_is_non_ptr = matches!(&bt, Type::Enum(en) if !self.db.is_algebraic_enum(en));
+                    let self_ll = if self_is_non_ptr { llty(&bt) } else { "ptr".to_string() };
+                    let mut argv = vec![format!("{self_ll} {b}")];
+                    let extra_params = if sig.params.first().is_some_and(|p| p.0 == "self") {
+                        &sig.params[1..]
+                    } else {
+                        &sig.params[..]
+                    };
+                    for (i, p) in extra_params.iter().enumerate() {
+                        if i < vs.len() {
+                            let (v2, _) = self.coerce(vs[i].0.clone(), &vs[i].1, &p.1);
+                            let pll = match &p.1 {
+                                Type::Enum(en) if self.db.is_algebraic_enum(en) => "ptr".to_string(),
+                                _ => llty(&p.1),
+                            };
+                            argv.push(format!("{pll} {v2}"));
+                        }
+                    }
+                    let rty = llty_ret(&sig.ret);
+                    if rty == "void" {
+                        self.line(&format!("call void @{}({})", sig.llvm, argv.join(", ")));
+                        return ("0".into(), Type::Void);
+                    }
+                    let r = self.t();
+                    self.line(&format!("{r} = call {rty} @{}({})", sig.llvm, argv.join(", ")));
+                    return (r, sig.ret.clone());
+                }
+                ("0".into(), Type::Void)
             }
             (Type::Contract(c), m) => {
                 let sig = self.lookup_contract_method(c, m);
@@ -3186,6 +3542,10 @@ impl Cx<'_> {
                         } else if ft == "double" {
                             let v = self.t();
                             self.line(&format!("{v} = load double, ptr {fp}"));
+                            return (v, f.ty.clone());
+                        } else if ft == "ptr" {
+                            let v = self.t();
+                            self.line(&format!("{v} = load ptr, ptr {fp}"));
                             return (v, f.ty.clone());
                         } else {
                             let raw = self.t();

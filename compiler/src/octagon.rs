@@ -50,11 +50,7 @@ pub fn bar(u: usize) -> usize {
 /// floor_div2(-1) == -1, floor_div2(-3) == -2, floor_div2(3) == 1).
 #[inline]
 pub fn floor_div2(x: i64) -> i64 {
-    if x >= 0 {
-        x / 2
-    } else {
-        (x - 1) / 2
-    }
+    x.div_euclid(2)
 }
 
 /// Round down to the nearest even integer: 2 * floor(x / 2).
@@ -229,12 +225,18 @@ enum OctStep {
 }
 
 /// Integer Octagon over `n_vars` variables (`dim = 2 * n_vars` signed vertices).
+/// Maximum magnitude `|c|` such that `±2*c` is strictly representable
+/// inside the octagonal DBM (`|2*c| < INF`, avoiding `i64::MIN` saturation).
+const OCT_MAX_UNARY: i64 = (INF - 1) / 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Octagon {
     pub n_vars: usize,
     pub dim: usize,
     pub d: Vec<i64>,
     pub seeds: Vec<OctSeed>,
+    pub exact_lb: Vec<Option<i64>>,
+    pub exact_ub: Vec<Option<i64>>,
 }
 
 impl Octagon {
@@ -249,6 +251,8 @@ impl Octagon {
             dim,
             d,
             seeds: Vec::new(),
+            exact_lb: vec![None; n_vars],
+            exact_ub: vec![None; n_vars],
         }
     }
 
@@ -277,12 +281,28 @@ impl Octagon {
 
     /// `x_i <= c`  (encoded as `(+x_i) - (-x_i) <= 2c`).
     pub fn seed_ub(&mut self, i: usize, c: i64) {
-        self.seed_raw(pos(i), neg(i), c.saturating_mul(2));
+        if i < self.exact_ub.len() {
+            self.exact_ub[i] = Some(match self.exact_ub[i] {
+                Some(prev) => prev.min(c),
+                None => c,
+            });
+        }
+        if (-OCT_MAX_UNARY..=OCT_MAX_UNARY).contains(&c) {
+            self.seed_raw(pos(i), neg(i), c * 2);
+        }
     }
 
     /// `x_i >= c`  (encoded as `(-x_i) - (+x_i) <= -2c`).
     pub fn seed_lb(&mut self, i: usize, c: i64) {
-        self.seed_raw(neg(i), pos(i), c.saturating_neg().saturating_mul(2));
+        if i < self.exact_lb.len() {
+            self.exact_lb[i] = Some(match self.exact_lb[i] {
+                Some(prev) => prev.max(c),
+                None => c,
+            });
+        }
+        if (-OCT_MAX_UNARY..=OCT_MAX_UNARY).contains(&c) {
+            self.seed_raw(neg(i), pos(i), (-c) * 2);
+        }
     }
 
     /// `x_i - x_j <= c`.
@@ -302,6 +322,13 @@ impl Octagon {
 
     /// Miné integer tightening closure in place. Returns `true` iff non-empty.
     pub fn tight_close(&mut self) -> bool {
+        for i in 0..self.n_vars {
+            if let (Some(lo), Some(hi)) = (self.exact_lb[i], self.exact_ub[i]) {
+                if lo > hi {
+                    return false;
+                }
+            }
+        }
         let dim = self.dim;
         // 1. Floyd-Warshall shortest-path closure
         for k in 0..dim {
@@ -594,13 +621,25 @@ impl Octagon {
     /// Query implied upper bound on `x_i`.
     pub fn ub(&self, i: usize) -> Option<i64> {
         let v = self.d[self.idx(pos(i), neg(i))];
-        if v >= INF { None } else { Some(floor_div2(v)) }
+        let dbm_ub = if v >= INF { None } else { Some(floor_div2(v)) };
+        match (dbm_ub, self.exact_ub.get(i).copied().flatten()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Query implied lower bound on `x_i`.
     pub fn lb(&self, i: usize) -> Option<i64> {
         let v = self.d[self.idx(neg(i), pos(i))];
-        if v >= INF { None } else { Some(floor_div2(v).saturating_neg()) }
+        let dbm_lb = if v >= INF { None } else { Some(floor_div2(v).saturating_neg()) };
+        match (dbm_lb, self.exact_lb.get(i).copied().flatten()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Construct a concrete integer model `x ∈ ℤ^n` satisfying EVERY constraint
@@ -613,8 +652,12 @@ impl Octagon {
         }
         let mut model = vec![0i64; self.n_vars];
         for i in 0..self.n_vars {
-            let lo = work.lb(i).unwrap_or(-1_000_000);
-            let hi = work.ub(i).unwrap_or(1_000_000);
+            let (lo, hi) = match (work.lb(i), work.ub(i)) {
+                (Some(l), Some(h)) => (l, h),
+                (Some(l), None) => (l, l.saturating_add(1_000_000)),
+                (None, Some(h)) => (h.saturating_sub(1_000_000), h),
+                (None, None) => (-1_000_000, 1_000_000),
+            };
             if lo > hi {
                 return None;
             }
@@ -634,6 +677,139 @@ impl Octagon {
             }
         }
         Some(model)
+    }
+
+    /// Wave C (Track 3): Miné 2006 §4.3 multi-model octagon sampler for
+    /// `--fuzz-contracts`. Generates up to `count` distinct concrete integer
+    /// models `x ∈ ℤ^n` satisfying EVERY constraint of this octagon:
+    ///   - Boundary/vertex probes (zero-anchored, all-min, all-max, alternating
+    ///     extremes, near-boundary `lo+1` / `hi-1`)
+    ///   - Deterministic SplitMix64 interior + wide-range samples across
+    ///     rotated variable instantiation orders, re-closing with
+    ///     `tight_close()` after every variable assignment.
+    /// Exact membership check: returns `true` iff `pt` satisfies every finite
+    /// constraint in the octagonal DBM (`±x_i ± x_j <= c`).
+    pub fn contains_point(&self, pt: &[i64]) -> bool {
+        if pt.len() != self.n_vars {
+            return false;
+        }
+        for i in 0..self.n_vars {
+            if let Some(lo) = self.exact_lb.get(i).copied().flatten() {
+                if pt[i] < lo {
+                    return false;
+                }
+            }
+            if let Some(hi) = self.exact_ub.get(i).copied().flatten() {
+                if pt[i] > hi {
+                    return false;
+                }
+            }
+        }
+        let dim = self.dim;
+        for u in 0..dim {
+            let vu: i128 = if u % 2 == 0 { pt[u / 2] as i128 } else { -(pt[u / 2] as i128) };
+            for v in 0..dim {
+                let bound = self.d[u * dim + v];
+                if bound < INF {
+                    let vv: i128 = if v % 2 == 0 { pt[v / 2] as i128 } else { -(pt[v / 2] as i128) };
+                    // Edge u -> v <= c encodes (v_u - v_v <= c).
+                    if vu - vv > (bound as i128) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn sample_models(&self, count: usize, seed: u64) -> Vec<Vec<i64>> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut base = self.clone();
+        if !base.tight_close() {
+            return Vec::new();
+        }
+        if self.n_vars == 0 {
+            return vec![Vec::new()];
+        }
+
+        let mut seen: std::collections::BTreeSet<Vec<i64>> = std::collections::BTreeSet::new();
+        let mut out: Vec<Vec<i64>> = Vec::new();
+
+        fn splitmix64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        }
+
+        let instantiate = |strategy: usize, rng: &mut u64| -> Option<Vec<i64>> {
+            let mut work = base.clone();
+            let mut model = vec![0i64; self.n_vars];
+            let n = self.n_vars;
+            // Rotate variable instantiation order across strategies so coupled
+            // constraints `x_i ± x_j <= c` explore all extreme corners.
+            let rot = strategy % n;
+            for step in 0..n {
+                let i = (step + rot) % n;
+                let clamp_lim = if strategy % 7 == 6 { 100_000i64 } else { 1024i64 };
+                let (lo, hi) = match (work.lb(i), work.ub(i)) {
+                    (Some(l), Some(h)) => (l, h),
+                    (Some(l), None) => (l, l.saturating_add(clamp_lim)),
+                    (None, Some(h)) => (h.saturating_sub(clamp_lim), h),
+                    (None, None) => (-clamp_lim, clamp_lim),
+                };
+                if lo > hi {
+                    return None;
+                }
+                let val = match strategy {
+                    0 => {
+                        if lo <= 0 && 0 <= hi { 0 } else if lo > 0 { lo } else { hi }
+                    }
+                    1 => lo,
+                    2 => hi,
+                    3 => if step % 2 == 0 { lo } else { hi },
+                    4 => if step % 2 == 0 { hi } else { lo },
+                    5 => lo.saturating_add(1).min(hi),
+                    6 => hi.saturating_sub(1).max(lo),
+                    _ => {
+                        let span = (hi as i128) - (lo as i128);
+                        if span <= 0 {
+                            lo
+                        } else if span >= (u64::MAX as i128) {
+                            let r = splitmix64(rng) as i64;
+                            r.clamp(lo, hi)
+                        } else {
+                            let r = splitmix64(rng) % ((span as u64) + 1);
+                            (lo as i128 + r as i128) as i64
+                        }
+                    }
+                };
+                model[i] = val;
+                work.seed_ub(i, val);
+                work.seed_lb(i, val);
+                if !work.tight_close() {
+                    return None;
+                }
+            }
+            Some(model)
+        };
+
+        let mut rng = seed ^ 0x5EED_C0DE_5A4B_1234;
+        let max_attempts = count.saturating_mul(6).max(32);
+        for attempt in 0..max_attempts {
+            if out.len() >= count {
+                break;
+            }
+            if let Some(m) = instantiate(attempt, &mut rng) {
+                if seen.insert(m.clone()) {
+                    out.push(m);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -736,6 +912,28 @@ mod tests {
             .expect_err("must detect integer-only emptiness");
         assert!(matches!(refut, OctRefutation::IntContradiction { .. }));
         verify_oct_refutation(&oct.seeds, &refut).expect("refutation proof must verify");
+    }
+
+    #[test]
+    fn octagon_mine_43_sample_models_all_satisfy_coupled_constraints() {
+        // 0 <= x <= 20, 0 <= y <= 20, x + y <= 15, |x - y| <= 5
+        let mut oct = Octagon::top(2);
+        oct.seed_lb(0, 0);
+        oct.seed_ub(0, 20);
+        oct.seed_lb(1, 0);
+        oct.seed_ub(1, 20);
+        oct.seed_sum_ub(0, 1, 15);
+        oct.seed_diff(0, 1, 5);
+        oct.seed_diff(1, 0, 5);
+        let models = oct.sample_models(24, 42);
+        assert!(models.len() >= 10, "expected diverse octagon models, got {}", models.len());
+        for m in &models {
+            let (x, y) = (m[0], m[1]);
+            assert!((0..=20).contains(&x), "x out of bounds: {m:?}");
+            assert!((0..=20).contains(&y), "y out of bounds: {m:?}");
+            assert!(x + y <= 15, "x + y <= 15 violated: {m:?}");
+            assert!((x - y).abs() <= 5, "|x - y| <= 5 violated: {m:?}");
+        }
     }
 
     #[test]

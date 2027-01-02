@@ -1351,7 +1351,22 @@ impl Checker<'_> {
                 // GC-managed, the category the lane store rule guards.
                 self.gc_managed.insert(name.clone());
             }
-            Stmt::Defer { body, .. } | Stmt::ErrDefer { body, .. } => {
+            Stmt::Defer { body, .. } => {
+                self.push();
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.pop();
+            }
+            Stmt::ErrDefer { body, span } => {
+                let has_error_ret = matches!(&self.current_fn_ret, Type::Error)
+                    || matches!(&self.current_fn_ret, Type::Tuple(ts) if ts.iter().any(|t| *t == Type::Error));
+                if !has_error_ret {
+                    self.diag.error(
+                        *span,
+                        "errdefer is only valid inside a function whose return type includes 'error'",
+                    );
+                }
                 self.push();
                 for s in body {
                     self.check_stmt(s);

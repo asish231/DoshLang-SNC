@@ -1,0 +1,355 @@
+// SNlang-native O(1) LRU + TTL Cache (`packages/cache/cache.sn`)
+// Features:
+//   - True O(1) get / put / put_ttl / get_at / delete / evict via an index-based
+//     doubly-linked list backed by parallel arrays and a `free_slots` freelist
+//   - Lazy TTL expiration on `get_at` and bulk sweep via `purge_expired`
+//   - Hit/miss/eviction telemetry + `hit_rate()`
+//   - Compile-time verified `new_lru_cache_checked(capacity)` contract
+//   - Zero-GC Elastic Lane scratchpad `cache_stats_region`
+//   - Lock-free `wave` + `wave_stream_*` shard hashing `cache_batch_hash_keys`
+
+@pure
+fn _cache_fnv1a(str key) -> int {
+    int n = key.length()
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, key)
+    int h = 2166136261
+    int i = 0
+    while (i < n) {
+        int b = bytearray_get(ba, i)
+        h = (h ^ b) * 16777619
+        h = h & 0x7FFFFFFF
+        i = i + 1
+    }
+    return h
+}
+
+blueprint LruCache {
+    list<str> keys = []
+    list<str> vals = []
+    list<int> prev = []
+    list<int> next = []
+    list<int> expires_at = []
+    list<bool> alive = []
+    list<int> free_slots = []
+    map<str, int> index_map = {}
+    int head = -1
+    int tail = -1
+    int cap = 0
+    int size = 0
+    int hits = 0
+    int misses = 0
+    int evictions = 0
+
+    fn _unlink(int idx) {
+        int p = self.prev[idx]
+        int n = self.next[idx]
+        if (p >= 0) {
+            self.next[p] = n
+        } else {
+            self.head = n
+        }
+        if (n >= 0) {
+            self.prev[n] = p
+        } else {
+            self.tail = p
+        }
+        self.prev[idx] = -1
+        self.next[idx] = -1
+    }
+
+    fn _push_head(int idx) {
+        self.prev[idx] = -1
+        self.next[idx] = self.head
+        if (self.head >= 0) {
+            self.prev[self.head] = idx
+        } else {
+            self.tail = idx
+        }
+        self.head = idx
+    }
+
+    fn _move_to_head(int idx) {
+        if (idx == self.head) {
+            return
+        }
+        self._unlink(idx)
+        self._push_head(idx)
+    }
+
+    fn _evict_index(int idx, bool count_eviction) {
+        self._unlink(idx)
+        str k = self.keys[idx]
+        self.index_map[k] = -1
+        self.keys[idx] = ""
+        self.vals[idx] = ""
+        self.expires_at[idx] = 0
+        self.alive[idx] = false
+        self.free_slots.push(idx)
+        self.size = self.size - 1
+        if (count_eviction) {
+            self.evictions = self.evictions + 1
+        }
+    }
+
+    fn _alloc_slot(str key, str val, int exp) -> int {
+        int flen = self.free_slots.length()
+        if (flen > 0) {
+            int slot = self.free_slots[flen - 1]
+            self.free_slots.pop()
+            self.keys[slot] = key
+            self.vals[slot] = val
+            self.prev[slot] = -1
+            self.next[slot] = -1
+            self.expires_at[slot] = exp
+            self.alive[slot] = true
+            return slot
+        }
+        int new_idx = self.keys.length()
+        self.keys.push(key)
+        self.vals.push(val)
+        self.prev.push(-1)
+        self.next.push(-1)
+        self.expires_at.push(exp)
+        self.alive.push(true)
+        return new_idx
+    }
+
+    fn _lookup_live(str key) -> int {
+        if (key in self.index_map) {
+            int idx = self.index_map[key]
+            if (idx >= 0 and self.alive[idx]) {
+                return idx
+            }
+        }
+        return -1
+    }
+
+    fn _put_internal(str key, str val, int exp) {
+        if (self.cap <= 0) {
+            return
+        }
+        int existing = self._lookup_live(key)
+        if (existing >= 0) {
+            self.vals[existing] = val
+            self.expires_at[existing] = exp
+            self._move_to_head(existing)
+            return
+        }
+        while (self.size >= self.cap and self.tail >= 0) {
+            self._evict_index(self.tail, true)
+        }
+        int slot = self._alloc_slot(key, val, exp)
+        self.index_map[key] = slot
+        self._push_head(slot)
+        self.size = self.size + 1
+    }
+
+    fn put(str key, str val) {
+        self._put_internal(key, val, 0)
+    }
+
+    fn put_ttl(str key, str val, int now_ms, int ttl_ms) {
+        int exp = now_ms + ttl_ms
+        self._put_internal(key, val, exp)
+    }
+
+    fn get(str key, str fallback) -> str {
+        int idx = self._lookup_live(key)
+        if (idx < 0) {
+            self.misses = self.misses + 1
+            return fallback
+        }
+        self._move_to_head(idx)
+        self.hits = self.hits + 1
+        return self.vals[idx]
+    }
+
+    fn get_at(str key, int now_ms, str fallback) -> str {
+        int idx = self._lookup_live(key)
+        if (idx < 0) {
+            self.misses = self.misses + 1
+            return fallback
+        }
+        int exp = self.expires_at[idx]
+        if (exp > 0 and now_ms >= exp) {
+            self._evict_index(idx, true)
+            self.misses = self.misses + 1
+            return fallback
+        }
+        self._move_to_head(idx)
+        self.hits = self.hits + 1
+        return self.vals[idx]
+    }
+
+    fn has(str key) -> bool {
+        return self._lookup_live(key) >= 0
+    }
+
+    fn delete(str key) -> bool {
+        int idx = self._lookup_live(key)
+        if (idx < 0) {
+            return false
+        }
+        self._evict_index(idx, false)
+        return true
+    }
+
+    fn purge_expired(int now_ms) -> int {
+        int removed = 0
+        int cur = self.head
+        while (cur >= 0) {
+            int nxt = self.next[cur]
+            int exp = self.expires_at[cur]
+            if (self.alive[cur] and exp > 0 and now_ms >= exp) {
+                self._evict_index(cur, true)
+                removed = removed + 1
+            }
+            cur = nxt
+        }
+        return removed
+    }
+
+    fn len() -> int {
+        return self.size
+    }
+
+    fn capacity() -> int {
+        return self.cap
+    }
+
+    fn clear() {
+        self.keys = []
+        self.vals = []
+        self.prev = []
+        self.next = []
+        self.expires_at = []
+        self.alive = []
+        self.free_slots = []
+        self.index_map = {}
+        self.head = -1
+        self.tail = -1
+        self.size = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+    }
+
+    fn hit_rate() -> float {
+        int total = self.hits + self.misses
+        if (total == 0) {
+            return 0.0
+        }
+        return cast(self.hits, float) / cast(total, float)
+    }
+
+    fn keys_mru() -> list<str> {
+        list<str> out = []
+        int cur = self.head
+        while (cur >= 0) {
+            if (self.alive[cur]) {
+                out.push(self.keys[cur])
+            }
+            cur = self.next[cur]
+        }
+        return out
+    }
+}
+
+fn new_lru_cache(int capacity) -> LruCache {
+    new LruCache c()
+    if (capacity > 0) {
+        c.cap = capacity
+    } else {
+        c.cap = 0
+    }
+    return c
+}
+
+fn new_lru_cache_checked(int capacity) -> LruCache requires(capacity > 0) {
+    return new_lru_cache(capacity)
+}
+
+// Computes [size, hits, misses, evictions] via a zero-GC Elastic Lane scratchpad.
+fn cache_stats_region(LruCache c) -> list<int> {
+    list<int> out = []
+    region {
+        ptr buf = lane_alloc(0, 32)
+        ptr_store(buf, 0, c.size)
+        ptr_store(buf, 8, c.hits)
+        ptr_store(buf, 16, c.misses)
+        ptr_store(buf, 24, c.evictions)
+        int s0 = ptr_load(buf, 0)
+        int s1 = ptr_load(buf, 8)
+        int s2 = ptr_load(buf, 16)
+        int s3 = ptr_load(buf, 24)
+        out.push(s0)
+        out.push(s1)
+        out.push(s2)
+        out.push(s3)
+    }
+    return out
+}
+
+// Computes deterministic FNV-1a shard hashes for cache partitioning.
+// Uses lock-free `wave (tid in 0..t)` + `wave_stream_*` for batches >= 2048 keys.
+fn cache_batch_hash_keys(list<str> keys) -> list<int> {
+    int n = keys.length()
+    if (n == 0) {
+        return []
+    }
+    if (n < 2048) {
+        list<int> seq_out = []
+        int i = 0
+        while (i < n) {
+            seq_out.push(_cache_fnv1a(keys[i]))
+            i = i + 1
+        }
+        return seq_out
+    }
+
+    // Hoist byte extraction before `wave` so worker tiles run pure, zero-GC
+    // integer loops with no `g_gc_mu` contention and satisfy the E0812 gate.
+    list<int> all_bytes = []
+    list<int> offsets = [0]
+    int idx = 0
+    while (idx < n) {
+        str ks = keys[idx]
+        int klen = ks.length()
+        ptr ba = bytearray_new(klen)
+        bytearray_append_str(ba, ks)
+        int bi = 0
+        while (bi < klen) {
+            all_bytes.push(bytearray_get(ba, bi))
+            bi = bi + 1
+        }
+        offsets.push(all_bytes.length())
+        idx = idx + 1
+    }
+
+    int t = 8
+    ptr st = wave_stream_new(t)
+    wave (tid in 0..t) {
+        int lo = (tid * n) / t
+        int hi = ((tid + 1) * n) / t
+        int k = lo
+        int seq = 0
+        while (k < hi) {
+            int b_lo = offsets[k]
+            int b_hi = offsets[k + 1]
+            int hv = 2166136261
+            int bj = b_lo
+            while (bj < b_hi) {
+                hv = (hv ^ all_bytes[bj]) * 16777619
+                hv = hv & 0x7FFFFFFF
+                bj = bj + 1
+            }
+            wave_emit(st, tid, seq, hv, 0)
+            k = k + 1
+            seq = seq + 1
+        }
+    }
+    list<int> out = wave_stream_drain_a(st)
+    wave_stream_free(st)
+    return out
+}

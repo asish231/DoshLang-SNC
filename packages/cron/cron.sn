@@ -1,0 +1,661 @@
+// 5-field POSIX cron parser and O(1) 64-bit bitmask matcher for SNlang.
+// Supports:
+//   - Standard 5-field syntax: minute hour dom month dow
+//   - Macros: @yearly, @annually, @monthly, @weekly, @daily, @midnight, @hourly
+//   - Wildcards (*), steps (*/N, A-B/N, A/N), ranges (A-B), comma lists (A,B,C)
+//   - Day-of-week 7 normalized to 0 (Sunday)
+//   - Strict range validation (min 0..59, hour 0..23, dom 1..31, month 1..12, dow 0..7, step >= 1)
+//   - Contract-checked matcher (`cron_matches_checked`) with `requires(...)`
+//   - Chunked 4-worker `nursery` batch parsing and matching
+
+// =========================================================================
+// Pure byte & bitmask helpers (@pure)
+// =========================================================================
+
+@pure
+fn _cron_is_space(int b) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+@pure
+fn _cron_is_digit(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn _cron_bit_set(int mask, int bit) -> int {
+    return mask | (1 << bit)
+}
+
+@pure
+fn _cron_bit_test(int mask, int bit) -> bool {
+    return ((mask >> bit) & 1) != 0
+}
+
+@pure
+fn _cron_days_in_month(int month) -> int {
+    if (month == 2) {
+        return 28
+    }
+    if (month == 4 or month == 6 or month == 9 or month == 11) {
+        return 30
+    }
+    return 31
+}
+
+@pure
+fn _cron_set_range_mask(int lo, int hi, int step, bool is_dow) -> int {
+    int mask = 0
+    int v = lo
+    while (v <= hi) {
+        if (is_dow and v == 7) {
+            mask = _cron_bit_set(mask, 0)
+        } else {
+            mask = _cron_bit_set(mask, v)
+        }
+        v = v + step
+    }
+    return mask
+}
+
+@pure
+fn _cron_parse_uint(ptr ba, int lo, int hi) -> int {
+    if (lo >= hi) {
+        return -1
+    }
+    int acc = 0
+    int i = lo
+    while (i < hi) {
+        int b = bytearray_get(ba, i)
+        if (not _cron_is_digit(b)) {
+            return -1
+        }
+        acc = acc * 10 + (b - 48)
+        if (acc > 1000000) {
+            return -1
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+@pure
+fn _cron_find_byte(ptr ba, int lo, int hi, int target) -> int {
+    int i = lo
+    while (i < hi) {
+        if (bytearray_get(ba, i) == target) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _cron_slice_str(ptr ba, int lo, int hi) -> str {
+    int cap = hi - lo
+    if (cap <= 0) {
+        return ""
+    }
+    ptr sb = sb_new(cap)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i = i + 1
+    }
+    return sb_to_str(sb)
+}
+
+// =========================================================================
+// Blueprint CronExpr
+// =========================================================================
+
+blueprint CronExpr {
+    int min_mask
+    int hour_mask
+    int dom_mask
+    int month_mask
+    int dow_mask
+    str raw
+
+    fn matches(int minute, int hour, int dom, int month, int dow) -> bool {
+        if (minute < 0 or minute > 59) {
+            return false
+        }
+        if (hour < 0 or hour > 23) {
+            return false
+        }
+        if (dom < 1 or dom > 31) {
+            return false
+        }
+        if (month < 1 or month > 12) {
+            return false
+        }
+        if (dow < 0 or dow > 6) {
+            return false
+        }
+        return _cron_bit_test(self.min_mask, minute) and
+            _cron_bit_test(self.hour_mask, hour) and
+            _cron_bit_test(self.dom_mask, dom) and
+            _cron_bit_test(self.month_mask, month) and
+            _cron_bit_test(self.dow_mask, dow)
+    }
+
+    fn to_str() -> str {
+        return self.raw
+    }
+}
+
+fn _cron_empty() -> CronExpr {
+    new CronExpr e(min_mask: 0, hour_mask: 0, dom_mask: 0, month_mask: 0, dow_mask: 0, raw: "")
+    return e
+}
+
+fn _cron_make(int mm, int hm, int dm, int mom, int dwm, str raw_expr) -> CronExpr {
+    new CronExpr e(min_mask: mm, hour_mask: hm, dom_mask: dm, month_mask: mom, dow_mask: dwm, raw: raw_expr)
+    return e
+}
+
+// =========================================================================
+// Byte-loop POSIX cron field & expression parser
+// =========================================================================
+
+fn _cron_parse_part(ptr ba, int lo, int hi, int min_val, int max_val, bool is_dow, str field_name) -> (int, error) {
+    if (lo >= hi) {
+        return (0, error("parse_cron: empty element in " + field_name + " field"))
+    }
+
+    int slash_pos = _cron_find_byte(ba, lo, hi, 47)
+    int range_hi = hi
+    int step = 1
+
+    if (slash_pos != -1) {
+        range_hi = slash_pos
+        if (slash_pos + 1 >= hi) {
+            return (0, error("parse_cron: missing step value in " + field_name + " field"))
+        }
+        // Reject multiple '/' in the same element.
+        if (_cron_find_byte(ba, slash_pos + 1, hi, 47) != -1) {
+            return (0, error("parse_cron: multiple '/' in " + field_name + " field"))
+        }
+        step = _cron_parse_uint(ba, slash_pos + 1, hi)
+        if (step < 1) {
+            return (0, error("parse_cron: invalid step value in " + field_name + " field (must be >= 1)"))
+        }
+    }
+
+    if (lo >= range_hi) {
+        return (0, error("parse_cron: missing range before '/' in " + field_name + " field"))
+    }
+
+    // Wildcard '*' or '*/step'
+    if (range_hi - lo == 1 and bytearray_get(ba, lo) == 42) {
+        int m = _cron_set_range_mask(min_val, max_val, step, is_dow)
+        return (m, none)
+    }
+
+    int dash_pos = _cron_find_byte(ba, lo, range_hi, 45)
+    if (dash_pos != -1) {
+        // Range A-B or A-B/step
+        if (_cron_find_byte(ba, dash_pos + 1, range_hi, 45) != -1) {
+            return (0, error("parse_cron: invalid range syntax in " + field_name + " field"))
+        }
+        int a = _cron_parse_uint(ba, lo, dash_pos)
+        int b = _cron_parse_uint(ba, dash_pos + 1, range_hi)
+        if (a < 0 or b < 0) {
+            return (0, error("parse_cron: non-numeric range bound in " + field_name + " field"))
+        }
+        if (a < min_val or a > max_val or b < min_val or b > max_val) {
+            return (0, error("parse_cron: range out of bounds in " + field_name + " field"))
+        }
+        if (a > b) {
+            return (0, error("parse_cron: range start exceeds end in " + field_name + " field"))
+        }
+        int m = _cron_set_range_mask(a, b, step, is_dow)
+        return (m, none)
+    }
+
+    // Single value A (or A/step meaning A..max_val by step)
+    int val = _cron_parse_uint(ba, lo, range_hi)
+    if (val < 0) {
+        return (0, error("parse_cron: invalid token in " + field_name + " field"))
+    }
+    if (val < min_val or val > max_val) {
+        return (0, error("parse_cron: value out of bounds in " + field_name + " field"))
+    }
+
+    if (slash_pos != -1) {
+        int m = _cron_set_range_mask(val, max_val, step, is_dow)
+        return (m, none)
+    }
+
+    if (is_dow and val == 7) {
+        return (1, none)
+    }
+    return (_cron_bit_set(0, val), none)
+}
+
+fn _cron_parse_field(ptr ba, int lo, int hi, int min_val, int max_val, bool is_dow, str field_name) -> (int, error) {
+    if (lo >= hi) {
+        return (0, error("parse_cron: empty " + field_name + " field"))
+    }
+
+    int mask = 0
+    int start = lo
+    int i = lo
+    while (i <= hi) {
+        bool at_end = (i == hi)
+        bool is_comma = false
+        if (not at_end) {
+            is_comma = (bytearray_get(ba, i) == 44)
+        }
+        if (at_end or is_comma) {
+            int part_mask = 0
+            error perr = none
+            part_mask, perr = _cron_parse_part(ba, start, i, min_val, max_val, is_dow, field_name)
+            if (perr != none) {
+                return (0, perr)
+            }
+            mask = mask | part_mask
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return (mask, none)
+}
+
+fn parse_cron(str expr) -> (CronExpr, error) {
+    int n = expr.length()
+    if (n == 0) {
+        return (_cron_empty(), error("parse_cron: empty expression"))
+    }
+
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, expr)
+
+    int lo = 0
+    while (lo < n and _cron_is_space(bytearray_get(ba, lo))) {
+        lo = lo + 1
+    }
+    int hi = n
+    while (hi > lo and _cron_is_space(bytearray_get(ba, hi - 1))) {
+        hi = hi - 1
+    }
+
+    if (lo >= hi) {
+        return (_cron_empty(), error("parse_cron: empty expression"))
+    }
+
+    // Handle @ macros
+    if (bytearray_get(ba, lo) == 64) {
+        str macro = _cron_slice_str(ba, lo, hi).lower()
+        if (macro == "@yearly" or macro == "@annually") {
+            return (_cron_make(1, 1, 2, 2, 127, expr), none)
+        }
+        if (macro == "@monthly") {
+            return (_cron_make(1, 1, 2, 8190, 127, expr), none)
+        }
+        if (macro == "@weekly") {
+            return (_cron_make(1, 1, 4294967294, 8190, 1, expr), none)
+        }
+        if (macro == "@daily" or macro == "@midnight") {
+            return (_cron_make(1, 1, 4294967294, 8190, 127, expr), none)
+        }
+        if (macro == "@hourly") {
+            return (_cron_make(1, 16777215, 4294967294, 8190, 127, expr), none)
+        }
+        return (_cron_empty(), error("parse_cron: unknown macro '" + macro + "'"))
+    }
+
+    // Split into exactly 5 whitespace-separated fields using byte scan
+    list<int> starts = []
+    list<int> ends = []
+    int i = lo
+    while (i < hi) {
+        while (i < hi and _cron_is_space(bytearray_get(ba, i))) {
+            i = i + 1
+        }
+        if (i >= hi) {
+            stop
+        }
+        int fs = i
+        while (i < hi and not _cron_is_space(bytearray_get(ba, i))) {
+            i = i + 1
+        }
+        starts.push(fs)
+        ends.push(i)
+    }
+
+    if (starts.length() != 5) {
+        return (_cron_empty(), error("parse_cron: expected 5 fields, got " + cast(starts.length(), str)))
+    }
+
+    int mm = 0
+    error err = none
+    mm, err = _cron_parse_field(ba, starts[0], ends[0], 0, 59, false, "minute")
+    if (err != none) {
+        return (_cron_empty(), err)
+    }
+
+    int hm = 0
+    hm, err = _cron_parse_field(ba, starts[1], ends[1], 0, 23, false, "hour")
+    if (err != none) {
+        return (_cron_empty(), err)
+    }
+
+    int dm = 0
+    dm, err = _cron_parse_field(ba, starts[2], ends[2], 1, 31, false, "day-of-month")
+    if (err != none) {
+        return (_cron_empty(), err)
+    }
+
+    int mom = 0
+    mom, err = _cron_parse_field(ba, starts[3], ends[3], 1, 12, false, "month")
+    if (err != none) {
+        return (_cron_empty(), err)
+    }
+
+    int dwm = 0
+    dwm, err = _cron_parse_field(ba, starts[4], ends[4], 0, 7, true, "day-of-week")
+    if (err != none) {
+        return (_cron_empty(), err)
+    }
+
+    return (_cron_make(mm, hm, dm, mom, dwm, expr), none)
+}
+
+// =========================================================================
+// Public matchers & next-occurrence calculator
+// =========================================================================
+
+fn cron_matches(CronExpr e, int minute, int hour, int dom, int month, int dow) -> bool {
+    return e.matches(minute, hour, dom, month, dow)
+}
+
+fn cron_matches_checked(CronExpr e, int minute, int hour, int dom, int month, int dow) -> bool
+    requires(minute >= 0 and minute <= 59 and hour >= 0 and hour <= 23 and dom >= 1 and dom <= 31 and month >= 1 and month <= 12 and dow >= 0 and dow <= 6)
+{
+    return _cron_bit_test(e.min_mask, minute) and
+        _cron_bit_test(e.hour_mask, hour) and
+        _cron_bit_test(e.dom_mask, dom) and
+        _cron_bit_test(e.month_mask, month) and
+        _cron_bit_test(e.dow_mask, dow)
+}
+
+// Find next matching [minute, hour, dom, month, dow] strictly after the start time.
+// Uses fast bitmask skips across months, days, hours, and minutes, bounded to 1 year (366 days).
+fn cron_next_minute(CronExpr e, int start_min, int start_hour, int start_dom, int start_month, int start_dow) -> list<int> {
+    if (e.min_mask == 0 or e.hour_mask == 0 or e.dom_mask == 0 or e.month_mask == 0 or e.dow_mask == 0) {
+        return []
+    }
+    if (start_min < 0 or start_min > 59 or start_hour < 0 or start_hour > 23 or start_dom < 1 or start_dom > 31 or start_month < 1 or start_month > 12 or start_dow < 0 or start_dow > 6) {
+        return []
+    }
+
+    int m = start_min + 1
+    int h = start_hour
+    int d = start_dom
+    int mo = start_month
+    int dw = start_dow
+    int days_checked = 0
+
+    if (m >= 60) {
+        m = 0
+        h = h + 1
+        if (h >= 24) {
+            h = 0
+            d = d + 1
+            dw = (dw + 1) % 7
+            days_checked = days_checked + 1
+            int dim0 = _cron_days_in_month(mo)
+            if (d > dim0) {
+                d = 1
+                mo = mo + 1
+                if (mo > 12) {
+                    mo = 1
+                }
+            }
+        }
+    }
+
+    while (days_checked <= 366) {
+        // Fast skip non-matching month
+        if (not _cron_bit_test(e.month_mask, mo)) {
+            int dim = _cron_days_in_month(mo)
+            int skip_days = dim - d + 1
+            days_checked = days_checked + skip_days
+            dw = (dw + skip_days) % 7
+            d = 1
+            mo = mo + 1
+            if (mo > 12) {
+                mo = 1
+            }
+            h = 0
+            m = 0
+            skip
+        }
+
+        // Fast skip non-matching day-of-month or day-of-week
+        if (not _cron_bit_test(e.dom_mask, d) or not _cron_bit_test(e.dow_mask, dw)) {
+            days_checked = days_checked + 1
+            d = d + 1
+            dw = (dw + 1) % 7
+            int dim2 = _cron_days_in_month(mo)
+            if (d > dim2) {
+                d = 1
+                mo = mo + 1
+                if (mo > 12) {
+                    mo = 1
+                }
+            }
+            h = 0
+            m = 0
+            skip
+        }
+
+        // Scan for next matching hour in [h..23]
+        int found_h = -1
+        int ch = h
+        while (ch < 24) {
+            if (_cron_bit_test(e.hour_mask, ch)) {
+                found_h = ch
+                stop
+            }
+            ch = ch + 1
+        }
+        if (found_h == -1) {
+            days_checked = days_checked + 1
+            d = d + 1
+            dw = (dw + 1) % 7
+            int dim3 = _cron_days_in_month(mo)
+            if (d > dim3) {
+                d = 1
+                mo = mo + 1
+                if (mo > 12) {
+                    mo = 1
+                }
+            }
+            h = 0
+            m = 0
+            skip
+        }
+        if (found_h != h) {
+            h = found_h
+            m = 0
+        }
+
+        // Scan for next matching minute in [m..59]
+        int cm = m
+        while (cm < 60) {
+            if (_cron_bit_test(e.min_mask, cm)) {
+                return [cm, h, d, mo, dw]
+            }
+            cm = cm + 1
+        }
+
+        // No matching minute left in this hour; move to next hour
+        m = 0
+        h = h + 1
+        if (h >= 24) {
+            h = 0
+            days_checked = days_checked + 1
+            d = d + 1
+            dw = (dw + 1) % 7
+            int dim4 = _cron_days_in_month(mo)
+            if (d > dim4) {
+                d = 1
+                mo = mo + 1
+                if (mo > 12) {
+                    mo = 1
+                }
+            }
+        }
+    }
+
+    return []
+}
+
+// =========================================================================
+// SNlang-Native Chunked Parallel Batch API (`nursery` 4-worker pool)
+// =========================================================================
+
+// Parse a batch of cron expressions concurrently across 4 `nursery` workers.
+// Invalid expressions produce an empty CronExpr (all masks 0). Preserves input order.
+fn parse_cron_batch(list<str> exprs) -> list<CronExpr> {
+    int n = exprs.length()
+    if (n == 0) {
+        return []
+    }
+    if (n < 8) {
+        list<CronExpr> seq = []
+        int i = 0
+        while (i < n) {
+            CronExpr parsed = _cron_empty()
+            error perr = none
+            parsed, perr = parse_cron(exprs[i])
+            if (perr != none) {
+                seq.push(_cron_empty())
+            } else {
+                seq.push(parsed)
+            }
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) {
+        workers = n
+    }
+    list<list<CronExpr>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<CronExpr> local = []
+                int i = lo
+                while (i < hi) {
+                    CronExpr parsed = _cron_empty()
+                    error perr = none
+                    parsed, perr = parse_cron(exprs[i])
+                    if (perr != none) {
+                        local.push(_cron_empty())
+                    } else {
+                        local.push(parsed)
+                    }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<CronExpr> out = []
+    int b = 0
+    while (b < workers) {
+        list<CronExpr> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Match a batch of compiled CronExpr objects concurrently across 4 `nursery` workers.
+// Preserves exact input order.
+fn cron_filter_matching_batch(list<CronExpr> exprs, int minute, int hour, int dom, int month, int dow) -> list<bool> {
+    int n = exprs.length()
+    if (n == 0) {
+        return []
+    }
+    if (n < 8) {
+        list<bool> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(exprs[i].matches(minute, hour, dom, month, dow))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) {
+        workers = n
+    }
+    list<list<bool>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<bool> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(exprs[i].matches(minute, hour, dom, month, dow))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<bool> out = []
+    int b = 0
+    while (b < workers) {
+        list<bool> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

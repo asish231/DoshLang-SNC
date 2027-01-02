@@ -192,6 +192,12 @@ pub fn str_global(s: &str) -> String {
     format!(".str.{}_{}", crate::cache::fnv1a64(s.as_bytes()), s.len())
 }
 
+/// Wave B (Track 5): content-addressed immortal `.rodata` `Str` object
+/// (`{ i64 rc = -1, i64 kind = KIND_STR (1), i64 len, [N+1 x i8] data }`).
+pub fn str_obj_global(s: &str) -> String {
+    format!(".snstr.{}_{}", crate::cache::fnv1a64(s.as_bytes()), s.len())
+}
+
 pub fn llvm_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
@@ -530,7 +536,18 @@ pub fn lower(programs: &[Program], db: &CheckDb, files: &[SourceFile]) -> IrModu
                     let (key, self_ty) = match &e.ty {
                         TypeAst::Str => ("str", Type::Str),
                         TypeAst::Int => ("int", Type::Int),
-                        TypeAst::Named(n) => (n.as_str(), Type::Named(n.clone())),
+                        TypeAst::Named(n) => {
+                            let ty = if db.records.contains_key(n) {
+                                Type::Record(n.clone())
+                            } else if db.enums.contains_key(n) {
+                                Type::Enum(n.clone())
+                            } else if db.blueprints.contains_key(n) {
+                                Type::Blueprint(n.clone())
+                            } else {
+                                Type::Named(n.clone())
+                            };
+                            (n.as_str(), ty)
+                        }
                         _ => ("ext", Type::Int),
                     };
                     for m in &e.methods {
@@ -743,7 +760,18 @@ pub fn lower_module(
                 let (key, self_ty) = match &e.ty {
                     TypeAst::Str => ("str", Type::Str),
                     TypeAst::Int => ("int", Type::Int),
-                    TypeAst::Named(n) => (n.as_str(), Type::Named(n.clone())),
+                    TypeAst::Named(n) => {
+                            let ty = if db.records.contains_key(n) {
+                                Type::Record(n.clone())
+                            } else if db.enums.contains_key(n) {
+                                Type::Enum(n.clone())
+                            } else if db.blueprints.contains_key(n) {
+                                Type::Blueprint(n.clone())
+                            } else {
+                                Type::Named(n.clone())
+                            };
+                            (n.as_str(), ty)
+                        }
                     _ => ("ext", Type::Int),
                 };
                 for m in &e.methods {
@@ -1057,9 +1085,12 @@ pub(crate) fn has_overriding_subclasses(db: &CheckDb, bp: &str, method: &str) ->
 /// target local's value (list<ref<int>> of locals was broken). No
 /// owned object type is assignable to ref/mut/ptr elements, so the
 /// split is exhaustive.
-fn list_elem_kind(elem: &Type) -> i64 {
+fn list_elem_kind(elem: &Type, db: &CheckDb) -> i64 {
     if matches!(elem, Type::Ref(_) | Type::Mut(_) | Type::Ptr) {
         2
+    } else if let Type::Record(rn) = elem {
+        let sz = db.records.get(rn).map(|r| r.size).unwrap_or(8).max(8);
+        -(sz as i64)
     } else if elem.is_ptr() || matches!(elem, Type::Optional(_)) {
         1
     } else {
@@ -1179,6 +1210,7 @@ fn ll_field_ty(t: &Type) -> (&'static str, bool) {
         Type::U8 | Type::Byte | Type::Bool | Type::I8 => ("i8", matches!(t, Type::I8)),
         Type::U16 | Type::I16 => ("i16", matches!(t, Type::I16)),
         Type::U32 | Type::I32 => ("i32", matches!(t, Type::I32)),
+        _ if llty(t) == "ptr" => ("ptr", false),
         _ => ("i64", false),
     }
 }

@@ -361,7 +361,7 @@ fn prewarm_runtime(opts: &Options, outdir: &Path) {
             opts.opt.clone()
         },
         libs: Vec::new(),
-        coverage: false,
+        coverage: opts.coverage,
         poison: false,
         freestanding: false,
         no_runtime: false,

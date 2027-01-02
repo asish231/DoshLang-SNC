@@ -1,0 +1,432 @@
+// RFC 4122 UUID utilities for SNlang.
+
+use std.rand
+use std.time
+use std.crypto
+
+int _uuid_counter = 0
+
+fn _uuid_hex_nibble(int nib) -> int {
+    if (nib < 10) {
+        return 48 + nib
+    }
+    return 87 + nib
+}
+
+fn _uuid_hex_val(int b) -> int {
+    if (b >= 48 and b <= 57) {
+        return b - 48
+    }
+    if (b >= 97 and b <= 102) {
+        return b - 87
+    }
+    if (b >= 65 and b <= 70) {
+        return b - 55
+    }
+    return -1
+}
+
+fn _uuid_is_hex_byte(int b) -> bool {
+    return _uuid_hex_val(b) >= 0
+}
+
+fn _uuid_lower_byte(int b) -> int {
+    if (b >= 65 and b <= 70) {
+        return b + 32
+    }
+    return b
+}
+
+fn _uuid_format_bytes(ptr ba) -> str {
+    ptr sb = sb_new(36)
+    int i = 0
+    while (i < 16) {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            sb_append_byte(sb, 45)
+        }
+        int v = bytearray_get(ba, i)
+        sb_append_byte(sb, _uuid_hex_nibble((v >> 4) & 0x0F))
+        sb_append_byte(sb, _uuid_hex_nibble(v & 0x0F))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+fn uuid_nil() -> str {
+    return "00000000-0000-0000-0000-000000000000"
+}
+
+fn uuid_v4_from_seed(int seed) -> str {
+    Rng r = rng(seed)
+    ptr ba = bytearray_new(16)
+    int i = 0
+    while (i < 16) {
+        int b = r.next_u63() & 0xFF
+        bytearray_push(ba, b)
+        i += 1
+    }
+    int b6 = bytearray_get(ba, 6)
+    bytearray_set(ba, 6, (b6 & 0x0F) | 0x40)
+    int b8 = bytearray_get(ba, 8)
+    bytearray_set(ba, 8, (b8 & 0x3F) | 0x80)
+    return _uuid_format_bytes(ba)
+}
+
+fn uuid_v4() -> str {
+    _uuid_counter = _uuid_counter + 1
+    int salt = _uuid_counter * 2685821657736338717
+    int seed = now_ms() ^ salt
+    return uuid_v4_from_seed(seed)
+}
+
+@pure
+fn _uuid_rotl32(int x, int n) -> int {
+    int u = x & 0xFFFFFFFF
+    return ((u << n) | (u >> (32 - n))) & 0xFFFFFFFF
+}
+
+// Parse a UUID string (canonical 36-char or compact 32-char) into 16 raw bytes.
+fn _uuid_parse_ns_bytes(str ns_uuid) -> list<int> {
+    str norm_ns = ""
+    error ns_err = none
+    norm_ns, ns_err = uuid_normalize(ns_uuid)
+    str s = ns_uuid
+    if (ns_err == none) {
+        s = norm_ns
+    }
+    ptr ba = bytearray_new(s.length())
+    bytearray_append_str(ba, s)
+    list<int> out = []
+    int n = bytearray_len(ba)
+    int i = 0
+    int hi = -1
+    while (i < n and out.length() < 16) {
+        int v = _uuid_hex_val(bytearray_get(ba, i))
+        if (v >= 0) {
+            if (hi < 0) {
+                hi = v
+            } else {
+                out.push((hi << 4) | v)
+                hi = -1
+            }
+        }
+        i += 1
+    }
+    while (out.length() < 16) {
+        out.push(0)
+    }
+    return out
+}
+
+// RFC 4122 §4.3 UUID v5: SHA-1 over 16-byte raw namespace || UTF-8 name bytes.
+fn _uuid_v5_from_ns_bytes(list<int> ns_bytes, str name) -> str {
+    ptr msg = bytearray_new(16 + name.length() + 72)
+    int ni = 0
+    while (ni < 16) {
+        bytearray_push(msg, ns_bytes[ni])
+        ni += 1
+    }
+    bytearray_append_str(msg, name)
+    int orig_len = bytearray_len(msg)
+    int bit_len = orig_len * 8
+
+    // SHA-1 padding: 0x80, zero bytes until len % 64 == 56, then 64-bit big-endian bit length.
+    bytearray_push(msg, 0x80)
+    while ((bytearray_len(msg) % 64) != 56) {
+        bytearray_push(msg, 0)
+    }
+    int bi = 56
+    while (bi >= 0) {
+        bytearray_push(msg, (bit_len >> bi) & 0xFF)
+        bi -= 8
+    }
+
+    int h0 = 0x67452301
+    int h1 = 0xEFCDAB89
+    int h2 = 0x98BADCFE
+    int h3 = 0x10325476
+    int h4 = 0xC3D2E1F0
+
+    list<int> w = []
+    int wi = 0
+    while (wi < 80) {
+        w.push(0)
+        wi += 1
+    }
+
+    int total = bytearray_len(msg)
+    int off = 0
+    while (off < total) {
+        int j = 0
+        while (j < 16) {
+            int p = off + j * 4
+            w[j] = ((bytearray_get(msg, p) << 24) |
+                    (bytearray_get(msg, p + 1) << 16) |
+                    (bytearray_get(msg, p + 2) << 8) |
+                    bytearray_get(msg, p + 3)) & 0xFFFFFFFF
+            j += 1
+        }
+        while (j < 80) {
+            w[j] = _uuid_rotl32(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1)
+            j += 1
+        }
+
+        int a = h0
+        int b = h1
+        int c = h2
+        int d = h3
+        int e = h4
+
+        int t = 0
+        while (t < 80) {
+            int f = 0
+            int k = 0
+            if (t < 20) {
+                f = ((b & c) | ((b ^ 0xFFFFFFFF) & d)) & 0xFFFFFFFF
+                k = 0x5A827999
+            } else if (t < 40) {
+                f = (b ^ c ^ d) & 0xFFFFFFFF
+                k = 0x6ED9EBA1
+            } else if (t < 60) {
+                f = ((b & c) | (b & d) | (c & d)) & 0xFFFFFFFF
+                k = 0x8F1BBCDC
+            } else {
+                f = (b ^ c ^ d) & 0xFFFFFFFF
+                k = 0xCA62C1D6
+            }
+            int temp = (_uuid_rotl32(a, 5) + f + e + k + w[t]) & 0xFFFFFFFF
+            e = d
+            d = c
+            c = _uuid_rotl32(b, 30)
+            b = a
+            a = temp
+            t += 1
+        }
+
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+        off += 64
+    }
+
+    ptr digest = bytearray_new(16)
+    list<int> hs = [h0, h1, h2, h3]
+    int hi = 0
+    while (hi < 4) {
+        int hv = hs[hi]
+        bytearray_push(digest, (hv >> 24) & 0xFF)
+        bytearray_push(digest, (hv >> 16) & 0xFF)
+        bytearray_push(digest, (hv >> 8) & 0xFF)
+        bytearray_push(digest, hv & 0xFF)
+        hi += 1
+    }
+    int b6 = bytearray_get(digest, 6)
+    bytearray_set(digest, 6, (b6 & 0x0F) | 0x50)
+    int b8 = bytearray_get(digest, 8)
+    bytearray_set(digest, 8, (b8 & 0x3F) | 0x80)
+    return _uuid_format_bytes(digest)
+}
+
+fn uuid_v5(str namespace_uuid, str name) -> str {
+    list<int> ns_bytes = _uuid_parse_ns_bytes(namespace_uuid)
+    return _uuid_v5_from_ns_bytes(ns_bytes, name)
+}
+
+fn uuid_is_valid(str s) -> bool {
+    if (s.length() != 36) {
+        return false
+    }
+    ptr ba = bytearray_new(36)
+    bytearray_append_str(ba, s)
+    int i = 0
+    while (i < 36) {
+        int b = bytearray_get(ba, i)
+        if (i == 8 or i == 13 or i == 18 or i == 23) {
+            if (b != 45) {
+                return false
+            }
+        } else {
+            if (not _uuid_is_hex_byte(b)) {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn uuid_version(str s) -> int {
+    if (not uuid_is_valid(s)) {
+        return -1
+    }
+    ptr ba = bytearray_new(36)
+    bytearray_append_str(ba, s)
+    return _uuid_hex_val(bytearray_get(ba, 14))
+}
+
+fn uuid_normalize(str s) -> (str, error) {
+    int n = s.length()
+    if (n != 32 and n != 36) {
+        return ("", error("uuid_normalize: expected 32 or 36 characters"))
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+    ptr sb = sb_new(36)
+    if (n == 36) {
+        int i = 0
+        while (i < 36) {
+            int b = bytearray_get(ba, i)
+            if (i == 8 or i == 13 or i == 18 or i == 23) {
+                if (b != 45) {
+                    return ("", error("uuid_normalize: invalid hyphen placement"))
+                }
+                sb_append_byte(sb, 45)
+            } else {
+                if (not _uuid_is_hex_byte(b)) {
+                    return ("", error("uuid_normalize: invalid hex character"))
+                }
+                sb_append_byte(sb, _uuid_lower_byte(b))
+            }
+            i += 1
+        }
+        return (sb_to_str(sb), none)
+    }
+    int j = 0
+    while (j < 32) {
+        int b = bytearray_get(ba, j)
+        if (not _uuid_is_hex_byte(b)) {
+            return ("", error("uuid_normalize: invalid hex character"))
+        }
+        if (j == 8 or j == 12 or j == 16 or j == 20) {
+            sb_append_byte(sb, 45)
+        }
+        sb_append_byte(sb, _uuid_lower_byte(b))
+        j += 1
+    }
+    return (sb_to_str(sb), none)
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch UUID Generation (`nursery` work-stealing pool)
+// =========================================================================
+
+// Generate `n` random UUIDv4 strings concurrently via chunked `nursery`.
+fn uuid_v4_batch(int n) -> list<str> {
+    if (n <= 0) { return [] }
+    if (n < 16) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(uuid_v4())
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(uuid_v4())
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Generate deterministic UUIDv5 strings for a batch of names concurrently.
+// Hoists namespace normalization once before dispatch to avoid per-item overhead.
+fn uuid_v5_batch(str ns_uuid, list<str> names) -> list<str> {
+    int n = names.length()
+    if (n == 0) { return [] }
+    list<int> ns_bytes = _uuid_parse_ns_bytes(ns_uuid)
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(_uuid_v5_from_ns_bytes(ns_bytes, names[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(_uuid_v5_from_ns_bytes(ns_bytes, names[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

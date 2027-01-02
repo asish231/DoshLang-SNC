@@ -94,6 +94,7 @@ impl Checker<'_> {
                     || n == "os_exec"
                     || n == "os_system"
                     || n == "panic"
+                    || n == "well_trap"
                     || n == "alloc"
                     || n == "free"
                     || n == "address"
@@ -106,6 +107,7 @@ impl Checker<'_> {
                     || n == "json_array_new"
                     || n == "json_string_new"
                     || n == "json_int_new"
+                    || n == "json_float_new"
                     || n == "json_bool_new"
                     || n == "json_null_new"
                     || n == "json_set"
@@ -185,6 +187,11 @@ impl Checker<'_> {
                     || n == "ptr_store_byte"
                     || n == "ptr_load_f64"
                     || n == "ptr_store_f64"
+                    || n == "gemm_f64"
+                    || n == "fwht_f64"
+                    || n == "tmac_pack_ternary"
+                    || n == "tmac_gemv_f64"
+                    || n == "ntt_conv_i64"
                     || n == "ptr_load_str"
                     || n == "ptr_store_str"
                     || n == "ptr_alloc"
@@ -320,6 +327,44 @@ impl Checker<'_> {
                     || n == "hilbert_is_dirty"
                     || n == "hilbert_epoch"
                     || n == "sfc_path"
+                    || n == "wave_stream_new"
+                    || n == "wave_emit"
+                    || n == "wave_stream_len"
+                    || n == "wave_stream_drain_a"
+                    || n == "wave_stream_drain_b"
+                    || n == "wave_stream_free"
+                    || n == "morton3_index"
+                    || n == "morton3_x"
+                    || n == "morton3_y"
+                    || n == "morton3_z"
+                    || n == "morton3_new"
+                    || n == "morton3_get"
+                    || n == "morton3_set"
+                    || n == "morton3_len"
+                    || n == "morton3_logical_len"
+                    || n == "morton3_scan_get"
+                    || n == "hilbert_nd_code"
+                    || n == "hilbert_nd_decode"
+                    || n == "hilbert3_code"
+                    || n == "hilbert3_dx"
+                    || n == "hilbert3_dy"
+                    || n == "hilbert3_dz"
+                    || n == "hilbert3_new"
+                    || n == "hilbert3_insert"
+                    || n == "hilbert3_insert_unordered"
+                    || n == "hilbert3_rebuild"
+                    || n == "hilbert3_is_dirty"
+                    || n == "hilbert3_epoch"
+                    || n == "hilbert3_get"
+                    || n == "hilbert3_has"
+                    || n == "hilbert3_len"
+                    || n == "hilbert3_entry_key"
+                    || n == "hilbert3_entry_x"
+                    || n == "hilbert3_entry_y"
+                    || n == "hilbert3_entry_z"
+                    || n == "hilbert3_entry_val"
+                    || n == "hilbert3_box_first"
+                    || n == "hilbert3_box_next"
                     /* Tape builtins (SWARM RABBIT HOLE, Wave 16,
                        Impl-U, Cohort Delta; W2C §36–§38 + §48 item 4 —
                        the P5↔P2 elevation plan made executable). The
@@ -1445,7 +1490,7 @@ impl Checker<'_> {
             }
         }
         match n {
-            "print" | "printn" | "free" | "panic" => Type::Void,
+            "print" | "printn" | "free" | "panic" | "well_trap" => Type::Void,
             "set" => {
                 if args.len() != 2 {
                     self.diag.error(span, "set expects 2 args: set(ptr, value)");
@@ -1521,7 +1566,7 @@ impl Checker<'_> {
             "json_parse" => Type::Tuple(vec![Type::Json, Type::Error]),
             "json_encode" => Type::Str,
             "json_object_new" | "json_array_new" | "json_bool_new" | "json_null_new"
-            | "json_string_new" | "json_int_new" => Type::Json,
+            | "json_string_new" | "json_int_new" | "json_float_new" => Type::Json,
             "json_set" | "json_push" => Type::Void,
             "http_get" | "http_post" | "http_request" => Type::Tuple(vec![Type::Str, Type::Error]),
             "http_serve_once" => Type::Error,
@@ -1565,6 +1610,7 @@ impl Checker<'_> {
             "ptr_load_str" => Type::Str,
             "ptr_store" | "ptr_store_byte" | "ptr_store_str" | "ptr_free" => Type::Void,
             "ptr_store_f64" => Type::Void,
+            "gemm_f64" | "fwht_f64" | "ntt_conv_i64" | "tmac_pack_ternary" | "tmac_gemv_f64" => Type::Void,
             "raw_load_u8" | "raw_load_i32" | "raw_load_u32" | "raw_load_i64"
             | "wasm_mem_size" | "wasm_mem_grow" => Type::Int,
             "raw_load_ptr" | "wasm_heap_base" | "raw_tls_lanes" | "str_data_ptr"
@@ -2125,6 +2171,175 @@ impl Checker<'_> {
                 Type::Bool
             }
             "sfc_path" => Type::Int,
+            "wave_stream_new" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("wave_stream_new expects 1 arg (ntiles), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 0, n, span);
+                Type::Ptr
+            }
+            "wave_emit" => {
+                if args.len() != 5 {
+                    self.diag.error(span, format!("wave_emit expects 5 args (stream, tid, seq, a, b), got {}", args.len()));
+                }
+                for i in 1..5 { self.sfc_int_arg(args, i, n, span); }
+                Type::Void
+            }
+            "wave_stream_len" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("wave_stream_len expects 1 arg (stream), got {}", args.len()));
+                }
+                Type::Int
+            }
+            "wave_stream_drain_a" | "wave_stream_drain_b" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("{n} expects 1 arg (stream), got {}", args.len()));
+                }
+                Type::List(Box::new(Type::Int))
+            }
+            "wave_stream_free" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("wave_stream_free expects 1 arg (stream), got {}", args.len()));
+                }
+                Type::Void
+            }
+            "morton3_index" => {
+                if args.len() != 3 {
+                    self.diag.error(span, format!("morton3_index expects 3 args (x, y, z), got {}", args.len()));
+                }
+                for i in 0..3 { self.sfc_int_arg(args, i, n, span); }
+                Type::Int
+            }
+            "morton3_x" | "morton3_y" | "morton3_z" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("{n} expects 1 arg (c), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 0, n, span);
+                Type::Int
+            }
+            "morton3_new" => {
+                if args.len() != 3 {
+                    self.diag.error(span, format!("morton3_new expects 3 args (d1, d2, d3), got {}", args.len()));
+                }
+                for i in 0..3 { self.sfc_int_arg(args, i, n, span); }
+                Type::Ptr
+            }
+            "morton3_get" => {
+                if args.len() != 4 {
+                    self.diag.error(span, format!("morton3_get expects 4 args (m, x, y, z), got {}", args.len()));
+                }
+                for i in 1..4 { self.sfc_int_arg(args, i, n, span); }
+                Type::Int
+            }
+            "morton3_set" => {
+                if args.len() != 5 {
+                    self.diag.error(span, format!("morton3_set expects 5 args (m, x, y, z, v), got {}", args.len()));
+                }
+                for i in 1..5 { self.sfc_int_arg(args, i, n, span); }
+                Type::Void
+            }
+            "morton3_len" | "morton3_logical_len" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("{n} expects 1 arg (m), got {}", args.len()));
+                }
+                Type::Int
+            }
+            "morton3_scan_get" => {
+                if args.len() != 2 {
+                    self.diag.error(span, format!("morton3_scan_get expects 2 args (m, k), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 1, n, span);
+                Type::Int
+            }
+            "hilbert_nd_code" => {
+                if args.len() != 2 {
+                    self.diag.error(span, format!("hilbert_nd_code expects 2 args (coords, k), got {}", args.len()));
+                }
+                let st = self.sfc_arg_ty(args, 0);
+                if !matches!(&st, Type::List(e) if e.is_fixed_int() || matches!(**e, Type::Any)) {
+                    self.diag.error(span, format!("hilbert_nd_code arg 1 must be list<int>, got {st}"));
+                }
+                self.sfc_int_arg(args, 1, n, span);
+                Type::Int
+            }
+            "hilbert_nd_decode" => {
+                if args.len() != 3 {
+                    self.diag.error(span, format!("hilbert_nd_decode expects 3 args (code, dims, k), got {}", args.len()));
+                }
+                for i in 0..3 { self.sfc_int_arg(args, i, n, span); }
+                Type::List(Box::new(Type::Int))
+            }
+            "hilbert3_code" => {
+                if args.len() != 4 {
+                    self.diag.error(span, format!("hilbert3_code expects 4 args (x, y, z, k), got {}", args.len()));
+                }
+                for i in 0..4 { self.sfc_int_arg(args, i, n, span); }
+                Type::Int
+            }
+            "hilbert3_dx" | "hilbert3_dy" | "hilbert3_dz" => {
+                if args.len() != 2 {
+                    self.diag.error(span, format!("{n} expects 2 args (c, k), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 0, n, span);
+                self.sfc_int_arg(args, 1, n, span);
+                Type::Int
+            }
+            "hilbert3_new" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("hilbert3_new expects 1 arg (k), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 0, n, span);
+                Type::Ptr
+            }
+            "hilbert3_insert" | "hilbert3_insert_unordered" => {
+                if args.len() != 5 {
+                    self.diag.error(span, format!("{n} expects 5 args (h, x, y, z, v), got {}", args.len()));
+                }
+                for i in 1..5 { self.sfc_int_arg(args, i, n, span); }
+                Type::Void
+            }
+            "hilbert3_rebuild" | "hilbert3_epoch" | "hilbert3_len" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("{n} expects 1 arg (h), got {}", args.len()));
+                }
+                Type::Int
+            }
+            "hilbert3_is_dirty" => {
+                if args.len() != 1 {
+                    self.diag.error(span, format!("hilbert3_is_dirty expects 1 arg (h), got {}", args.len()));
+                }
+                Type::Bool
+            }
+            "hilbert3_get" => {
+                if args.len() != 4 {
+                    self.diag.error(span, format!("hilbert3_get expects 4 args (h, x, y, z), got {}", args.len()));
+                }
+                for i in 1..4 { self.sfc_int_arg(args, i, n, span); }
+                Type::Int
+            }
+            "hilbert3_has" => {
+                if args.len() != 4 {
+                    self.diag.error(span, format!("hilbert3_has expects 4 args (h, x, y, z), got {}", args.len()));
+                }
+                for i in 1..4 { self.sfc_int_arg(args, i, n, span); }
+                Type::Bool
+            }
+            "hilbert3_entry_key" | "hilbert3_entry_x" | "hilbert3_entry_y"
+            | "hilbert3_entry_z" | "hilbert3_entry_val" => {
+                if args.len() != 2 {
+                    self.diag.error(span, format!("{n} expects 2 args (h, idx), got {}", args.len()));
+                }
+                self.sfc_int_arg(args, 1, n, span);
+                Type::Int
+            }
+            "hilbert3_box_first" | "hilbert3_box_next" => {
+                let want = if n == "hilbert3_box_first" { 7 } else { 8 };
+                if args.len() != want {
+                    self.diag.error(span, format!("{n} expects {want} args, got {}", args.len()));
+                }
+                for i in 1..want { self.sfc_int_arg(args, i, n, span); }
+                Type::Int
+            }
             /* SWARM RABBIT HOLE — Wave 16 (Impl-U, Cohort Delta):
                THE TAPE — W2C's P5↔P2 elevation plan made executable
                (§36–§38; §48 item 4: "tape record kinds for deltas —
@@ -3194,10 +3409,13 @@ impl Checker<'_> {
             (Type::Error, "message") => Type::Str,
             (Type::Json, "encode") | (Type::Json, "as_str") => Type::Str,
             (Type::Json, "as_int") => Type::Int,
+            (Type::Json, "as_float") => Type::Float,
             (Type::Json, "as_bool") => Type::Bool,
-            (Type::Json, "is_null") | (Type::Json, "is_object") | (Type::Json, "is_list") => {
-                Type::Bool
-            }
+            (Type::Json, "is_null")
+            | (Type::Json, "is_object")
+            | (Type::Json, "is_list")
+            | (Type::Json, "is_int")
+            | (Type::Json, "is_float") => Type::Bool,
             (Type::Json, "length") => Type::Int,
             (Type::Json, "get") => Type::Json,
             (Type::Json, "at") => Type::Json,
@@ -3297,6 +3515,15 @@ impl Checker<'_> {
             // A6 (PRODUCTION_READY_UPGRADE.md): the fixed array's
             // length is the type's dimension.
             (Type::Array(_, _), "length") => Type::Int,
+            (Type::Record(rn), m) | (Type::Enum(rn), m) => {
+                let key = format!("{rn}::{m}");
+                if let Some(sig) = self.db.funcs.get(&key).cloned() {
+                    self.check_arity(&sig, args, span);
+                    return sig.ret;
+                }
+                self.diag.error(span, format!("unknown method '{m}' on {rn}"));
+                Type::Void
+            }
             _ => {
                 self.diag.error(span, format!("unknown method '{name}'"));
                 Type::Void

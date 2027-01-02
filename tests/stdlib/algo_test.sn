@@ -1,0 +1,208 @@
+use std.test
+use std.algo
+
+fn main() {
+    // 1. Sorting & ordering (ints, floats, strs)
+    list<int> raw = [9, -3, 4, 1, 9, 0, 2]
+    assert_false(is_sorted_ints(raw))
+    list<int> sorted = sort_ints(raw)
+    assert_true(is_sorted_ints(sorted))
+    assert_true(equal_ints(sorted, [-3, 0, 1, 2, 4, 9, 9]))
+    assert_eq_int(raw[0], 9)
+
+    list<int> desc = sort_ints_desc(raw)
+    assert_true(equal_ints(desc, [9, 9, 4, 2, 1, 0, -3]))
+
+    list<float> f_raw = []
+    f_raw.push(3.5)
+    f_raw.push(-1.2)
+    f_raw.push(0.0)
+    f_raw.push(2.1)
+    list<float> fs = sort_floats(f_raw)
+    assert_true(is_sorted_floats(fs))
+    assert_approx(fs[0], -1.2, 1e-9)
+    assert_approx(fs[3], 3.5, 1e-9)
+
+    list<str> ss = sort_strs(["pear", "apple", "banana", "apple"])
+    assert_true(is_sorted_strs(ss))
+    assert_true(equal_strs(ss, ["apple", "apple", "banana", "pear"]))
+    assert_true(equal_strs(reverse_strs(["a", "b", "c"]), ["c", "b", "a"]))
+
+    assert_true(equal_ints(rotate_left_ints([1, 2, 3, 4, 5], 2), [3, 4, 5, 1, 2]))
+    assert_true(equal_ints(rotate_left_ints([1, 2, 3, 4, 5], -1), [5, 1, 2, 3, 4]))
+    assert_true(equal_ints(dedup_sorted_ints([1, 1, 2, 3, 3, 3, 4]), [1, 2, 3, 4]))
+    assert_eq_int(unique_ints(raw).length(), 6)
+
+    // 2. Searching
+    assert_eq_int(binary_search_int(sorted, 4), 4)
+    assert_eq_int(binary_search_int(sorted, -3), 0)
+    assert_eq_int(binary_search_int(sorted, 99), -1)
+    assert_eq_int(binary_search_str(ss, "banana"), 2)
+    assert_eq_int(binary_search_str(ss, "mango"), -1)
+    assert_eq_int(lower_bound_int([1, 2, 2, 2, 5], 2), 1)
+    assert_eq_int(upper_bound_int([1, 2, 2, 2, 5], 2), 4)
+    assert_eq_int(last_index_of_int([1, 2, 3, 2, 1], 2), 3)
+    assert_eq_int(count_int(raw, 9), 2)
+    assert_true(contains_str(ss, "pear"))
+
+    // 3. Aggregations
+    assert_eq_int(sum_ints(raw), 22)
+    assert_eq_int(product_ints([2, 3, 4]), 24)
+    assert_eq_int(min_int(raw, 0), -3)
+    assert_eq_int(max_int(raw, 0), 9)
+    list<float> fa = []
+    fa.push(1.5)
+    fa.push(2.5)
+    fa.push(3.0)
+    list<float> fb = []
+    fb.push(1.5)
+    fb.push(-2.5)
+    fb.push(3.0)
+    list<float> fc = []
+    fc.push(2.0)
+    fc.push(4.0)
+    fc.push(6.0)
+    assert_approx(sum_floats(fa), 7.0, 1e-9)
+    assert_approx(min_float(fb, 0.0), -2.5, 1e-9)
+    assert_approx(max_float(fb, 0.0), 3.0, 1e-9)
+    assert_approx(mean_floats(fc, 0.0), 4.0, 1e-9)
+
+    // 4. Functional & slice combinators
+    list<int> nums = [1, 2, 3, 4, 5]
+    list<int> doubled = map_ints(nums, fn(int x) -> int { return x * 2 })
+    assert_true(equal_ints(doubled, [2, 4, 6, 8, 10]))
+
+    list<int> evens = filter_ints(nums, fn(int x) -> bool { return x % 2 == 0 })
+    assert_true(equal_ints(evens, [2, 4]))
+
+    int folded = fold_ints(nums, 0, fn(int acc, int x) -> int { return acc + x })
+    assert_eq_int(folded, 15)
+
+    assert_true(any_int(nums, fn(int x) -> bool { return x > 4 }))
+    assert_false(any_int(nums, fn(int x) -> bool { return x > 10 }))
+    assert_true(all_int(nums, fn(int x) -> bool { return x > 0 }))
+    assert_false(all_int(nums, fn(int x) -> bool { return x < 5 }))
+    assert_eq_int(find_int(nums, fn(int x) -> bool { return x > 3 }, -1), 4)
+
+    assert_true(equal_ints(take_ints(nums, 3), [1, 2, 3]))
+    assert_true(equal_ints(drop_ints(nums, 3), [4, 5]))
+    assert_true(equal_ints(concat_ints([1, 2], [3, 4]), [1, 2, 3, 4]))
+    list<list<int>> chunks = chunk_ints(nums, 2)
+    assert_eq_int(chunks.length(), 3)
+    assert_true(equal_ints(chunks[0], [1, 2]))
+    assert_true(equal_ints(chunks[2], [5]))
+    assert_true(equal_ints(flatten_ints(chunks), nums))
+    assert_true(equal_ints(range_step_ints(0, 10, 3), [0, 3, 6, 9]))
+    assert_true(equal_ints(range_step_ints(5, 0, -2), [5, 3, 1]))
+    assert_true(equal_ints(repeat_int(7, 4), [7, 7, 7, 7]))
+
+    // 5. Data structures: Stack, Queue, Deque, MinHeap, MaxHeap, DisjointSet
+    IntStack st = int_stack()
+    st.push(10)
+    st.push(20)
+    assert_eq_int(st.pop(-1), 20)
+    st.clear()
+    assert_true(st.is_empty())
+
+    IntQueue q = int_queue()
+    q.enqueue(1)
+    q.enqueue(2)
+    assert_eq_int(q.dequeue(-1), 1)
+    assert_eq_int(q.dequeue(-1), 2)
+    assert_true(q.is_empty())
+
+    IntDeque dq = int_deque()
+    dq.push_back(2)
+    dq.push_front(1)
+    dq.push_back(3)
+    dq.push_front(0)
+    assert_eq_int(dq.len(), 4)
+    assert_eq_int(dq.peek_front(-1), 0)
+    assert_eq_int(dq.peek_back(-1), 3)
+    assert_eq_int(dq.pop_front(-1), 0)
+    assert_eq_int(dq.pop_back(-1), 3)
+    assert_eq_int(dq.pop_front(-1), 1)
+    assert_eq_int(dq.pop_back(-1), 2)
+    assert_true(dq.is_empty())
+
+    IntMinHeap minh = int_min_heap()
+    minh.push(30)
+    minh.push(10)
+    minh.push(20)
+    assert_eq_int(minh.pop(-1), 10)
+    assert_eq_int(minh.pop(-1), 20)
+    assert_eq_int(minh.pop(-1), 30)
+
+    IntMaxHeap maxh = int_max_heap()
+    maxh.push(10)
+    maxh.push(30)
+    maxh.push(20)
+    assert_eq_int(maxh.peek(-1), 30)
+    assert_eq_int(maxh.pop(-1), 30)
+    assert_eq_int(maxh.pop(-1), 20)
+    assert_eq_int(maxh.pop(-1), 10)
+    assert_true(maxh.is_empty())
+
+    DisjointSet ds = disjoint_set(5)
+    assert_eq_int(ds.component_count(), 5)
+    assert_true(ds.union_sets(0, 1))
+    assert_true(ds.union_sets(1, 2))
+    assert_false(ds.union_sets(0, 2))
+    assert_true(ds.connected(0, 2))
+    assert_false(ds.connected(0, 3))
+    assert_eq_int(ds.component_count(), 3)
+
+    // === SNlang-Native Parallel (wave + wave_stream + nursery) & Contracts ===
+    list<int> big = []
+    int bi = 1
+    while (bi <= 4096) {
+        big.push(bi)
+        bi = bi + 1
+    }
+    // 1..4096 sum = 4096 * 4097 / 2 = 8390656
+    assert_eq_int(par_sum_ints(big), 8390656)
+    assert_eq_int(par_sum_ints_tiles([10, 20, 30, 40, 50, 60, 70, 80], 4), 360)
+
+    assert_eq_int(par_min_int(big, -1), 1)
+    assert_eq_int(par_max_int(big, -1), 4096)
+    assert_eq_int(par_min_int([], -99), -99)
+    assert_eq_int(par_max_int([], -99), -99)
+
+    assert_eq_int(par_count_int(big, 2048), 1)
+    assert_eq_int(par_count_gt_int(big, 4000), 96)
+
+    // Dot product of [1,2,3,4,5,6,7,8] with itself = 204
+    list<int> dvec = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert_eq_int(par_dot_ints_tiles(dvec, dvec, 4), 204)
+
+    // Deterministic ordered wave_stream affine map
+    list<int> mapped = par_map_affine_ints_tiles([1, 2, 3, 4, 5, 6, 7, 8], 3, 1, 4)
+    assert_eq_int(mapped.length(), 8)
+    assert_eq_int(mapped[0], 4)
+    assert_eq_int(mapped[7], 25)
+
+    // Nursery parallel chunked sort + deterministic merge
+    list<int> rev = []
+    int ri = 5000
+    while (ri >= 1) {
+        rev.push(ri)
+        ri = ri - 1
+    }
+    list<int> psorted = par_sort_ints(rev)
+    assert_eq_int(psorted.length(), 5000)
+    assert_true(is_sorted_ints(psorted))
+    assert_eq_int(psorted[0], 1)
+    assert_eq_int(psorted[4999], 5000)
+
+    // Compile-time discharged contracts
+    list<int> cxs = [11, 22, 33, 44]
+    assert_eq_int(at_checked(cxs, 0), 11)
+    assert_eq_int(at_checked(cxs, 3), 44)
+    assert_eq_int(clamp_checked(50, 0, 100), 50)
+    assert_eq_int(clamp_checked(-5, 0, 100), 0)
+    assert_eq_int(clamp_checked(250, 0, 100), 100)
+    list<int> csl = slice_checked(cxs, 1, 3)
+    assert_eq_int(csl.length(), 2)
+    assert_eq_int(csl[0], 22)
+    assert_eq_int(csl[1], 33)
+}

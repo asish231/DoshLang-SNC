@@ -110,3 +110,42 @@ let ep = hilbert_rebuild(h)               // ep == 1, hilbert_len(h) == 2
   - **SNlang Hilbert `BIGMIN` (`snc -O 2`):** **10 ms**
   - **C SoA linear scan (`clang -O2`):** **16 ms** (SNlang **1.6× faster**)
   - **Rust `Vec` linear scan (`rustc -O`):** **17 ms** (SNlang **1.7× faster**)
+
+---
+
+## 6. 3D/nD Space-Filling Curves (Track #3)
+
+SNlang extends the SFC runtime (`compiler/runtime.c`) and compiler builtins (`morton3_*`, `hilbert3_*`, `hilbert_nd_*`) to 3D and arbitrary $n$-dimensional ($n \in [2, 8]$) space-filling curves.
+
+### 6.1 3D Morton (`morton3_*`)
+
+- **21-bit per-axis bijection ($0 \le x, y, z < 2^{21}$, 63-bit signed-safe codes):**
+  - `morton3_index(x, y, z) -> int` — interleaves bits using BMI2 `_pdep_u64` with mask `0x1249249249249249ULL` when `sfc_path() == 1`, or branchless 5-shift `part1by2` fallback when `sfc_path() == 0` (bit-identical under `SN_SFC_FORCE_PATH=sw`).
+  - `morton3_x(c)`, `morton3_y(c)`, `morton3_z(c) -> int` — exact inverse via BMI2 `_pext_u64` or branchless `compact1by2`.
+- **Padded 3D Elastic-Lane Grid:**
+  - `morton3_new(d1, d2, d3) -> ptr` — computes $\text{pad} = \text{next\_pow2}(\max(d_1, d_2, d_3))$, reserves $\text{pad}^3$ cells on the Elastic Lane (256 MB cap), and enforces exact logical bounds $0 \le x < d_1,\ 0 \le y < d_2,\ 0 \le z < d_3$.
+  - `morton3_get(m, x, y, z)`, `morton3_set(m, x, y, z, v)`, `morton3_len(m)` ($\text{pad}^3$), `morton3_logical_len(m)` ($d_1 d_2 d_3$), `morton3_scan_get(m, k)`.
+
+### 6.2 nD Hilbert (`hilbert_nd_*`)
+
+Implemented via **Hamilton's (2008) exact $n$-D Gray-code / hypercube-symmetry recurrence** $(e, d)$ for $n \in [2, 8]$ and $n \cdot k \le 62$:
+
+- `hilbert_nd_code(coords: list<int>, k: int) -> int`
+- `hilbert_nd_decode(code: int, dims: int, k: int) -> list<int>`
+- Guarantees exact bijection and unit-step Manhattan continuity ($\|P(c+1) - P(c)\|_1 = 1$) across all dimensions.
+
+### 6.3 3D Hilbert + 3D Lawder–King $\Theta(k)$ `BIGMIN` (`hilbert3_*`)
+
+For 3D order $k \in [1, 20]$ (60-bit code space):
+
+- **Encode / decode:** `hilbert3_code(x, y, z, k)`, `hilbert3_dx(c, k)`, `hilbert3_dy(c, k)`, `hilbert3_dz(c, k)`.
+- **SoA Elastic-Lane Map + Unordered Rebuild-Epoch:** `hilbert3_new(k)`, `hilbert3_insert(h, x, y, z, v)`, `hilbert3_insert_unordered(h, x, y, z, v)`, `hilbert3_rebuild(h) -> int`, `hilbert3_is_dirty(h) -> bool`, `hilbert3_epoch(h) -> int`, `hilbert3_get(h, x, y, z)`, `hilbert3_has(h, x, y, z)`, `hilbert3_len(h)`, `hilbert3_entry_key/x/y/z/val(h, idx)`.
+- **3D Lawder–King $\Theta(k)$ `BIGMIN` Box Queries:** `hilbert3_box_first(h, x0, y0, z0, x1, y1, z1)` and `hilbert3_box_next(h, x0, y0, z0, x1, y1, z1, idx)` use the exact 24-state $(e, d)$ 3D octree automaton to compute `[kmin, kmax]` and `BIGMIN(target, box)` iteratively in $\Theta(k)$ time with zero recursion, paired with galloping `lower_bound_from`.
+
+### 6.4 Track #3 Verification & Benchmarks
+
+- **Tests:** `compiler/tests/sfc3_and_wave_stream.rs` (4/4 pass: exhaustive 16³ 3D Morton BMI2/SW equivalence + 21-bit boundary, 4D & 5D Hilbert bijection + $L_1=1$ continuity, 3D Hilbert $k=3$ continuity + unordered rebuild/retraction + 80-box brute-force 3D `BIGMIN` oracle).
+- **3D `BIGMIN` Benchmark (`k=8`, 256×256×256 volume, 65,536 sparse points, 2,000 16³ box queries, bit-exact sum `1046457875`):**
+  - **SNlang `hilbert3` `BIGMIN` (`snc -O 2`):** **34.20 ms**
+  - **C SoA linear scan (`clang -O2`):** **62.81 ms** (SNlang **1.84× faster**)
+  - **Rust `Vec` linear scan (`rustc -O`):** **61.17 ms** (SNlang **1.79× faster**)

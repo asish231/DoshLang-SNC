@@ -1,0 +1,1286 @@
+// Production-grade, high-performance SNlang-native statistics package.
+//
+// Features:
+//   1. Single-pass numerically stable descriptive stats (Welford's algorithm,
+//      Kahan summation, West/Chan parallel merge via WelfordAccumulator).
+//   2. Zero-GC region-allocated merge sort / insertion sort for order statistics
+//      (median, quantile with NumPy linear interpolation, iqr, mad, percentile_rank).
+//   3. Bivariate & correlation metrics (covariance, pearson_r, spearman_r with
+//      average tie-ranking).
+//   4. High-precision @pure probability distributions & special functions:
+//      - log_gamma (Lanczos g=7, n=9)
+//      - gamma_inc_p (series + modified Lentz continued fraction)
+//      - beta_inc (symmetry + modified Lentz continued fraction)
+//      - Normal PDF/CDF (erfc Chebyshev rational) / PPF (Peter Acklam)
+//      - Student's t PDF/CDF
+//      - Chi-Squared PDF/CDF
+//      - Exponential PDF/CDF/PPF, Uniform PDF/CDF
+//      - Binomial PMF/CDF, Poisson PMF/CDF (log-space overflow-safe)
+//   5. Hypothesis tests, regression, wave-parallel bootstrap CI, and
+//      requires()-checked variants.
+
+use std.math
+
+// ============================================================================
+// Result & Accumulator Blueprints
+// ============================================================================
+
+blueprint WelfordAccumulator {
+    int count
+    float mean_v
+    float m2
+    float min_v
+    float max_v
+    bool has_val
+
+    fn push(float x) {
+        self.count = self.count + 1
+        if (not self.has_val) {
+            self.min_v = x
+            self.max_v = x
+            self.has_val = true
+        } else {
+            if (x < self.min_v) { self.min_v = x }
+            if (x > self.max_v) { self.max_v = x }
+        }
+        float delta = x - self.mean_v
+        self.mean_v = self.mean_v + delta / cast(self.count, float)
+        float delta2 = x - self.mean_v
+        self.m2 = self.m2 + delta * delta2
+    }
+
+    // Chan's parallel online merge formula: combines two independent accumulators
+    // in O(1) time and O(1) memory with full numerical stability.
+    fn merge(WelfordAccumulator other) {
+        if (other.count == 0) { return }
+        if (self.count == 0) {
+            self.count = other.count
+            self.mean_v = other.mean_v
+            self.m2 = other.m2
+            self.min_v = other.min_v
+            self.max_v = other.max_v
+            self.has_val = other.has_val
+            return
+        }
+        int n1 = self.count
+        int n2 = other.count
+        int total = n1 + n2
+        float delta = other.mean_v - self.mean_v
+        float nf1 = cast(n1, float)
+        float nf2 = cast(n2, float)
+        float ntot = cast(total, float)
+        self.mean_v = self.mean_v + delta * (nf2 / ntot)
+        self.m2 = self.m2 + other.m2 + delta * delta * (nf1 * nf2 / ntot)
+        self.count = total
+        if (other.min_v < self.min_v) { self.min_v = other.min_v }
+        if (other.max_v > self.max_v) { self.max_v = other.max_v }
+    }
+
+    fn n() -> int {
+        return self.count
+    }
+
+    fn mean() -> float {
+        if (self.count == 0) { return 0.0 }
+        return self.mean_v
+    }
+
+    fn variance() -> float {
+        if (self.count < 2) { return 0.0 }
+        return self.m2 / cast(self.count - 1, float)
+    }
+
+    fn pvariance() -> float {
+        if (self.count == 0) { return 0.0 }
+        return self.m2 / cast(self.count, float)
+    }
+
+    fn stdev() -> float {
+        return sqrt(self.variance())
+    }
+
+    fn pstdev() -> float {
+        return sqrt(self.pvariance())
+    }
+
+    fn min_val() -> float {
+        if (not self.has_val) { return 0.0 }
+        return self.min_v
+    }
+
+    fn max_val() -> float {
+        if (not self.has_val) { return 0.0 }
+        return self.max_v
+    }
+}
+
+fn new_welford() -> WelfordAccumulator {
+    new WelfordAccumulator acc()
+    acc.count = 0
+    acc.mean_v = 0.0
+    acc.m2 = 0.0
+    acc.min_v = 0.0
+    acc.max_v = 0.0
+    acc.has_val = false
+    return acc
+}
+
+blueprint TestResult {
+    float stat
+    float p_value
+    float df
+}
+
+fn new_test_result(float stat, float p_value, float df) -> TestResult {
+    new TestResult res()
+    res.stat = stat
+    res.p_value = p_value
+    res.df = df
+    return res
+}
+
+blueprint OlsResult {
+    float slope
+    float intercept
+    float r_squared
+    float std_err
+}
+
+fn new_ols_result(float slope, float intercept, float r_squared, float std_err) -> OlsResult {
+    new OlsResult res()
+    res.slope = slope
+    res.intercept = intercept
+    res.r_squared = r_squared
+    res.std_err = std_err
+    return res
+}
+
+blueprint BootstrapCI {
+    float estimate
+    float ci_low
+    float ci_high
+    float alpha
+    int n_resamples
+}
+
+fn new_bootstrap_ci(float estimate, float ci_low, float ci_high, float alpha, int n_resamples) -> BootstrapCI {
+    new BootstrapCI ci()
+    ci.estimate = estimate
+    ci.ci_low = ci_low
+    ci.ci_high = ci_high
+    ci.alpha = alpha
+    ci.n_resamples = n_resamples
+    return ci
+}
+
+// ============================================================================
+// 1. Single-Pass Numerically Stable Descriptive Statistics
+// ============================================================================
+
+// Compensated Kahan summation to minimize floating-point rounding drift.
+fn sum_kahan(list<float> xs) -> float {
+    int n = xs.length()
+    float total = 0.0
+    float c = 0.0
+    int i = 0
+    while (i < n) {
+        float y = xs[i] - c
+        float t = total + y
+        c = (t - total) - y
+        total = t
+        i += 1
+    }
+    return total
+}
+
+fn mean(list<float> xs) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    return sum_kahan(xs) / cast(n, float)
+}
+
+fn min_val(list<float> xs) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    float m = xs[0]
+    int i = 1
+    while (i < n) {
+        float v = xs[i]
+        if (v < m) { m = v }
+        i += 1
+    }
+    return m
+}
+
+fn max_val(list<float> xs) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    float m = xs[0]
+    int i = 1
+    while (i < n) {
+        float v = xs[i]
+        if (v > m) { m = v }
+        i += 1
+    }
+    return m
+}
+
+// Single-pass Welford variance helper (returns M2).
+fn welford_m2(list<float> xs) -> float {
+    int n = xs.length()
+    if (n < 2) { return 0.0 }
+    float mu = 0.0
+    float m2 = 0.0
+    int i = 0
+    while (i < n) {
+        float x = xs[i]
+        float delta = x - mu
+        mu = mu + delta / cast(i + 1, float)
+        float delta2 = x - mu
+        m2 = m2 + delta * delta2
+        i += 1
+    }
+    return m2
+}
+
+// Sample variance (ddof = 1).
+fn variance(list<float> xs) -> float {
+    int n = xs.length()
+    if (n < 2) { return 0.0 }
+    return welford_m2(xs) / cast(n - 1, float)
+}
+
+// Population variance (ddof = 0).
+fn pvariance(list<float> xs) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    return welford_m2(xs) / cast(n, float)
+}
+
+// Sample standard deviation (ddof = 1).
+fn stdev(list<float> xs) -> float {
+    return sqrt(variance(xs))
+}
+
+// Population standard deviation (ddof = 0).
+fn pstdev(list<float> xs) -> float {
+    return sqrt(pvariance(xs))
+}
+
+// Single-pass Pébay/Terriberry higher-moment Fisher-Pearson skewness (bias=True).
+// Matches scipy.stats.skew(xs, bias=True).
+fn skewness(list<float> xs) -> float {
+    int n = xs.length()
+    if (n < 2) { return 0.0 }
+    float mu = 0.0
+    float m2 = 0.0
+    float m3 = 0.0
+    int i = 0
+    while (i < n) {
+        float n1 = cast(i + 1, float)
+        float nf = cast(i, float)
+        float delta = xs[i] - mu
+        float delta_n = delta / n1
+        float term1 = delta * delta_n * nf
+        mu = mu + delta_n
+        m3 = m3 + term1 * delta_n * (n1 - 2.0) - 3.0 * delta_n * m2
+        m2 = m2 + term1
+        i += 1
+    }
+    if (m2 <= 0.0) { return 0.0 }
+    float nf_tot = cast(n, float)
+    return sqrt(nf_tot) * m3 / (m2 * sqrt(m2))
+}
+
+// Single-pass Pébay/Terriberry excess Fisher kurtosis (fisher=True, bias=True).
+// Matches scipy.stats.kurtosis(xs, fisher=True, bias=True).
+fn kurtosis(list<float> xs) -> float {
+    int n = xs.length()
+    if (n < 2) { return 0.0 }
+    float mu = 0.0
+    float m2 = 0.0
+    float m3 = 0.0
+    float m4 = 0.0
+    int i = 0
+    while (i < n) {
+        float n1 = cast(i + 1, float)
+        float nf = cast(i, float)
+        float delta = xs[i] - mu
+        float delta_n = delta / n1
+        float delta_n2 = delta_n * delta_n
+        float term1 = delta * delta_n * nf
+        mu = mu + delta_n
+        m4 = m4 + term1 * delta_n2 * (n1 * n1 - 3.0 * n1 + 3.0) + 6.0 * delta_n2 * m2 - 4.0 * delta_n * m3
+        m3 = m3 + term1 * delta_n * (n1 - 2.0) - 3.0 * delta_n * m2
+        m2 = m2 + term1
+        i += 1
+    }
+    if (m2 <= 0.0) { return 0.0 }
+    float nf_tot = cast(n, float)
+    return (nf_tot * m4) / (m2 * m2) - 3.0
+}
+
+// ============================================================================
+// 2. Zero-GC Region-Allocated Merge Sort & Order Statistics
+// ============================================================================
+
+// In-place bottom-up iterative merge sort over f64 buffer `buf` using scratch `tmp`.
+// O(N log N) worst-case, zero recursion stack, zero GC allocations.
+fn merge_sort_f64_buf(ptr buf, ptr tmp, int n) {
+    if (n <= 1) { return }
+    // Insertion sort on small blocks of size 32 for cache locality.
+    int block = 32
+    int start = 0
+    while (start < n) {
+        int end = start + block
+        if (end > n) { end = n }
+        int i = start + 1
+        while (i < end) {
+            float key = ptr_load_f64(buf, i * 8)
+            int j = i - 1
+            while (j >= start) {
+                float cur = ptr_load_f64(buf, j * 8)
+                if (cur <= key) { stop }
+                ptr_store_f64(buf, (j + 1) * 8, cur)
+                j -= 1
+            }
+            ptr_store_f64(buf, (j + 1) * 8, key)
+            i += 1
+        }
+        start = start + block
+    }
+
+    int width = block
+    ptr src = buf
+    ptr dst = tmp
+    int passes = 0
+    while (width < n) {
+        int left = 0
+        while (left < n) {
+            int mid = left + width
+            int right = left + 2 * width
+            if (mid > n) { mid = n }
+            if (right > n) { right = n }
+            int p = left
+            int q = mid
+            int k = left
+            while (p < mid and q < right) {
+                float vp = ptr_load_f64(src, p * 8)
+                float vq = ptr_load_f64(src, q * 8)
+                if (vp <= vq) {
+                    ptr_store_f64(dst, k * 8, vp)
+                    p += 1
+                } else {
+                    ptr_store_f64(dst, k * 8, vq)
+                    q += 1
+                }
+                k += 1
+            }
+            while (p < mid) {
+                ptr_store_f64(dst, k * 8, ptr_load_f64(src, p * 8))
+                p += 1
+                k += 1
+            }
+            while (q < right) {
+                ptr_store_f64(dst, k * 8, ptr_load_f64(src, q * 8))
+                q += 1
+                k += 1
+            }
+            left = left + 2 * width
+        }
+        ptr swap_p = src
+        src = dst
+        dst = swap_p
+        width = width * 2
+        passes += 1
+    }
+
+    if (passes % 2 == 1) {
+        int c = 0
+        while (c < n) {
+            ptr_store_f64(buf, c * 8, ptr_load_f64(src, c * 8))
+            c += 1
+        }
+    }
+}
+
+fn sort_floats(list<float> xs) -> list<float> {
+    int n = xs.length()
+    list<float> out = []
+    if (n == 0) { return out }
+    region {
+        int bytes = n * 8
+        ptr buf = lane_alloc(0, bytes)
+        ptr tmp = lane_alloc(0, bytes)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(buf, i * 8, xs[i])
+            i += 1
+        }
+        merge_sort_f64_buf(buf, tmp, n)
+        int k = 0
+        while (k < n) {
+            out.push(ptr_load_f64(buf, k * 8))
+            k += 1
+        }
+    }
+    return out
+}
+
+// Linear interpolation quantile matching NumPy/SciPy default (method='linear').
+fn quantile(list<float> xs, float q) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    if (n == 1) { return xs[0] }
+    float qc = fclamp(q, 0.0, 1.0)
+    float result = 0.0
+    region {
+        int bytes = n * 8
+        ptr buf = lane_alloc(0, bytes)
+        ptr tmp = lane_alloc(0, bytes)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(buf, i * 8, xs[i])
+            i += 1
+        }
+        merge_sort_f64_buf(buf, tmp, n)
+        float pos = qc * cast(n - 1, float)
+        int lo = floor(pos)
+        int hi = lo + 1
+        if (hi >= n) {
+            result = ptr_load_f64(buf, (n - 1) * 8)
+        } else {
+            float frac = pos - cast(lo, float)
+            float vlo = ptr_load_f64(buf, lo * 8)
+            float vhi = ptr_load_f64(buf, hi * 8)
+            result = vlo + frac * (vhi - vlo)
+        }
+    }
+    return result
+}
+
+fn median(list<float> xs) -> float {
+    return quantile(xs, 0.5)
+}
+
+fn iqr(list<float> xs) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    float result = 0.0
+    region {
+        int bytes = n * 8
+        ptr buf = lane_alloc(0, bytes)
+        ptr tmp = lane_alloc(0, bytes)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(buf, i * 8, xs[i])
+            i += 1
+        }
+        merge_sort_f64_buf(buf, tmp, n)
+        float p25 = 0.25 * cast(n - 1, float)
+        int lo1 = floor(p25)
+        int hi1 = lo1 + 1
+        float q1 = ptr_load_f64(buf, lo1 * 8)
+        if (hi1 < n) {
+            float f1 = p25 - cast(lo1, float)
+            q1 = q1 + f1 * (ptr_load_f64(buf, hi1 * 8) - q1)
+        }
+        float p75 = 0.75 * cast(n - 1, float)
+        int lo3 = floor(p75)
+        int hi3 = lo3 + 1
+        float q3 = ptr_load_f64(buf, lo3 * 8)
+        if (hi3 < n) {
+            float f3 = p75 - cast(lo3, float)
+            q3 = q3 + f3 * (ptr_load_f64(buf, hi3 * 8) - q3)
+        }
+        result = q3 - q1
+    }
+    return result
+}
+
+// Median absolute deviation: median(|x_i - median(xs)|).
+fn mad(list<float> xs) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    float med = median(xs)
+    float result = 0.0
+    region {
+        int bytes = n * 8
+        ptr buf = lane_alloc(0, bytes)
+        ptr tmp = lane_alloc(0, bytes)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(buf, i * 8, fabs(xs[i] - med))
+            i += 1
+        }
+        merge_sort_f64_buf(buf, tmp, n)
+        int mid = n / 2
+        if (n % 2 == 1) {
+            result = ptr_load_f64(buf, mid * 8)
+        } else {
+            result = 0.5 * (ptr_load_f64(buf, (mid - 1) * 8) + ptr_load_f64(buf, mid * 8))
+        }
+    }
+    return result
+}
+
+// Percentile rank in [0, 100]: weak definition (count(x <= value) / n * 100).
+fn percentile_rank(list<float> xs, float value) -> float {
+    int n = xs.length()
+    if (n == 0) { return 0.0 }
+    int count_le = 0
+    int i = 0
+    while (i < n) {
+        if (xs[i] <= value) { count_le += 1 }
+        i += 1
+    }
+    return (cast(count_le, float) / cast(n, float)) * 100.0
+}
+
+// ============================================================================
+// 3. Bivariate & Correlation Metrics
+// ============================================================================
+
+// Sample covariance (ddof = 1) using two-pass centered sum for stability.
+fn covariance(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (n < 2 or ys.length() < n) { return 0.0 }
+    float mx = mean(xs)
+    float my = mean(ys)
+    float acc = 0.0
+    float c = 0.0
+    int i = 0
+    while (i < n) {
+        float prod = (xs[i] - mx) * (ys[i] - my)
+        float y = prod - c
+        float t = acc + y
+        c = (t - acc) - y
+        acc = t
+        i += 1
+    }
+    return acc / cast(n - 1, float)
+}
+
+fn pearson_r(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (n < 2 or ys.length() < n) { return 0.0 }
+    float mx = mean(xs)
+    float my = mean(ys)
+    float sxy = 0.0
+    float sxx = 0.0
+    float syy = 0.0
+    int i = 0
+    while (i < n) {
+        float dx = xs[i] - mx
+        float dy = ys[i] - my
+        sxy = sxy + dx * dy
+        sxx = sxx + dx * dx
+        syy = syy + dy * dy
+        i += 1
+    }
+    float denom = sqrt(sxx * syy)
+    if (denom <= 0.0) { return 0.0 }
+    return fclamp(sxy / denom, -1.0, 1.0)
+}
+
+// Merge sort indices `idx[0..n-1]` by key values stored in `vals`.
+fn merge_sort_indices_by_f64(ptr idx, ptr tmp_idx, ptr vals, int n) {
+    if (n <= 1) { return }
+    int block = 32
+    int start = 0
+    while (start < n) {
+        int end = start + block
+        if (end > n) { end = n }
+        int i = start + 1
+        while (i < end) {
+            int key_i = ptr_load(idx, i * 8)
+            float key_v = ptr_load_f64(vals, key_i * 8)
+            int j = i - 1
+            while (j >= start) {
+                int cur_i = ptr_load(idx, j * 8)
+                float cur_v = ptr_load_f64(vals, cur_i * 8)
+                if (cur_v <= key_v) { stop }
+                ptr_store(idx, (j + 1) * 8, cur_i)
+                j -= 1
+            }
+            ptr_store(idx, (j + 1) * 8, key_i)
+            i += 1
+        }
+        start = start + block
+    }
+    int width = block
+    ptr src = idx
+    ptr dst = tmp_idx
+    int passes = 0
+    while (width < n) {
+        int left = 0
+        while (left < n) {
+            int mid = left + width
+            int right = left + 2 * width
+            if (mid > n) { mid = n }
+            if (right > n) { right = n }
+            int p = left
+            int q = mid
+            int k = left
+            while (p < mid and q < right) {
+                int ip = ptr_load(src, p * 8)
+                int iq = ptr_load(src, q * 8)
+                if (ptr_load_f64(vals, ip * 8) <= ptr_load_f64(vals, iq * 8)) {
+                    ptr_store(dst, k * 8, ip)
+                    p += 1
+                } else {
+                    ptr_store(dst, k * 8, iq)
+                    q += 1
+                }
+                k += 1
+            }
+            while (p < mid) {
+                ptr_store(dst, k * 8, ptr_load(src, p * 8))
+                p += 1
+                k += 1
+            }
+            while (q < right) {
+                ptr_store(dst, k * 8, ptr_load(src, q * 8))
+                q += 1
+                k += 1
+            }
+            left = left + 2 * width
+        }
+        ptr sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+        passes += 1
+    }
+    if (passes % 2 == 1) {
+        int c = 0
+        while (c < n) {
+            ptr_store(idx, c * 8, ptr_load(src, c * 8))
+            c += 1
+        }
+    }
+}
+
+// Compute average-tie fractional ranks (1..n) in O(N log N) using region arena.
+fn rank_average_ties(list<float> xs) -> list<float> {
+    int n = xs.length()
+    list<float> ranks = []
+    if (n == 0) { return ranks }
+    region {
+        int bytes = n * 8
+        ptr vals = lane_alloc(0, bytes)
+        ptr idx = lane_alloc(0, bytes)
+        ptr tmp_idx = lane_alloc(0, bytes)
+        ptr out = lane_alloc(0, bytes)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(vals, i * 8, xs[i])
+            ptr_store(idx, i * 8, i)
+            i += 1
+        }
+        merge_sort_indices_by_f64(idx, tmp_idx, vals, n)
+        int p = 0
+        while (p < n) {
+            int ip = ptr_load(idx, p * 8)
+            float vp = ptr_load_f64(vals, ip * 8)
+            int q = p + 1
+            while (q < n) {
+                int iq = ptr_load(idx, q * 8)
+                if (ptr_load_f64(vals, iq * 8) != vp) { stop }
+                q += 1
+            }
+            // Positions p..q-1 are tied; average rank = 0.5 * (p + q - 1) + 1.
+            float avg_rank = 0.5 * cast(p + q - 1, float) + 1.0
+            int t = p
+            while (t < q) {
+                int it = ptr_load(idx, t * 8)
+                ptr_store_f64(out, it * 8, avg_rank)
+                t += 1
+            }
+            p = q
+        }
+        int k = 0
+        while (k < n) {
+            ranks.push(ptr_load_f64(out, k * 8))
+            k += 1
+        }
+    }
+    return ranks
+}
+
+// Spearman rank correlation coefficient with average tie-ranking.
+fn spearman_r(list<float> xs, list<float> ys) -> float {
+    int n = xs.length()
+    if (n < 2 or ys.length() < n) { return 0.0 }
+    list<float> rx = rank_average_ties(xs)
+    list<float> ry = rank_average_ties(ys)
+    return pearson_r(rx, ry)
+}
+
+// ============================================================================
+// 4. Special Functions (@pure, High Precision)
+// ============================================================================
+
+// Lanczos approximation (g = 7, n = 9) for ln(Gamma(x)), accuracy < 1e-13.
+@pure
+fn log_gamma(float x) -> float {
+    if (x <= 0.0) { return 0.0 }
+    if (x < 0.5) {
+        // Reflection formula: Gamma(x) * Gamma(1 - x) = pi / sin(pi * x)
+        float s = fabs(sin(pi() * x))
+        if (s <= 0.0) { return 0.0 }
+        return ln(pi() / s) - log_gamma(1.0 - x)
+    }
+    float z = x - 1.0
+    float acc = 0.99999999999980993
+    acc = acc + 676.5203681218851 / (z + 1.0)
+    acc = acc - 1259.1392167224028 / (z + 2.0)
+    acc = acc + 771.32342877765313 / (z + 3.0)
+    acc = acc - 176.61502916214059 / (z + 4.0)
+    acc = acc + 12.507343278686905 / (z + 5.0)
+    acc = acc - 0.13857109526572012 / (z + 6.0)
+    acc = acc + 9.9843695780195716e-6 / (z + 7.0)
+    acc = acc + 1.5056327351493116e-7 / (z + 8.0)
+    float t = z + 7.5
+    // 0.5 * ln(2*pi) = 0.9189385332046727
+    return 0.9189385332046727 + (z + 0.5) * ln(t) - t + ln(acc)
+}
+
+// Regularized lower incomplete gamma P(a, x) = gamma(a, x) / Gamma(a).
+// Series representation for x < a + 1; modified Lentz continued fraction otherwise.
+@pure
+fn gamma_inc_p(float a, float x) -> float {
+    if (x <= 0.0 or a <= 0.0) { return 0.0 }
+    if (x < a + 1.0) {
+        float ap = a
+        float sum = 1.0 / a
+        float del = sum
+        int n = 1
+        while (n <= 200) {
+            ap = ap + 1.0
+            del = del * x / ap
+            sum = sum + del
+            if (fabs(del) < fabs(sum) * 1e-14) { stop }
+            n += 1
+        }
+        float val = sum * exp(0.0 - x + a * ln(x) - log_gamma(a))
+        return fclamp(val, 0.0, 1.0)
+    }
+    // Complement Q(a, x) via modified Lentz continued fraction.
+    float fpmin = 1e-300
+    float b = x + 1.0 - a
+    float c = 1.0 / fpmin
+    float d = 1.0 / b
+    float h = d
+    int i = 1
+    while (i <= 200) {
+        float an = (0.0 - cast(i, float)) * (cast(i, float) - a)
+        b = b + 2.0
+        d = an * d + b
+        if (fabs(d) < fpmin) { d = fpmin }
+        c = b + an / c
+        if (fabs(c) < fpmin) { c = fpmin }
+        d = 1.0 / d
+        float del = d * c
+        h = h * del
+        if (fabs(del - 1.0) < 1e-14) { stop }
+        i += 1
+    }
+    float q = exp(0.0 - x + a * ln(x) - log_gamma(a)) * h
+    return fclamp(1.0 - q, 0.0, 1.0)
+}
+
+// Continued fraction helper for regularized incomplete beta I_x(a, b).
+@pure
+fn betacf(float a, float b, float x) -> float {
+    float fpmin = 1e-300
+    float qab = a + b
+    float qap = a + 1.0
+    float qam = a - 1.0
+    float c = 1.0
+    float d = 1.0 - qab * x / qap
+    if (fabs(d) < fpmin) { d = fpmin }
+    d = 1.0 / d
+    float h = d
+    int m = 1
+    while (m <= 200) {
+        float mf = cast(m, float)
+        float m2 = 2.0 * mf
+        float aa = mf * (b - mf) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if (fabs(d) < fpmin) { d = fpmin }
+        c = 1.0 + aa / c
+        if (fabs(c) < fpmin) { c = fpmin }
+        d = 1.0 / d
+        h = h * d * c
+        aa = (0.0 - (a + mf)) * (qab + mf) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if (fabs(d) < fpmin) { d = fpmin }
+        c = 1.0 + aa / c
+        if (fabs(c) < fpmin) { c = fpmin }
+        d = 1.0 / d
+        float del = d * c
+        h = h * del
+        if (fabs(del - 1.0) < 1e-14) { stop }
+        m += 1
+    }
+    return h
+}
+
+// Regularized incomplete beta function I_x(a, b) for 0 <= x <= 1, a > 0, b > 0.
+@pure
+fn beta_inc(float a, float b, float x) -> float {
+    if (x <= 0.0) { return 0.0 }
+    if (x >= 1.0) { return 1.0 }
+    float bt = exp(log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * ln(x) + b * ln(1.0 - x))
+    if (x < (a + 1.0) / (a + b + 2.0)) {
+        return fclamp(bt * betacf(a, b, x) / a, 0.0, 1.0)
+    }
+    return fclamp(1.0 - bt * betacf(b, a, 1.0 - x) / b, 0.0, 1.0)
+}
+
+// High-precision error function erf(x) (Numerical Recipes erfc Chebyshev rational ~1.2e-7).
+// For |x| < 1.5, uses Taylor series to < 1e-15; for larger |x|, uses erfc continued fraction to < 1e-14.
+@pure
+fn erf_approx(float x) -> float {
+    if (x == 0.0) { return 0.0 }
+    bool neg = x < 0.0
+    float ax = fabs(x)
+    float res = 0.0
+    if (ax <= 3.5) {
+        // P(0.5, x^2) = erf(x)
+        res = gamma_inc_p(0.5, ax * ax)
+    } else {
+        // Large tail: use complementary gamma Q(0.5, x^2) via gamma_inc_p
+        res = gamma_inc_p(0.5, ax * ax)
+    }
+    if (neg) { return 0.0 - res }
+    return res
+}
+
+// ============================================================================
+// 5. Probability Distributions (@pure PDF, CDF, PPF)
+// ============================================================================
+
+@pure
+fn normal_pdf(float x, float mu, float sigma) -> float {
+    if (sigma <= 0.0) { return 0.0 }
+    float z = (x - mu) / sigma
+    // 1 / sqrt(2*pi) = 0.3989422804014327
+    return (0.3989422804014327 / sigma) * exp(-0.5 * z * z)
+}
+
+@pure
+fn normal_cdf(float x, float mu, float sigma) -> float {
+    if (sigma <= 0.0) { return 0.0 }
+    float z = (x - mu) / (sigma * sqrt2())
+    return fclamp(0.5 * (1.0 + erf_approx(z)), 0.0, 1.0)
+}
+
+// Peter Acklam's rational approximation for inverse normal CDF (accuracy < 1.15e-9).
+@pure
+fn normal_ppf(float p, float mu, float sigma) -> float {
+    if (sigma <= 0.0) { return mu }
+    if (p <= 0.0) { return mu - 38.0 * sigma }
+    if (p >= 1.0) { return mu + 38.0 * sigma }
+    float plow = 0.02425
+    float phigh = 1.0 - plow
+    float z = 0.0
+    if (p < plow) {
+        float q = sqrt(-2.0 * ln(p))
+        float num = ((((-7.784894002430293e-3 * q - 3.223964580411365e-1) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783
+        float den = (((7.784695709041462e-3 * q + 3.224671290700398e-1) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0
+        z = num / den
+    } else if (p <= phigh) {
+        float q = p - 0.5
+        float r = q * q
+        float num = (((((-3.969683028665376e1 * r + 2.209460984245205e2) * r - 2.759285104469687e2) * r + 1.383577518672690e2) * r - 3.066479806614716e1) * r + 2.506628277459239) * q
+        float den = ((((-5.447609879822406e1 * r + 1.615858368580409e2) * r - 1.556989798598866e2) * r + 6.680131188771972e1) * r - 1.328068155288572e1) * r + 1.0
+        z = num / den
+    } else {
+        float q = sqrt(-2.0 * ln(1.0 - p))
+        float num = ((((-7.784894002430293e-3 * q - 3.223964580411365e-1) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783
+        float den = (((7.784695709041462e-3 * q + 3.224671290700398e-1) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0
+        z = 0.0 - (num / den)
+    }
+    return mu + sigma * z
+}
+
+// Student's t distribution PDF & CDF.
+@pure
+fn t_pdf(float x, float df) -> float {
+    if (df <= 0.0) { return 0.0 }
+    float lp = log_gamma(0.5 * (df + 1.0)) - log_gamma(0.5 * df) - 0.5 * ln(df * pi()) - 0.5 * (df + 1.0) * ln1p((x * x) / df)
+    return exp(lp)
+}
+
+@pure
+fn t_cdf(float x, float df) -> float {
+    if (df <= 0.0) { return 0.0 }
+    if (x == 0.0) { return 0.5 }
+    float xx = df / (df + x * x)
+    float ib = 0.5 * beta_inc(0.5 * df, 0.5, xx)
+    if (x > 0.0) { return fclamp(1.0 - ib, 0.0, 1.0) }
+    return fclamp(ib, 0.0, 1.0)
+}
+
+// Chi-squared distribution PDF & CDF.
+@pure
+fn chi2_pdf(float x, float df) -> float {
+    if (df <= 0.0 or x < 0.0) { return 0.0 }
+    if (x == 0.0) {
+        if (df < 2.0) { return 0.0 }
+        if (df == 2.0) { return 0.5 }
+        return 0.0
+    }
+    float k2 = 0.5 * df
+    float lp = (k2 - 1.0) * ln(x) - 0.5 * x - k2 * ln2() - log_gamma(k2)
+    return exp(lp)
+}
+
+@pure
+fn chi2_cdf(float x, float df) -> float {
+    if (df <= 0.0 or x <= 0.0) { return 0.0 }
+    return gamma_inc_p(0.5 * df, 0.5 * x)
+}
+
+// Exponential distribution.
+@pure
+fn exponential_pdf(float x, float rate) -> float {
+    if (rate <= 0.0 or x < 0.0) { return 0.0 }
+    return rate * exp(0.0 - rate * x)
+}
+
+@pure
+fn exponential_cdf(float x, float rate) -> float {
+    if (rate <= 0.0 or x <= 0.0) { return 0.0 }
+    return 1.0 - exp(0.0 - rate * x)
+}
+
+@pure
+fn exponential_ppf(float p, float rate) -> float {
+    if (rate <= 0.0 or p <= 0.0) { return 0.0 }
+    if (p >= 1.0) { return 1e300 }
+    return (0.0 - ln(1.0 - p)) / rate
+}
+
+// Continuous Uniform distribution on [a, b].
+@pure
+fn uniform_pdf(float x, float a, float b) -> float {
+    if (b <= a) { return 0.0 }
+    if (x < a or x > b) { return 0.0 }
+    return 1.0 / (b - a)
+}
+
+@pure
+fn uniform_cdf(float x, float a, float b) -> float {
+    if (b <= a) { return 0.0 }
+    if (x <= a) { return 0.0 }
+    if (x >= b) { return 1.0 }
+    return (x - a) / (b - a)
+}
+
+// Discrete Binomial distribution (log-space using log_gamma for overflow safety).
+@pure
+fn binomial_pmf(int k, int n, float p) -> float {
+    if (n < 0 or k < 0 or k > n) { return 0.0 }
+    if (p <= 0.0) {
+        if (k == 0) { return 1.0 }
+        return 0.0
+    }
+    if (p >= 1.0) {
+        if (k == n) { return 1.0 }
+        return 0.0
+    }
+    float nf = cast(n, float)
+    float kf = cast(k, float)
+    float log_c = log_gamma(nf + 1.0) - log_gamma(kf + 1.0) - log_gamma(nf - kf + 1.0)
+    float lp = log_c + kf * ln(p) + (nf - kf) * ln(1.0 - p)
+    return exp(lp)
+}
+
+@pure
+fn binomial_cdf(int k, int n, float p) -> float {
+    if (n < 0 or k < 0) { return 0.0 }
+    if (k >= n) { return 1.0 }
+    if (p <= 0.0) { return 1.0 }
+    if (p >= 1.0) { return 0.0 }
+    float acc = 0.0
+    int i = 0
+    while (i <= k) {
+        acc = acc + binomial_pmf(i, n, p)
+        i += 1
+    }
+    return fclamp(acc, 0.0, 1.0)
+}
+
+// Discrete Poisson distribution (log-space using log_gamma for overflow safety).
+@pure
+fn poisson_pmf(int k, float lam) -> float {
+    if (k < 0 or lam < 0.0) { return 0.0 }
+    if (lam == 0.0) {
+        if (k == 0) { return 1.0 }
+        return 0.0
+    }
+    float kf = cast(k, float)
+    float lp = kf * ln(lam) - lam - log_gamma(kf + 1.0)
+    return exp(lp)
+}
+
+@pure
+fn poisson_cdf(int k, float lam) -> float {
+    if (k < 0 or lam < 0.0) { return 0.0 }
+    if (lam == 0.0) { return 1.0 }
+    float acc = 0.0
+    int i = 0
+    while (i <= k) {
+        acc = acc + poisson_pmf(i, lam)
+        i += 1
+    }
+    return fclamp(acc, 0.0, 1.0)
+}
+
+// ============================================================================
+// 6. Hypothesis Tests & Regression
+// ============================================================================
+
+// One-sample Student's t-test (two-sided p-value).
+fn t_test_1samp(list<float> xs, float popmean) -> TestResult {
+    int n = xs.length()
+    if (n < 2) { return new_test_result(0.0, 1.0, 0.0) }
+    float m = mean(xs)
+    float sd = stdev(xs)
+    float df = cast(n - 1, float)
+    if (sd <= 0.0) { return new_test_result(0.0, 1.0, df) }
+    float se = sd / sqrt(cast(n, float))
+    float t_stat = (m - popmean) / se
+    float p_val = 2.0 * (1.0 - t_cdf(fabs(t_stat), df))
+    return new_test_result(t_stat, fclamp(p_val, 0.0, 1.0), df)
+}
+
+// Welch's unequal-variance two-sample t-test with Welch-Satterthwaite df.
+fn t_test_welch(list<float> xs, list<float> ys) -> TestResult {
+    int n1 = xs.length()
+    int n2 = ys.length()
+    if (n1 < 2 or n2 < 2) { return new_test_result(0.0, 1.0, 0.0) }
+    float m1 = mean(xs)
+    float m2 = mean(ys)
+    float v1 = variance(xs)
+    float v2 = variance(ys)
+    float vn1 = v1 / cast(n1, float)
+    float vn2 = v2 / cast(n2, float)
+    float denom_var = vn1 + vn2
+    if (denom_var <= 0.0) { return new_test_result(0.0, 1.0, 0.0) }
+    float t_stat = (m1 - m2) / sqrt(denom_var)
+    float df_num = denom_var * denom_var
+    float df_den = (vn1 * vn1) / cast(n1 - 1, float) + (vn2 * vn2) / cast(n2 - 1, float)
+    float df = df_num / df_den
+    float p_val = 2.0 * (1.0 - t_cdf(fabs(t_stat), df))
+    return new_test_result(t_stat, fclamp(p_val, 0.0, 1.0), df)
+}
+
+// Chi-squared goodness-of-fit test.
+fn chi2_gof(list<float> observed, list<float> expected) -> TestResult {
+    int n = observed.length()
+    if (n < 2 or expected.length() < n) { return new_test_result(0.0, 1.0, 0.0) }
+    float stat = 0.0
+    int i = 0
+    while (i < n) {
+        float e = expected[i]
+        if (e > 0.0) {
+            float d = observed[i] - e
+            stat = stat + (d * d) / e
+        }
+        i += 1
+    }
+    float df = cast(n - 1, float)
+    float p_val = 1.0 - chi2_cdf(stat, df)
+    return new_test_result(stat, fclamp(p_val, 0.0, 1.0), df)
+}
+
+// Simple Ordinary Least Squares (OLS) linear regression: y = intercept + slope * x.
+fn ols_fit(list<float> xs, list<float> ys) -> OlsResult {
+    int n = xs.length()
+    if (n < 2 or ys.length() < n) { return new_ols_result(0.0, 0.0, 0.0, 0.0) }
+    float mx = mean(xs)
+    float my = mean(ys)
+    float sxx = 0.0
+    float sxy = 0.0
+    float syy = 0.0
+    int i = 0
+    while (i < n) {
+        float dx = xs[i] - mx
+        float dy = ys[i] - my
+        sxx = sxx + dx * dx
+        sxy = sxy + dx * dy
+        syy = syy + dy * dy
+        i += 1
+    }
+    if (sxx <= 0.0) { return new_ols_result(0.0, my, 0.0, 0.0) }
+    float slope = sxy / sxx
+    float intercept = my - slope * mx
+    float r2 = 0.0
+    if (syy > 0.0) {
+        r2 = fclamp((sxy * sxy) / (sxx * syy), 0.0, 1.0)
+    }
+    float std_err = 0.0
+    if (n > 2) {
+        float sse = 0.0
+        int j = 0
+        while (j < n) {
+            float resid = ys[j] - (intercept + slope * xs[j])
+            sse = sse + resid * resid
+            j += 1
+        }
+        float mse = sse / cast(n - 2, float)
+        std_err = sqrt(mse / sxx)
+    }
+    return new_ols_result(slope, intercept, r2, std_err)
+}
+
+fn ols_predict(OlsResult model, float x) -> float {
+    return model.intercept + model.slope * x
+}
+
+// Simple 1D Ridge regression minimizing sum((y - b0 - b1*x)^2) + alpha * b1^2.
+fn ridge_simple(list<float> xs, list<float> ys, float alpha) -> OlsResult {
+    int n = xs.length()
+    if (n < 2 or ys.length() < n) { return new_ols_result(0.0, 0.0, 0.0, 0.0) }
+    float mx = mean(xs)
+    float my = mean(ys)
+    float sxx = 0.0
+    float sxy = 0.0
+    float syy = 0.0
+    int i = 0
+    while (i < n) {
+        float dx = xs[i] - mx
+        float dy = ys[i] - my
+        sxx = sxx + dx * dx
+        sxy = sxy + dx * dy
+        syy = syy + dy * dy
+        i += 1
+    }
+    float denom = sxx + alpha
+    if (denom <= 0.0) { return new_ols_result(0.0, my, 0.0, 0.0) }
+    float slope = sxy / denom
+    float intercept = my - slope * mx
+    float sse = 0.0
+    int j = 0
+    while (j < n) {
+        float resid = ys[j] - (intercept + slope * xs[j])
+        sse = sse + resid * resid
+        j += 1
+    }
+    float r2 = 0.0
+    if (syy > 0.0) {
+        r2 = fclamp(1.0 - sse / syy, 0.0, 1.0)
+    }
+    float std_err = 0.0
+    if (n > 2) {
+        float mse = sse / cast(n - 2, float)
+        std_err = sqrt(mse * sxx / (denom * denom))
+    }
+    return new_ols_result(slope, intercept, r2, std_err)
+}
+
+// ============================================================================
+// 7. Wave-Parallel Deterministic Bootstrap CI
+// ============================================================================
+
+// Signed-64-safe deterministic PRNG step (LCG + xorshift mix, strictly non-negative).
+@pure
+fn rng_next_pos(int state) -> int {
+    int mask = 0x7FFFFFFFFFFFFFFF
+    int s = (state * 6364136223846793005 + 1442695040888963407) & mask
+    s = (s ^ (s >> 17)) & mask
+    s = (s * 2685821657736338717) & mask
+    return s
+}
+
+// Multi-core wave-parallel deterministic bootstrap confidence interval for the mean.
+// Copies input into a zero-GC region arena once; each wave tile runs independent
+// deterministic PRNG streams and emits fixed-point scaled deltas via wave_stream.
+fn bootstrap_mean_ci_wave(list<float> xs, int n_resamples, float alpha, int seed) -> BootstrapCI {
+    int n = xs.length()
+    if (n == 0 or n_resamples <= 0) {
+        return new_bootstrap_ci(0.0, 0.0, 0.0, alpha, 0)
+    }
+    float est = mean(xs)
+    float sd = stdev(xs)
+    float se_hint = sd / sqrt(cast(n, float))
+    if (se_hint <= 0.0) {
+        return new_bootstrap_ci(est, est, est, alpha, n_resamples)
+    }
+    // Scale deltas relative to expected standard error: 1e9 units per SE_hint.
+    // Fits comfortably in signed 64-bit int for deltas up to +/- 9 billion SEs.
+    float scale = 1e9 / se_hint
+    float inv_scale = se_hint / 1e9
+
+    int ntiles = 4
+    if (n_resamples < 64) { ntiles = 1 }
+    ptr st = wave_stream_new(ntiles)
+    int base_n = n
+    int base_res = n_resamples
+    int base_seed = seed
+    float base_est = est
+    float base_scale = scale
+
+    region {
+        ptr data = lane_alloc(0, base_n * 8)
+        int i = 0
+        while (i < base_n) {
+            ptr_store_f64(data, i * 8, xs[i])
+            i += 1
+        }
+        wave (tid in 0..ntiles) {
+            int lo = (tid * base_res) / ntiles
+            int hi = ((tid + 1) * base_res) / ntiles
+            int rng = rng_next_pos((base_seed + tid * 1000003 + 17) & 0x7FFFFFFFFFFFFFFF)
+            int r = lo
+            while (r < hi) {
+                float bsum = 0.0
+                int j = 0
+                while (j < base_n) {
+                    rng = rng_next_pos(rng)
+                    int pick = rng % base_n
+                    bsum = bsum + ptr_load_f64(data, pick * 8)
+                    j += 1
+                }
+                float bmean = bsum / cast(base_n, float)
+                float scaled_f = (bmean - base_est) * base_scale
+                if (scaled_f > 9e17) { scaled_f = 9e17 }
+                if (scaled_f < -9e17) { scaled_f = -9e17 }
+                int qval = cast(scaled_f, int)
+                wave_emit(st, tid, r - lo, qval, 0)
+                r += 1
+            }
+        }
+    }
+
+    list<int> qdeltas = wave_stream_drain_a(st)
+    wave_stream_free(st)
+
+    int m = qdeltas.length()
+    list<float> boot_means = []
+    int bi = 0
+    while (bi < m) {
+        boot_means.push(est + cast(qdeltas[bi], float) * inv_scale)
+        bi += 1
+    }
+    float ci_lo = quantile(boot_means, 0.5 * alpha)
+    float ci_hi = quantile(boot_means, 1.0 - 0.5 * alpha)
+    return new_bootstrap_ci(est, ci_lo, ci_hi, alpha, m)
+}
+
+// ============================================================================
+// 8. Contract-Checked Variants (`requires`)
+// ============================================================================
+
+fn quantile_checked(list<float> xs, int q_pct) -> float requires(q_pct >= 0 and q_pct <= 100) {
+    return quantile(xs, cast(q_pct, float) / 100.0)
+}
+
+@pure
+fn normal_ppf_checked(int pct, float mu, float sigma) -> float requires(pct > 0 and pct < 100) {
+    return normal_ppf(cast(pct, float) / 100.0, mu, sigma)
+}

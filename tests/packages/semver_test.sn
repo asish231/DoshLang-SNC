@@ -1,0 +1,237 @@
+use semver.semver
+use std.test
+
+fn main() {
+    // 1. Valid strict parsing, to_str, is_prerelease
+    SemVer v1 = semver_new(0, 0, 0, "", "")
+    error e1 = none
+    v1, e1 = parse_semver("1.2.3")
+    assert_ok(e1)
+    assert_eq_int(v1.major, 1)
+    assert_eq_int(v1.minor, 2)
+    assert_eq_int(v1.patch, 3)
+    assert_eq_str(v1.prerelease, "")
+    assert_eq_str(v1.build, "")
+    assert_eq_str(v1.to_str(), "1.2.3")
+    assert_false(v1.is_prerelease())
+
+    SemVer v2 = semver_new(0, 0, 0, "", "")
+    error e2 = none
+    v2, e2 = parse_semver("2.0.1-alpha.1+build.001")
+    assert_ok(e2)
+    assert_eq_int(v2.major, 2)
+    assert_eq_int(v2.minor, 0)
+    assert_eq_int(v2.patch, 1)
+    assert_eq_str(v2.prerelease, "alpha.1")
+    assert_eq_str(v2.build, "build.001")
+    assert_eq_str(v2.to_str(), "2.0.1-alpha.1+build.001")
+    assert_true(v2.is_prerelease())
+
+    // Build metadata allows leading zeros & hyphens
+    assert_true(is_valid_semver("0.0.0"))
+    assert_true(is_valid_semver("1.0.0-0A.is.legal"))
+    assert_true(is_valid_semver("1.0.0+001"))
+    assert_true(is_valid_semver("1.0.0+20130313144700"))
+    assert_true(is_valid_semver("1.0.0-beta+exp.sha.5114f85"))
+
+    // 2. Invalid strict parsing cases
+    assert_false(is_valid_semver(""))
+    assert_false(is_valid_semver("v1.2.3"))
+    assert_false(is_valid_semver("1"))
+    assert_false(is_valid_semver("1.2"))
+    assert_false(is_valid_semver("1.2.3.4"))
+    assert_false(is_valid_semver("01.2.3"))
+    assert_false(is_valid_semver("1.02.3"))
+    assert_false(is_valid_semver("1.2.03"))
+    assert_false(is_valid_semver("1.2.3-01"))
+    assert_false(is_valid_semver("1.2.3-"))
+    assert_false(is_valid_semver("1.2.3+"))
+    assert_false(is_valid_semver("1.2.3-alpha..1"))
+    assert_false(is_valid_semver("1.2.3-alpha."))
+    assert_false(is_valid_semver("1.2.3+build..1"))
+    assert_false(is_valid_semver("1.2.3+build."))
+    assert_false(is_valid_semver("1.2.3-alpha_1"))
+    assert_false(is_valid_semver(" 1.2.3"))
+    assert_false(is_valid_semver("1.2.3 "))
+    assert_false(is_valid_semver("not-a-version"))
+
+    // 3. Loose parsing (optional leading v/V and whitespace)
+    SemVer vl1 = semver_new(0, 0, 0, "", "")
+    error el1 = none
+    vl1, el1 = parse_semver_loose("  v1.4.2-rc.1+abc  ")
+    assert_ok(el1)
+    assert_eq_str(vl1.to_str(), "1.4.2-rc.1+abc")
+
+    SemVer vl2 = semver_new(0, 0, 0, "", "")
+    error el2 = none
+    vl2, el2 = parse_semver_loose("V3.0.0")
+    assert_ok(el2)
+    assert_eq_str(vl2.to_str(), "3.0.0")
+
+    SemVer vl_bad = semver_new(0, 0, 0, "", "")
+    error el_bad = none
+    vl_bad, el_bad = parse_semver_loose("vv1.2.3")
+    assert_err(el_bad)
+
+    // 4. Bumping methods (also clears prerelease and build)
+    SemVer bm = v2.bump_major()
+    assert_eq_str(bm.to_str(), "3.0.0")
+    assert_false(bm.is_prerelease())
+    SemVer bn = v2.bump_minor()
+    assert_eq_str(bn.to_str(), "2.1.0")
+    SemVer bp = v2.bump_patch()
+    assert_eq_str(bp.to_str(), "2.0.2")
+
+    // 5. Checked constructor with requires(...) contract
+    SemVer vc = semver_new_checked(1, 5, 9)
+    assert_eq_str(vc.to_str(), "1.5.9")
+    assert_eq_int(vc.major, 1)
+    assert_eq_int(vc.minor, 5)
+    assert_eq_int(vc.patch, 9)
+
+    // 6. SemVer 2.0.0 §11 precedence ordering
+    list<str> chain_raw = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "1.0.1",
+        "1.1.0",
+        "2.0.0"
+    ]
+    list<SemVer> chain = []
+    int ci = 0
+    while (ci < chain_raw.length()) {
+        SemVer cv = semver_new(0, 0, 0, "", "")
+        error cerr = none
+        cv, cerr = parse_semver(chain_raw[ci])
+        assert_ok(cerr)
+        chain.push(cv)
+        ci += 1
+    }
+    int i = 0
+    while (i < chain.length()) {
+        assert_eq_int(compare_semver(chain[i], chain[i]), 0)
+        int j = i + 1
+        while (j < chain.length()) {
+            assert_eq_int(compare_semver(chain[i], chain[j]), -1)
+            assert_eq_int(compare_semver(chain[j], chain[i]), 1)
+            j += 1
+        }
+        i += 1
+    }
+
+    // Numeric identifier < non-numeric identifier; build metadata ignored
+    SemVer b1 = semver_new(1, 0, 0, "alpha.1", "build.1")
+    SemVer b2 = semver_new(1, 0, 0, "alpha.1", "build.2")
+    assert_eq_int(compare_semver(b1, b2), 0)
+
+    SemVer num_id = semver_new(1, 0, 0, "1", "")
+    SemVer alp_id = semver_new(1, 0, 0, "alpha", "")
+    assert_eq_int(compare_semver(num_id, alp_id), -1)
+
+    // 7. Range / constraint matching
+    SemVer r123 = semver_new(1, 2, 3, "", "")
+    SemVer r125 = semver_new(1, 2, 5, "", "")
+    SemVer r130 = semver_new(1, 3, 0, "", "")
+    SemVer r200 = semver_new(2, 0, 0, "", "")
+    SemVer r023 = semver_new(0, 2, 3, "", "")
+    SemVer r029 = semver_new(0, 2, 9, "", "")
+    SemVer r030 = semver_new(0, 3, 0, "", "")
+    SemVer r003 = semver_new(0, 0, 3, "", "")
+    SemVer r004 = semver_new(0, 0, 4, "", "")
+
+    // Exact, >, >=, <, <=
+    assert_true(semver_satisfies(r123, "=1.2.3"))
+    assert_true(semver_satisfies(r123, "1.2.3"))
+    assert_false(semver_satisfies(r125, "=1.2.3"))
+    assert_true(semver_satisfies(r125, ">1.2.3"))
+    assert_false(semver_satisfies(r123, ">1.2.3"))
+    assert_true(semver_satisfies(r123, ">=1.2.3"))
+    assert_true(semver_satisfies(r123, "<1.2.5"))
+    assert_false(semver_satisfies(r125, "<1.2.5"))
+    assert_true(semver_satisfies(r125, "<=1.2.5"))
+
+    // Caret ^
+    assert_true(semver_satisfies(r123, "^1.2.3"))
+    assert_true(semver_satisfies(r130, "^1.2.3"))
+    assert_false(semver_satisfies(r200, "^1.2.3"))
+    assert_true(semver_satisfies(r023, "^0.2.3"))
+    assert_true(semver_satisfies(r029, "^0.2.3"))
+    assert_false(semver_satisfies(r030, "^0.2.3"))
+    assert_true(semver_satisfies(r003, "^0.0.3"))
+    assert_false(semver_satisfies(r004, "^0.0.3"))
+
+    // Tilde ~
+    assert_true(semver_satisfies(r123, "~1.2.3"))
+    assert_true(semver_satisfies(r125, "~1.2.3"))
+    assert_false(semver_satisfies(r130, "~1.2.3"))
+    assert_true(semver_satisfies(r130, "~1"))
+    assert_false(semver_satisfies(r200, "~1"))
+
+    // Wildcards * / x
+    assert_true(semver_satisfies(r123, "*"))
+    assert_true(semver_satisfies(r123, "x"))
+    assert_true(semver_satisfies(r123, "1.x"))
+    assert_false(semver_satisfies(r200, "1.x"))
+    assert_true(semver_satisfies(r125, "1.2.*"))
+    assert_false(semver_satisfies(r130, "1.2.*"))
+
+    // AND (space-separated) & OR (||)
+    assert_true(semver_satisfies(r125, ">=1.2.3 <1.3.0"))
+    assert_false(semver_satisfies(r130, ">=1.2.3 <1.3.0"))
+    assert_true(semver_satisfies(r200, "^1.2.3 || >=2.0.0"))
+    assert_false(semver_satisfies(r030, "^1.2.3 || >=2.0.0"))
+    assert_true(semver_satisfies(r125, ">=v1.2.0 <v2.0.0"))
+
+    // 8. Sorting (ascending, non-mutating)
+    list<SemVer> unsorted = [r200, r023, r130, r003, r123]
+    list<SemVer> sorted = semver_sort(unsorted)
+    assert_eq_str(unsorted[0].to_str(), "2.0.0")
+    assert_eq_str(sorted[0].to_str(), "0.0.3")
+    assert_eq_str(sorted[1].to_str(), "0.2.3")
+    assert_eq_str(sorted[2].to_str(), "1.2.3")
+    assert_eq_str(sorted[3].to_str(), "1.3.0")
+    assert_eq_str(sorted[4].to_str(), "2.0.0")
+
+    // 9. semver_max_satisfying
+    list<str> pool_vs = ["bad", "0.9.0", "1.0.0", "1.2.3", "1.9.5", "2.0.0-alpha.1", "2.0.0"]
+    assert_eq_str(semver_max_satisfying(pool_vs, "^1.0.0"), "1.9.5")
+    assert_eq_str(semver_max_satisfying(pool_vs, ">=2.0.0-alpha"), "2.0.0")
+    assert_eq_str(semver_max_satisfying(pool_vs, "^3.0.0"), "")
+
+    // 10. Parallel nursery batch ops (36 items >= 16 triggers 4 workers)
+    list<str> batch_raw = []
+    int k = 0
+    while (k < 36) {
+        if (k == 10 or k == 25) {
+            batch_raw.push("invalid-version")
+        } else {
+            int maj = k / 12
+            int mn = (k % 12) / 3
+            int pt = k % 3
+            batch_raw.push("v" + cast(maj, str) + "." + cast(mn, str) + "." + cast(pt, str))
+        }
+        k += 1
+    }
+
+    list<SemVer> parsed_batch = semver_parse_batch(batch_raw)
+    assert_eq_int(parsed_batch.length(), 34)
+    assert_eq_str(parsed_batch[0].to_str(), "0.0.0")
+    assert_eq_str(parsed_batch[parsed_batch.length() - 1].to_str(), "2.3.2")
+
+    list<str> filtered_batch = semver_filter_batch(batch_raw, "^1.0.0")
+    // k in 12..23 -> 12 items (none invalid)
+    assert_eq_int(filtered_batch.length(), 12)
+    assert_eq_str(filtered_batch[0], "v1.0.0")
+    assert_eq_str(filtered_batch[11], "v1.3.2")
+
+    // Empty batch edge case
+    list<str> empty_in = []
+    assert_eq_int(semver_parse_batch(empty_in).length(), 0)
+    assert_eq_int(semver_filter_batch(empty_in, "*").length(), 0)
+}

@@ -344,6 +344,32 @@ impl Cx<'_> {
                             self.line(&format!("{cur} = load {}, ptr {an}", llty(&lt)));
                             self.arith_op(assign_bin(*op), cur, vr, &lt)
                         };
+                        // Track 5 P1: own<Bp> overwrite-drop — when overwriting an existing
+                        // owned blueprint binding, invoke its drop() if non-null and not self-assign.
+                        if *op == AssignOp::Eq {
+                            if let Type::Own(inner) = &lt {
+                                if let Type::Blueprint(bp) = inner.as_ref() {
+                                    let drop_key = format!("{bp}::drop");
+                                    if let Some(ds) = self.db.funcs.get(&drop_key).cloned() {
+                                        let oldv = self.t();
+                                        let is_null = self.t();
+                                        let is_same = self.t();
+                                        let skip = self.t();
+                                        let l_drop = self.l("owndrop_ov");
+                                        let l_done = self.l("owndrop_ov_done");
+                                        self.line(&format!("{oldv} = load ptr, ptr {an}"));
+                                        self.line(&format!("{is_null} = icmp eq ptr {oldv}, null"));
+                                        self.line(&format!("{is_same} = icmp eq ptr {oldv}, {src}"));
+                                        self.line(&format!("{skip} = or i1 {is_null}, {is_same}"));
+                                        self.line(&format!("br i1 {skip}, label %{l_done}, label %{l_drop}"));
+                                        self.raw(&format!("{l_drop}:"));
+                                        self.line(&format!("call void @{}(ptr {oldv})", ds.llvm));
+                                        self.line(&format!("br label %{l_done}"));
+                                        self.raw(&format!("{l_done}:"));
+                                    }
+                                }
+                            }
+                        }
                         self.line(&format!("store {} {src}, ptr {an}", llty(&lt)));
                         // A11: MOVE-NULLING — when the value came from
                         // an own-typed binding, the copy that just
@@ -447,6 +473,10 @@ impl Cx<'_> {
                                                 let v = self.t();
                                                 self.line(&format!("{v} = load double, ptr {fp}"));
                                                 v
+                                            } else if ft == "ptr" {
+                                                let v = self.t();
+                                                self.line(&format!("{v} = load ptr, ptr {fp}"));
+                                                v
                                             } else {
                                                 let raw = self.t();
                                                 self.line(&format!("{raw} = load {ft}, ptr {fp}"));
@@ -458,12 +488,20 @@ impl Cx<'_> {
                                                 }
                                                 v
                                             };
-                                            self.arith_op(assign_bin(*op), cur, vr, &f.ty)
+                                            if f.ty == Type::Str && assign_bin(*op) == BinOp::Add {
+                                                let cat = self.t();
+                                                self.line(&format!("{cat} = call ptr @sn_str_concat(ptr {cur}, ptr {vr})"));
+                                                cat
+                                            } else {
+                                                self.arith_op(assign_bin(*op), cur, vr, &f.ty)
+                                            }
                                         };
                                         if ft == "i64" {
                                             self.line(&format!("store i64 {src}, ptr {fp}"));
                                         } else if ft == "double" {
                                             self.line(&format!("store double {src}, ptr {fp}"));
+                                        } else if ft == "ptr" {
+                                            self.line(&format!("store ptr {src}, ptr {fp}"));
                                         } else {
                                             let tr = self.t();
                                             self.line(&format!("{tr} = trunc i64 {src} to {ft}"));
@@ -1834,19 +1872,15 @@ entry:
         match &e.kind {
             ExprKind::Int(n) => (format!("{n}"), Type::Int),
             ExprKind::Float(f) => {
-                let lit = if f.is_finite() { format!("{f:?}") } else if *f == f64::INFINITY { "0x7FF0000000000000".to_string() } else { "0xFFF0000000000000".to_string() };
+                let lit = format!("0x{:016X}", f.to_bits());
                 (lit, Type::Float)
             }
             ExprKind::Dec { scaled, scale } => (format!("{scaled}"), Type::Dec(*scale)),
             ExprKind::Bool(b) => (if *b { "1".into() } else { "0".into() }, Type::Bool),
             ExprKind::None => ("null".into(), Type::None),
             ExprKind::Str(s) => {
-                let (sym, slen) = self.intern(s);
-                let t = self.t();
-                self.line(&format!(
-                    "{t} = call ptr @sn_str_new(ptr {sym}, i64 {slen})"
-                ));
-                (t, Type::Str)
+                let _ = self.intern(s);
+                (format!("@{}", str_obj_global(s)), Type::Str)
             }
             ExprKind::Self_ => {
                 let (an, t) = self.locals.get("self").cloned().unwrap();
@@ -1854,7 +1888,11 @@ entry:
                     return (an, t);
                 }
                 let v = self.t();
-                self.line(&format!("{v} = load ptr, ptr {an}"));
+                let load_ty = match &t {
+                    Type::Enum(en) if self.db.is_algebraic_enum(en) => "ptr".to_string(),
+                    _ => llty(&t),
+                };
+                self.line(&format!("{v} = load {load_ty}, ptr {an}"));
                 (v, t)
             }
             ExprKind::Ident(n) => {
@@ -2065,7 +2103,7 @@ entry:
                         _ => Type::Int,
                     }
                 };
-                let kind = list_elem_kind(&et);
+                let kind = list_elem_kind(&et, self.db);
                 let l = self.t();
                 self.line(&format!("{l} = call ptr @sn_list_new(i64 {kind})"));
                 for el in els {
@@ -2405,6 +2443,17 @@ entry:
                         self.line(&format!("{z} = zext i1 {c} to i64"));
                         return (z, Type::Bool);
                     }
+                    if let Type::Record(rn) = &lt {
+                        if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            let eq_res = self.emit_record_eq(rn, &l, &r);
+                            if op == BinOp::Ne {
+                                let x = self.t();
+                                self.line(&format!("{x} = xor i64 {eq_res}, 1"));
+                                return (x, Type::Bool);
+                            }
+                            return (eq_res, Type::Bool);
+                        }
+                    }
                     if matches!(op, BinOp::Eq | BinOp::Ne) {
                         self.line(&format!("{c} = icmp {pred} ptr {l}, {r}"));
                     } else {
@@ -2509,6 +2558,57 @@ entry:
             }
             _ => false,
         }
+    }
+
+    fn emit_record_eq(&mut self, rn: &str, l: &str, r: &str) -> String {
+        let Some(info) = self.db.records.get(rn).cloned() else {
+            let c = self.t();
+            self.line(&format!("{c} = icmp eq ptr {l}, {r}"));
+            let z = self.t();
+            self.line(&format!("{z} = zext i1 {c} to i64"));
+            return z;
+        };
+        let mut acc = "1".to_string();
+        for f in &info.fields {
+            let lp = self.t();
+            self.line(&format!("{lp} = getelementptr i8, ptr {l}, i64 {}", f.offset));
+            let rp = self.t();
+            self.line(&format!("{rp} = getelementptr i8, ptr {r}, i64 {}", f.offset));
+            let feq = if let Type::Record(inner_rn) = &f.ty {
+                self.emit_record_eq(inner_rn, &lp, &rp)
+            } else {
+                let (ft, _signed) = ll_field_ty(&f.ty);
+                let lv = self.t();
+                self.line(&format!("{lv} = load {ft}, ptr {lp}"));
+                let rv = self.t();
+                self.line(&format!("{rv} = load {ft}, ptr {rp}"));
+                if f.ty == Type::Str {
+                    let s = self.t();
+                    self.line(&format!("{s} = call i64 @sn_str_eq(ptr {lv}, ptr {rv})"));
+                    s
+                } else if ft == "double" {
+                    let c = self.t();
+                    self.line(&format!("{c} = fcmp oeq double {lv}, {rv}"));
+                    let z = self.t();
+                    self.line(&format!("{z} = zext i1 {c} to i64"));
+                    z
+                } else {
+                    let c = self.t();
+                    self.line(&format!("{c} = icmp eq {ft} {lv}, {rv}"));
+                    let z = self.t();
+                    self.line(&format!("{z} = zext i1 {c} to i64"));
+                    z
+                }
+            };
+            if acc == "1" {
+                acc = feq;
+            } else {
+                let nxt = self.t();
+                self.line(&format!("{nxt} = and i64 {acc}, {feq}"));
+                acc = nxt;
+            }
+        }
+        acc
     }
 
     pub(super) fn arith_op(&mut self, op: BinOp, l: String, r: String, t: &Type) -> String {

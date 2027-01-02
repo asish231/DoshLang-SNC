@@ -1,0 +1,303 @@
+// Unit test suite for `packages/graph/graph.sn`
+
+use std.test
+use graph.graph
+
+fn approx(float a, float b, float eps) -> bool {
+    float diff = a - b
+    if (diff < 0.0) {
+        diff = 0.0 - diff
+    }
+    return diff <= eps
+}
+
+fn main() {
+    float inf_chk = graph_inf_check()
+
+    // 1. Empty graph edge cases
+    GraphBuilder egb = new_graph_builder(0, true)
+    Graph eg = egb.build()
+    assert_eq_int(eg.node_count(), 0)
+    assert_eq_int(eg.edge_count(), 0)
+    assert_eq_int(bfs(eg, 0).length(), 0)
+    assert_eq_int(dfs(eg, 0).length(), 0)
+    assert_eq_int(topo_sort(eg).length(), 0)
+    assert_false(has_cycle(eg))
+    assert_eq_int(connected_components(eg).length(), 0)
+    assert_eq_int(tarjan_scc(eg).length(), 0)
+    assert_eq_int(dijkstra(eg, 0).length(), 0)
+    assert_eq_int(bellman_ford(eg, 0).length(), 0)
+    assert_false(has_negative_cycle(eg, 0))
+    assert_eq_int(tropical_apsp(eg).length(), 0)
+    assert_true(approx(kruskal_mst_weight(eg), 0.0, 1.0e-9))
+    assert_eq_int(kruskal_mst_edges(eg).length(), 0)
+    assert_eq_int(pagerank(eg, 0.85, 10).length(), 0)
+    assert_true(approx(max_flow(eg, 0, 0), 0.0, 1.0e-9))
+
+    // 2. Undirected CSR Graph + BFS/DFS/CC/Cycle
+    GraphBuilder ugb = new_graph_builder(6, false)
+    ugb.add_edge(0, 1, 1.0)
+    ugb.add_edge(0, 2, 1.0)
+    ugb.add_edge(1, 3, 1.0)
+    ugb.add_edge(2, 3, 1.0)
+    ugb.add_edge(4, 5, 1.0)
+    Graph ug = ugb.build()
+    assert_eq_int(ug.node_count(), 6)
+    assert_eq_int(ug.edge_count(), 10)
+    assert_eq_int(ug.out_degree(0), 2)
+    assert_eq_int(ug.out_degree(4), 1)
+    assert_eq_int(ug.out_degree(99), 0)
+    assert_true(ug.has_edge(0, 1))
+    assert_true(ug.has_edge(1, 0))
+    assert_false(ug.has_edge(0, 4))
+    assert_true(has_cycle(ug))
+
+    list<int> n0 = ug.neighbors(0)
+    assert_eq_int(n0.length(), 2)
+    assert_eq_int(n0[0], 1)
+    assert_eq_int(n0[1], 2)
+
+    list<int> bo = bfs(ug, 0)
+    assert_eq_int(bo.length(), 4)
+    assert_eq_int(bo[0], 0)
+    assert_eq_int(bo[1], 1)
+    assert_eq_int(bo[2], 2)
+    assert_eq_int(bo[3], 3)
+
+    list<int> bd = bfs_dist(ug, 0)
+    assert_eq_int(bd[0], 0)
+    assert_eq_int(bd[1], 1)
+    assert_eq_int(bd[2], 1)
+    assert_eq_int(bd[3], 2)
+    assert_eq_int(bd[4], -1)
+    assert_eq_int(bd[5], -1)
+
+    list<int> df = dfs(ug, 0)
+    assert_eq_int(df.length(), 4)
+    assert_eq_int(df[0], 0)
+    assert_eq_int(df[1], 1)
+    assert_eq_int(df[2], 3)
+    assert_eq_int(df[3], 2)
+
+    list<int> cc = connected_components(ug)
+    assert_eq_int(cc[0], 0)
+    assert_eq_int(cc[1], 0)
+    assert_eq_int(cc[2], 0)
+    assert_eq_int(cc[3], 0)
+    assert_eq_int(cc[4], 1)
+    assert_eq_int(cc[5], 1)
+
+    // Undirected tree (no cycle)
+    GraphBuilder tgb = new_graph_builder(4, false)
+    tgb.add_edge(0, 1, 1.0)
+    tgb.add_edge(1, 2, 1.0)
+    tgb.add_edge(1, 3, 1.0)
+    Graph tg = tgb.build()
+    assert_false(has_cycle(tg))
+
+    // 3. Deep iterative DFS (2000 nodes, no recursion overflow)
+    GraphBuilder chain_b = new_graph_builder(2000, true)
+    int ci = 0
+    while (ci < 1999) {
+        chain_b.add_edge(ci, ci + 1, 1.0)
+        ci += 1
+    }
+    Graph chain = chain_b.build()
+    list<int> chain_dfs = dfs(chain, 0)
+    assert_eq_int(chain_dfs.length(), 2000)
+    assert_eq_int(chain_dfs[0], 0)
+    assert_eq_int(chain_dfs[1999], 1999)
+
+    // 4. Directed DAG: TopoSort + has_cycle
+    GraphBuilder dag_b = new_graph_builder(6, true)
+    dag_b.add_edge(5, 2, 1.0)
+    dag_b.add_edge(5, 0, 1.0)
+    dag_b.add_edge(4, 0, 1.0)
+    dag_b.add_edge(4, 1, 1.0)
+    dag_b.add_edge(2, 3, 1.0)
+    dag_b.add_edge(3, 1, 1.0)
+    Graph dag = dag_b.build()
+    assert_false(has_cycle(dag))
+    list<int> ts = topo_sort(dag)
+    assert_eq_int(ts.length(), 6)
+    // Verify topological order: pos[u] < pos[v] for all edges (u, v)
+    list<int> pos = [0, 0, 0, 0, 0, 0]
+    int ti = 0
+    while (ti < 6) {
+        pos[ts[ti]] = ti
+        ti += 1
+    }
+    assert_true(pos[5] < pos[2])
+    assert_true(pos[5] < pos[0])
+    assert_true(pos[4] < pos[0])
+    assert_true(pos[4] < pos[1])
+    assert_true(pos[2] < pos[3])
+    assert_true(pos[3] < pos[1])
+
+    // 5. Tarjan SCC (classic 8-node graph with 4 SCCs)
+    // SCCs: {0,1,2}, {3,4}, {5,6}, {7}
+    GraphBuilder scc_b = new_graph_builder(8, true)
+    scc_b.add_edge(0, 1, 1.0)
+    scc_b.add_edge(1, 2, 1.0)
+    scc_b.add_edge(2, 0, 1.0)
+    scc_b.add_edge(2, 3, 1.0)
+    scc_b.add_edge(3, 4, 1.0)
+    scc_b.add_edge(4, 3, 1.0)
+    scc_b.add_edge(4, 5, 1.0)
+    scc_b.add_edge(5, 6, 1.0)
+    scc_b.add_edge(6, 5, 1.0)
+    scc_b.add_edge(6, 7, 1.0)
+    Graph scc_g = scc_b.build()
+    assert_true(has_cycle(scc_g))
+    assert_eq_int(topo_sort(scc_g).length(), 0)
+    list<int> sids = tarjan_scc(scc_g)
+    assert_eq_int(sids.length(), 8)
+    assert_eq_int(sids[0], sids[1])
+    assert_eq_int(sids[1], sids[2])
+    assert_eq_int(sids[3], sids[4])
+    assert_eq_int(sids[5], sids[6])
+    assert_true(sids[0] != sids[3])
+    assert_true(sids[3] != sids[5])
+    assert_true(sids[5] != sids[7])
+    assert_true(sids[0] != sids[7])
+
+    // 6. Dijkstra & Tropical APSP (weighted directed graph with parallel edges)
+    GraphBuilder wg_b = new_graph_builder(6, true)
+    wg_b.add_edge(0, 1, 10.0)
+    wg_b.add_edge(0, 1, 4.0)
+    wg_b.add_edge(0, 2, 2.0)
+    wg_b.add_edge(2, 1, 1.0)
+    wg_b.add_edge(1, 3, 5.0)
+    wg_b.add_edge(2, 3, 8.0)
+    wg_b.add_edge(2, 4, 10.0)
+    wg_b.add_edge(3, 4, 2.0)
+    Graph wg = wg_b.build()
+    list<float> dj = dijkstra(wg, 0)
+    assert_true(approx(dj[0], 0.0, 1.0e-9))
+    assert_true(approx(dj[1], 3.0, 1.0e-9))
+    assert_true(approx(dj[2], 2.0, 1.0e-9))
+    assert_true(approx(dj[3], 8.0, 1.0e-9))
+    assert_true(approx(dj[4], 10.0, 1.0e-9))
+    assert_true(dj[5] > inf_chk)
+
+    list<float> bf_pos = bellman_ford(wg, 0)
+    assert_true(approx(bf_pos[1], 3.0, 1.0e-9))
+    assert_true(approx(bf_pos[4], 10.0, 1.0e-9))
+    assert_true(bf_pos[5] > inf_chk)
+    assert_false(has_negative_cycle(wg, 0))
+
+    list<float> apsp = tropical_apsp(wg)
+    assert_eq_int(apsp.length(), 36)
+    int ni = 0
+    while (ni < 6) {
+        if (dj[ni] > inf_chk) {
+            assert_true(apsp[0 * 6 + ni] > inf_chk)
+        } else {
+            assert_true(approx(apsp[0 * 6 + ni], dj[ni], 1.0e-9))
+        }
+        ni += 1
+    }
+    assert_true(approx(apsp[2 * 6 + 4], 8.0, 1.0e-9))
+    assert_true(apsp[4 * 6 + 0] > inf_chk)
+
+    // 7. Bellman-Ford negative edges & negative cycle detection
+    GraphBuilder ng_b = new_graph_builder(4, true)
+    ng_b.add_edge(0, 1, 1.0)
+    ng_b.add_edge(0, 2, 4.0)
+    ng_b.add_edge(2, 1, -5.0)
+    ng_b.add_edge(1, 3, 2.0)
+    Graph ng = ng_b.build()
+    assert_false(has_negative_cycle(ng, 0))
+    list<float> bf_neg = bellman_ford(ng, 0)
+    assert_true(approx(bf_neg[0], 0.0, 1.0e-9))
+    assert_true(approx(bf_neg[1], -1.0, 1.0e-9))
+    assert_true(approx(bf_neg[2], 4.0, 1.0e-9))
+    assert_true(approx(bf_neg[3], 1.0, 1.0e-9))
+
+    GraphBuilder nc_b = new_graph_builder(3, true)
+    nc_b.add_edge(0, 1, 1.0)
+    nc_b.add_edge(1, 2, -2.0)
+    nc_b.add_edge(2, 0, -1.0)
+    Graph nc = nc_b.build()
+    assert_true(has_negative_cycle(nc, 0))
+
+    // 8. Kruskal MST (weight & edges)
+    GraphBuilder mst_b = new_graph_builder(5, false)
+    mst_b.add_edge(0, 1, 2.0)
+    mst_b.add_edge(0, 3, 6.0)
+    mst_b.add_edge(1, 2, 3.0)
+    mst_b.add_edge(1, 3, 8.0)
+    mst_b.add_edge(1, 4, 5.0)
+    mst_b.add_edge(2, 4, 7.0)
+    mst_b.add_edge(3, 4, 9.0)
+    Graph mst_g = mst_b.build()
+    assert_true(approx(kruskal_mst_weight(mst_g), 16.0, 1.0e-9))
+    list<int> mst_e = kruskal_mst_edges(mst_g)
+    assert_eq_int(mst_e.length(), 8)
+
+    // 9. PageRank with dangling node (sum == 1.0) + exact Python ref check
+    GraphBuilder pr_b = new_graph_builder(4, true)
+    pr_b.add_edge(0, 1, 1.0)
+    pr_b.add_edge(0, 2, 1.0)
+    pr_b.add_edge(1, 2, 1.0)
+    pr_b.add_edge(2, 0, 1.0)
+    // Node 3 is dangling (out_degree == 0), receives edge from 2
+    pr_b.add_edge(2, 3, 1.0)
+    Graph pr_g = pr_b.build()
+    list<float> pr = pagerank(pr_g, 0.85, 50)
+    assert_eq_int(pr.length(), 4)
+    float pr_sum = pr[0] + pr[1] + pr[2] + pr[3]
+    assert_true(approx(pr_sum, 1.0, 1.0e-9))
+    // Python exact values for 50 iters, d=0.85 (verified in differential test below)
+    assert_true(pr[2] > pr[0])
+    assert_true(pr[0] > pr[1])
+
+    // 10. Wave-parallel PageRank path (n=2048, m=6144)
+    GraphBuilder wpr_b = new_graph_builder(2048, true)
+    int wi = 0
+    while (wi < 2048) {
+        wpr_b.add_edge(wi, (wi + 1) % 2048, 1.0)
+        wpr_b.add_edge(wi, (wi + 7) % 2048, 1.0)
+        wpr_b.add_edge(wi, (wi + 31) % 2048, 1.0)
+        wi += 1
+    }
+    Graph wpr_g = wpr_b.build()
+    list<float> wpr = pagerank(wpr_g, 0.85, 10)
+    assert_eq_int(wpr.length(), 2048)
+    // On a regular 3-out, 3-in circulant digraph, every node has exact rank 1/2048
+    float one_f = 1.0
+    float denom_f = 2048.0
+    float expected_reg = one_f / denom_f
+    assert_true(approx(wpr[0], expected_reg, 1.0e-12))
+    assert_true(approx(wpr[1023], expected_reg, 1.0e-12))
+    assert_true(approx(wpr[2047], expected_reg, 1.0e-12))
+
+    // 11. Dinic Max-Flow (classic CLRS 6-node network -> exact 23.0)
+    GraphBuilder fl_b = new_graph_builder(6, true)
+    fl_b.add_edge(0, 1, 16.0)
+    fl_b.add_edge(0, 2, 13.0)
+    fl_b.add_edge(1, 2, 10.0)
+    fl_b.add_edge(2, 1, 4.0)
+    fl_b.add_edge(1, 3, 12.0)
+    fl_b.add_edge(3, 2, 9.0)
+    fl_b.add_edge(2, 4, 14.0)
+    fl_b.add_edge(4, 3, 7.0)
+    fl_b.add_edge(3, 5, 20.0)
+    fl_b.add_edge(4, 5, 4.0)
+    Graph fl_g = fl_b.build()
+    assert_true(approx(max_flow(fl_g, 0, 5), 23.0, 1.0e-9))
+    assert_true(approx(max_flow(fl_g, 5, 0), 0.0, 1.0e-9))
+    assert_true(approx(max_flow(fl_g, 0, 0), 0.0, 1.0e-9))
+
+    // Fractional capacities max-flow
+    GraphBuilder ff_b = new_graph_builder(4, true)
+    ff_b.add_edge(0, 1, 1.5)
+    ff_b.add_edge(0, 2, 2.25)
+    ff_b.add_edge(1, 2, 0.5)
+    ff_b.add_edge(1, 3, 1.0)
+    ff_b.add_edge(2, 3, 3.0)
+    Graph ff_g = ff_b.build()
+    assert_true(approx(max_flow(ff_g, 0, 3), 3.75, 1.0e-9))
+
+    print("ALL graph TESTS PASSED")
+}

@@ -79,7 +79,131 @@ pub struct FnItem {
     pub body: Vec<Stmt>,
     pub export_name: Option<String>,
     pub symbol_name: Option<String>,
+    /// TOLL static cost & allocation budget (`@budget(...)` / `@noalloc`).
+    pub budget: Option<TollBudget>,
+    /// WARRANT static origin, taint, secrecy, sink & grant policy (`E0901-E0904`).
+    pub warrant: Option<WarrantSpec>,
+    /// FFI Belt ABI pin on `extern` declarations (`@belt(...)`, `E1102-E1103`).
+    pub belt: Option<FfiBeltSpec>,
+    /// Explicit FFI gate allowlist on caller functions (`@ffi_gate(...)`, `E1101`).
+    pub ffi_gates: Option<Vec<String>>,
+    /// Proof ledger gate & counterexample policy (`@proof_gate(...)`, `E1202-E1205`).
+    pub proof_gate: Option<ProofGateSpec>,
+    /// Explicit `@assume("reason")` counted proof holes (`E1204`).
+    pub assumes: Vec<String>,
+    /// Data Ledger v2 migration specification (`@migrate(from = ..., to = ...)`, `E1602`/`E1613`).
+    pub migration: Option<MigrationSpec>,
+    /// Data Ledger v2 boundary fingerprint pins (`@schema_boundary(...)`, `E1615`).
+    pub schema_boundaries: Vec<SchemaBoundarySpec>,
+    /// Chronicle / History & Purity discipline (`@pure`, `@unpure`, `@grade`, `@sealed`, `@ghost`, `@tick_*`, `@observe*`, `E1501-E1506`).
+    pub chronicle: Option<ChronicleSpec>,
+    /// Wells & Traps lock boundary (`@well(...)`, `E9001-E9002`).
+    pub well: Option<WellSpec>,
+    /// Attempt / Patch target (`@patch(...)`, `E1301`).
+    pub patch: Option<PatchSpec>,
+    /// Named overlay layer (`@overlay(...)`, `E1302`).
+    pub overlay: Option<OverlaySpec>,
+    /// Speculative fork attempt with kill-3 demotion (`@attempt(...)` / `@fork(...)`, `E1303`).
+    pub attempt: Option<AttemptSpec>,
+    pub gap: Option<GapSpec>,
+    /// Property-based test annotation (`@prop` / `@prop(cases=N)`).
+    pub prop_cases: Option<usize>,
     pub span: Span,
+}
+
+/// Chronicle & Purity lattice grade (Pure ⊑ DeltaG ⊑ DeltaL ⊑ Unpure ⊑ Opaque).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PurityGrade {
+    Pure = 0,
+    DeltaG = 1,
+    DeltaL = 2,
+    Unpure = 3,
+    Opaque = 4,
+}
+
+/// Chronicle / History & Purity discipline attached to a `fn` or `extern fn`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChronicleSpec {
+    pub grade: Option<PurityGrade>,
+    pub sealed: bool,
+    pub is_ghost_fn: bool,
+    pub ghost_params: Vec<String>,
+    pub tick_frozen: bool,
+    pub tick_advance: bool,
+    pub max_ticks: Option<u64>,
+    pub observe_cost: Option<u64>,
+    pub max_observe_cost: Option<u64>,
+}
+
+/// Well boundary specification attached to a `fn` via `@well(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WellSpec {
+    pub id: String,
+    pub pin: Option<String>,
+}
+
+/// Patch specification attached to a `fn` via `@patch(target = "...")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchSpec {
+    pub target: String,
+}
+
+/// Overlay specification attached to a `fn` via `@overlay(name = "...", base = "...", priority = P)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlaySpec {
+    pub name: String,
+    pub base: String,
+    pub priority: i64,
+}
+
+/// Speculative fork attempt attached to a `fn` via `@attempt(fork = "...", failures = K)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptSpec {
+    pub fork_id: String,
+    pub failures: u32,
+}
+
+/// SN-RP intake seam/gap card attached via `@gap(id = "S..."|"H...", reason = "...", blocking = true|false)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GapSpec {
+    pub id: String,
+    pub reason: String,
+    pub blocking: bool,
+}
+
+/// Proof gate specification attached to a function via `@proof_gate(...)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProofGateSpec {
+    pub max_holes: Option<u32>,
+    pub fail_on_counterexample: bool,
+    pub pinned_backstops: Vec<String>,
+}
+
+/// FFI Belt specification attached to an `extern` function via `@belt(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfiBeltSpec {
+    pub version: u32,
+    pub abi_pin: Option<String>,
+}
+
+/// Static cost and allocation budget attached to a function via `@budget(...)`
+/// or `@noalloc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TollBudget {
+    pub max_ops: Option<u64>,
+    pub max_allocs: Option<u64>,
+}
+
+/// WARRANT security annotations attached to a function (`@origin`, `@taint`,
+/// `@secret`, `@sink`, `@sanitize`, `@declassify`, `@grant`, `@sandbox`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WarrantSpec {
+    pub return_origin: Option<String>,
+    pub param_origins: std::collections::BTreeMap<String, String>,
+    pub sink_kind: Option<String>,
+    pub is_sanitize: bool,
+    pub is_declassify: bool,
+    pub grants: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,13 +219,40 @@ pub struct RecordItem {
     pub name: String,
     pub fields: Vec<Field>,
     pub packed: bool,
+    /// Data Ledger v2 schema epoch specification (`@epoch(...)`, `E1601`/`E1613`).
+    pub epoch: Option<SchemaEpochSpec>,
+    pub derives: Vec<String>,
     pub span: Span,
+}
+
+/// Schema epoch specification attached to a `record` via `@epoch(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaEpochSpec {
+    pub family: Option<String>,
+    pub version: u32,
+    pub pin: Option<String>,
+}
+
+/// Total migration specification attached to a `fn` via `@migrate(from = ..., to = ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationSpec {
+    pub from_record: String,
+    pub to_record: String,
+}
+
+/// Schema boundary pin attached to a `fn` via `@schema_boundary(...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaBoundarySpec {
+    pub record_name: String,
+    pub expected_sha256: String,
+    pub expected_fields: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct EnumItem {
     pub name: String,
     pub variants: Vec<EnumVariant>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 
@@ -180,6 +331,7 @@ pub struct BlueprintItem {
     pub contracts: Vec<String>,
     pub fields: Vec<Field>,
     pub methods: Vec<FnItem>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 

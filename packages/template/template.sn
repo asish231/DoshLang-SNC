@@ -1,0 +1,465 @@
+// template — Fast Mustache/Handlebars-style template engine for SNlang.
+//
+// Features:
+//   - {{ var }} HTML-escaped variable interpolation via std.encoding.html_escape
+//   - {{{ var }}} raw unescaped variable interpolation
+//   - {{! comment }} stripped comments
+//   - {{#if key}}...{{else}}...{{/if}} (supports nested blocks)
+//   - {{#unless key}}...{{/unless}} (supports optional {{else}} and nesting)
+//   - {{#each list_key}}...{{this}}...{{@index}}...{{/each}} (supports nesting)
+//   - Single-pass byte-aware scanner using bytearray_* and sb_* buffers
+//   - Concurrent batch rendering via SNlang nursery work-stealing pool
+
+use std.encoding
+
+// ASCII byte constants
+fn _b_lbrace() -> int { return 123 }  // '{'
+fn _b_rbrace() -> int { return 125 }  // '}'
+fn _b_space() -> int { return 32 }    // ' '
+fn _b_tab() -> int { return 9 }       // '\t'
+fn _b_cr() -> int { return 13 }       // '\r'
+fn _b_lf() -> int { return 10 }       // '\n'
+
+fn _is_ws_byte(int b) -> bool {
+    return b == 32 or b == 9 or b == 13 or b == 10
+}
+
+fn _is_ws_ch(str ch) -> bool {
+    return ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+}
+
+fn _trim_str(str s) -> str {
+    int n = s.length()
+    int lo = 0
+    while (lo < n and _is_ws_ch(s.slice(lo, lo + 1))) {
+        lo += 1
+    }
+    int hi = n
+    while (hi > lo and _is_ws_ch(s.slice(hi - 1, hi))) {
+        hi -= 1
+    }
+    return s.slice(lo, hi)
+}
+
+fn _slice_bytes_trimmed(ptr ba, int lo, int hi) -> str {
+    int s = lo
+    int e = hi
+    while (s < e and _is_ws_byte(bytearray_get(ba, s))) {
+        s += 1
+    }
+    while (e > s and _is_ws_byte(bytearray_get(ba, e - 1))) {
+        e -= 1
+    }
+    if (s >= e) {
+        return ""
+    }
+    ptr out = sb_new(e - s)
+    int i = s
+    while (i < e) {
+        sb_append_byte(out, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(out)
+}
+
+fn _find_tag_close(ptr ba, int start, int limit, int brace_count) -> int {
+    int i = start
+    while (i + brace_count - 1 < limit) {
+        if (bytearray_get(ba, i) == 125) {
+            bool ok = true
+            int k = 1
+            while (k < brace_count) {
+                if (bytearray_get(ba, i + k) != 125) {
+                    ok = false
+                    stop
+                }
+                k += 1
+            }
+            if (ok) {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn _split_keyword(str tag) -> str {
+    int n = tag.length()
+    int i = 0
+    while (i < n) {
+        str ch = tag.slice(i, i + 1)
+        if (ch == " " or ch == "\t" or ch == "\r" or ch == "\n") {
+            return tag.slice(0, i)
+        }
+        i += 1
+    }
+    return tag
+}
+
+blueprint TemplateContext {
+    map<str, str> vars
+    map<str, bool> flags
+    map<str, list<str>> lists
+
+    static fn create() -> TemplateContext {
+        map<str, str> v = {}
+        map<str, bool> f = {}
+        map<str, list<str>> ls = {}
+        new TemplateContext ctx(vars: v, flags: f, lists: ls)
+        return ctx
+    }
+
+    fn set(str k, str v) {
+        self.vars[k] = v
+    }
+
+    fn set_bool(str k, bool v) {
+        self.flags[k] = v
+    }
+
+    fn set_list(str k, list<str> items) {
+        self.lists[k] = items
+    }
+
+    fn get(str k, str fallback) -> str {
+        if (k in self.vars) {
+            return self.vars[k]
+        }
+        return fallback
+    }
+
+    fn is_truthy(str k) -> bool {
+        if (k in self.flags) {
+            return self.flags[k]
+        }
+        if (k in self.lists) {
+            return self.lists[k].length() > 0
+        }
+        if (k in self.vars) {
+            return self.vars[k].length() > 0
+        }
+        return false
+    }
+}
+
+fn new_context() -> TemplateContext {
+    return TemplateContext.create()
+}
+
+blueprint _BlockBounds {
+    int else_tag_start
+    int else_body_start
+    int close_tag_start
+    int close_end
+}
+
+fn _find_block_bounds(ptr ba, int body_start, int limit, str kind) -> (_BlockBounds, error) {
+    new _BlockBounds res(else_tag_start: -1, else_body_start: -1, close_tag_start: -1, close_end: -1)
+    list<str> stack = []
+    int i = body_start
+    while (i < limit) {
+        int b = bytearray_get(ba, i)
+        if (b == 123 and i + 1 < limit and bytearray_get(ba, i + 1) == 123) {
+            // Triple mustache {{{ ... }}}
+            if (i + 2 < limit and bytearray_get(ba, i + 2) == 123) {
+                int close_pos = _find_tag_close(ba, i + 3, limit, 3)
+                if (close_pos < 0) {
+                    return (res, error("template: unclosed triple-brace tag '\{\{\{'"))
+                }
+                i = close_pos + 3
+                skip
+            }
+            // Double mustache {{ ... }}
+            int close_pos = _find_tag_close(ba, i + 2, limit, 2)
+            if (close_pos < 0) {
+                return (res, error("template: unclosed tag '\{\{'"))
+            }
+            str inner = _slice_bytes_trimmed(ba, i + 2, close_pos)
+            int next_i = close_pos + 2
+            if (inner.length() > 0) {
+                str first = inner.slice(0, 1)
+                if (first == "!") {
+                    i = next_i
+                    skip
+                }
+                if (first == "#") {
+                    str kw = _split_keyword(inner.slice(1, inner.length()))
+                    if (kw == "if" or kw == "unless" or kw == "each") {
+                        stack.push(kw)
+                    }
+                    i = next_i
+                    skip
+                }
+                if (inner == "else") {
+                    if (stack.length() == 0) {
+                        if (kind == "each") {
+                            return (res, error("template: unexpected '\{\{else\}\}' inside #each block"))
+                        }
+                        if (res.else_tag_start >= 0) {
+                            return (res, error("template: duplicate '\{\{else\}\}' in #{kind} block"))
+                        }
+                        res.else_tag_start = i
+                        res.else_body_start = next_i
+                    }
+                    i = next_i
+                    skip
+                }
+                if (first == "/") {
+                    str close_kw = _trim_str(inner.slice(1, inner.length()))
+                    if (stack.length() == 0) {
+                        if (close_kw != kind) {
+                            return (res, error("template: mismatched block close '\{\{/{close_kw}\}\}', expected '\{\{/{kind}\}\}'"))
+                        }
+                        res.close_tag_start = i
+                        res.close_end = next_i
+                        return (res, none)
+                    }
+                    str top = stack[stack.length() - 1]
+                    if (close_kw != top) {
+                        return (res, error("template: mismatched nested block close '\{\{/{close_kw}\}\}', expected '\{\{/{top}\}\}'"))
+                    }
+                    stack.pop()
+                    i = next_i
+                    skip
+                }
+            }
+            i = next_i
+            skip
+        }
+        i += 1
+    }
+    return (res, error("template: unclosed block '\{\{#{kind}\}\}'"))
+}
+
+fn _resolve_var(str key, TemplateContext ctx, str item_val, int item_idx, bool in_each) -> str {
+    if (in_each) {
+        if (key == "this") {
+            return item_val
+        }
+        if (key == "@index") {
+            return cast(item_idx, str)
+        }
+    }
+    return ctx.get(key, "")
+}
+
+fn _render_range(ptr ba, int start, int end, TemplateContext ctx, str item_val, int item_idx, bool in_each, ptr sb) -> error {
+    int i = start
+    while (i < end) {
+        int b = bytearray_get(ba, i)
+        if (b == 123 and i + 1 < end and bytearray_get(ba, i + 1) == 123) {
+            // Raw unescaped triple mustache {{{ var }}}
+            if (i + 2 < end and bytearray_get(ba, i + 2) == 123) {
+                int close_pos = _find_tag_close(ba, i + 3, end, 3)
+                if (close_pos < 0) {
+                    return error("template: unclosed triple-brace tag '\{\{\{'")
+                }
+                str raw_key = _slice_bytes_trimmed(ba, i + 3, close_pos)
+                if (raw_key.length() == 0) {
+                    return error("template: empty triple-brace tag '\{\{\{\}\}\}'")
+                }
+                sb_append(sb, _resolve_var(raw_key, ctx, item_val, item_idx, in_each))
+                i = close_pos + 3
+                skip
+            }
+            // Double mustache {{ ... }}
+            int close_pos = _find_tag_close(ba, i + 2, end, 2)
+            if (close_pos < 0) {
+                return error("template: unclosed tag '\{\{'")
+            }
+            str tag = _slice_bytes_trimmed(ba, i + 2, close_pos)
+            int next_i = close_pos + 2
+            if (tag.length() == 0) {
+                return error("template: empty tag '\{\{\}\}'")
+            }
+            str first = tag.slice(0, 1)
+            // Comment {{! ... }}
+            if (first == "!") {
+                i = next_i
+                skip
+            }
+            // Stray closing tag or else
+            if (first == "/") {
+                return error("template: unexpected closing tag '\{\{{tag}\}\}'")
+            }
+            if (tag == "else") {
+                return error("template: unexpected '\{\{else\}\}' without matching block")
+            }
+            // Block opening tag {{#if ...}}, {{#unless ...}}, {{#each ...}}
+            if (first == "#") {
+                str rest = _trim_str(tag.slice(1, tag.length()))
+                str kind = _split_keyword(rest)
+                str arg = _trim_str(rest.slice(kind.length(), rest.length()))
+                if (kind == "if" or kind == "unless") {
+                    if (arg.length() == 0) {
+                        return error("template: missing key in '\{\{#{kind}\}\}'")
+                    }
+                    new _BlockBounds bb(else_tag_start: -1, else_body_start: -1, close_tag_start: -1, close_end: -1)
+                    error berr = none
+                    bb, berr = _find_block_bounds(ba, next_i, end, kind)
+                    if (berr != none) {
+                        return berr
+                    }
+                    bool cond = ctx.is_truthy(arg)
+                    if (kind == "unless") {
+                        cond = not cond
+                    }
+                    if (cond) {
+                        int branch_end = bb.close_tag_start
+                        if (bb.else_tag_start >= 0) {
+                            branch_end = bb.else_tag_start
+                        }
+                        error rerr = _render_range(ba, next_i, branch_end, ctx, item_val, item_idx, in_each, sb)
+                        if (rerr != none) {
+                            return rerr
+                        }
+                    } else if (bb.else_tag_start >= 0) {
+                        error rerr = _render_range(ba, bb.else_body_start, bb.close_tag_start, ctx, item_val, item_idx, in_each, sb)
+                        if (rerr != none) {
+                            return rerr
+                        }
+                    }
+                    i = bb.close_end
+                    skip
+                }
+                if (kind == "each") {
+                    if (arg.length() == 0) {
+                        return error("template: missing list key in '\{\{#each\}\}'")
+                    }
+                    new _BlockBounds ebb(else_tag_start: -1, else_body_start: -1, close_tag_start: -1, close_end: -1)
+                    error eberr = none
+                    ebb, eberr = _find_block_bounds(ba, next_i, end, "each")
+                    if (eberr != none) {
+                        return eberr
+                    }
+                    if (arg in ctx.lists) {
+                        list<str> items = ctx.lists[arg]
+                        int idx = 0
+                        int count = items.length()
+                        while (idx < count) {
+                            error rerr = _render_range(ba, next_i, ebb.close_tag_start, ctx, items[idx], idx, true, sb)
+                            if (rerr != none) {
+                                return rerr
+                            }
+                            idx += 1
+                        }
+                    }
+                    i = ebb.close_end
+                    skip
+                }
+                return error("template: unknown block directive '#{kind}'")
+            }
+            // Escaped variable interpolation {{ var }}
+            str val = _resolve_var(tag, ctx, item_val, item_idx, in_each)
+            sb_append(sb, html_escape(val))
+            i = next_i
+            skip
+        }
+        sb_append_byte(sb, b)
+        i += 1
+    }
+    return none
+}
+
+fn render_template(str tmpl, TemplateContext ctx) -> (str, error) {
+    int n = tmpl.length()
+    if (n == 0) {
+        return ("", none)
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, tmpl)
+    ptr sb = sb_new(n + 32)
+    error err = _render_range(ba, 0, bytearray_len(ba), ctx, "", 0, false, sb)
+    if (err != none) {
+        return ("", err)
+    }
+    return (sb_to_str(sb), none)
+}
+
+fn render_simple(str tmpl, map<str, str> vars) -> (str, error) {
+    TemplateContext ctx = new_context()
+    ctx.vars = vars
+    return render_template(tmpl, ctx)
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch Rendering (`nursery` work-stealing pool)
+// =========================================================================
+
+// Renders a template against many contexts concurrently, preserving exact order.
+fn render_template_batch(str tmpl, list<TemplateContext> contexts) -> list<str> {
+    int n = contexts.length()
+    if (n == 0) {
+        return []
+    }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            str out_item = ""
+            error rerr = none
+            out_item, rerr = render_template(tmpl, contexts[i])
+            if (rerr != none) {
+                seq.push("")
+            } else {
+                seq.push(out_item)
+            }
+            i += 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) {
+        workers = n
+    }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi += 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    str rendered = ""
+                    error rerr = none
+                    rendered, rerr = render_template(tmpl, contexts[i])
+                    if (rerr != none) {
+                        local.push("")
+                    } else {
+                        local.push(rendered)
+                    }
+                    i += 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w += 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j += 1
+        }
+        b += 1
+    }
+    return out
+}

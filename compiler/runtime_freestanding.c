@@ -322,18 +322,24 @@ typedef struct Clos {
     int64_t kind;
     void *fn;
     void *env;
+    int64_t env_slots;
 } Clos;
 
 #define KIND_CLOS 9
 
-void *sn_clos_new(void *fn, void *env) {
+void *sn_clos_new_env(void *fn, void *env, int64_t env_slots) {
     Clos *c = (Clos *)calloc(1, sizeof(Clos));
     if (!c) return NULL;
     c->rc = 1;
     c->kind = KIND_CLOS;
     c->fn = fn;
     c->env = env;
+    c->env_slots = env_slots;
     return c;
+}
+
+void *sn_clos_new(void *fn, void *env) {
+    return sn_clos_new_env(fn, env, 0);
 }
 
 void *sn_clos_fn(void *p) { return p ? ((Clos *)p)->fn : NULL; }

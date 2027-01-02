@@ -1,0 +1,61 @@
+// Leveled structured logger.
+// Levels: 0 = DEBUG, 1 = INFO, 2 = WARN, 3 = ERROR, 4 = OFF.
+
+@pure
+fn level_debug() -> int { return 0 }
+@pure
+fn level_info() -> int { return 1 }
+@pure
+fn level_warn() -> int { return 2 }
+@pure
+fn level_error() -> int { return 3 }
+@pure
+fn level_off() -> int { return 4 }
+
+@pure
+fn level_name(int lvl) -> str {
+    if (lvl <= 0) { return "DEBUG" }
+    if (lvl == 1) { return "INFO" }
+    if (lvl == 2) { return "WARN" }
+    if (lvl == 3) { return "ERROR" }
+    return "OFF"
+}
+
+blueprint Logger {
+    str name = "app"
+    int min_level = 1
+
+    fn create(str tag, int lvl) {
+        self.name = tag
+        self.min_level = lvl
+    }
+
+    fn set_level(int lvl) {
+        self.min_level = lvl
+    }
+
+    fn should_log(int lvl) -> bool {
+        return lvl >= self.min_level and self.min_level < 4
+    }
+
+    fn format_entry(int lvl, str msg) -> str {
+        str tag = level_name(lvl)
+        return "[{tag}] {self.name}: {msg}"
+    }
+
+    fn log(int lvl, str msg) {
+        if (self.should_log(lvl)) {
+            print(self.format_entry(lvl, msg))
+        }
+    }
+
+    fn debug(str msg) { self.log(0, msg) }
+    fn info(str msg) { self.log(1, msg) }
+    fn warn(str msg) { self.log(2, msg) }
+    fn error(str msg) { self.log(3, msg) }
+}
+
+fn logger(str name, int min_level) -> Logger {
+    new Logger l(name, min_level)
+    return l
+}

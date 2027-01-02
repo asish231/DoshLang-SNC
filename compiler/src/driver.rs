@@ -181,7 +181,7 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
     let mut programs = Vec::new();
     let mut loaded = std::collections::HashSet::new();
     let mut ignored_stamps = Vec::new();
-    load_recursive(
+    if let Err(err) = load_recursive(
         input,
         &mut files,
         &mut programs,
@@ -189,7 +189,18 @@ pub fn check_only(input: &Path, freestanding: bool) -> Result<crate::ecodes::Che
         input.parent().unwrap_or(Path::new(".")),
         Vec::new(),
         &mut ignored_stamps,
-    )?;
+    ) {
+        let mut diag = Diagnostics::default();
+        if files.is_empty() {
+            files.push(SourceFile::new(0, input.display().to_string(), String::new()));
+        }
+        diag.error(crate::span::Span::dummy(), err);
+        return Ok(crate::ecodes::CheckDump {
+            files,
+            diag,
+            goals: Vec::new(),
+        });
+    }
     let mut diag = Diagnostics::default();
     let db = crate::check::check_programs_opts(&programs, &mut diag, freestanding);
     // Z0.1/GOALBOARD: the goal board rides the check-only pass — every
@@ -373,7 +384,7 @@ fn deps_fast_path(
         }
         // Coarse-timestamp guard: a recorded file newer than the manifest
         // was edited after the manifest was written — miss.
-        if mt > deps_mtime {
+        if mt >= deps_mtime {
             return Ok(None);
         }
     }
@@ -466,7 +477,31 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
     // from a real lower). P2 (CERT-KERNEL, ruling B7): --certify skips it
     // too — the kernel rides the check pass, so a warm build must never
     // serve the .deps fast path around it (the --coverage precedent).
-    let pre = if opts.coverage || opts.certify || opts.ratchet {
+    let ffi_belt_manifest_active = std::env::var_os("SN_FFI_BELT_MANIFEST")
+        .is_some_and(|v| !v.is_empty());
+    let proof_ledger_baseline_active = std::env::var_os("SN_PROOF_LEDGER_BASELINE")
+        .is_some_and(|v| !v.is_empty());
+    let data_ledger_baseline_active = std::env::var_os("SN_DATA_LEDGER_BASELINE")
+        .is_some_and(|v| !v.is_empty());
+    let sealed_build_active = std::env::var_os("SN_SEALED_BUILD")
+        .is_some_and(|v| !v.is_empty());
+    let wells_lock_active = std::env::var_os("SN_WELLS_LOCK")
+        .is_some_and(|v| !v.is_empty());
+    let test_receipt_active = std::env::var_os("SN_TEST_RECEIPT")
+        .is_some_and(|v| !v.is_empty());
+    let intake_strict_active = std::env::var_os("SN_INTAKE_STRICT")
+        .is_some_and(|v| !v.is_empty());
+    let pre = if opts.coverage
+        || opts.certify
+        || opts.ratchet
+        || ffi_belt_manifest_active
+        || proof_ledger_baseline_active
+        || data_ledger_baseline_active
+        || sealed_build_active
+        || wells_lock_active
+        || test_receipt_active
+        || intake_strict_active
+    {
         None
     } else {
         Some(cache::pre_fingerprint(
@@ -722,7 +757,14 @@ pub fn compile(opts: &CompileOptions) -> Result<CompileResult, String> {
         );
     }
     let ir = lower(&programs, &db, &files);
-    let llvm_ir = emit_llvm(&ir, &triple);
+    let llvm_ir = {
+        let raw = emit_llvm(&ir, &triple);
+        if opts.freestanding {
+            crate::llvm::strip_unused_gc_decls(raw)
+        } else {
+            raw
+        }
+    };
     // Coverage builds only: their cov_slots need the full lower, so their
     // content GET stays post-lower (the non-coverage GET ran above).
     if opts.coverage && cache::cache_enabled() {
@@ -1307,7 +1349,14 @@ fn compile_mo(
         parts.push(crate::ir::parse_module_ll(&text, false, true));
     }
     let merged = crate::ir::IrModule::merge(parts);
-    let llvm_ir = emit_llvm(&merged, triple);
+    let llvm_ir = {
+        let raw = emit_llvm(&merged, triple);
+        if opts.freestanding {
+            crate::llvm::strip_unused_gc_decls(raw)
+        } else {
+            raw
+        }
+    };
     if cache::cache_enabled() {
         if let Ok(bytes) = fs::read(&out_bin) {
             cache::put(fp, &llvm_ir, Some(&bytes));
@@ -1568,7 +1617,7 @@ fn link_libraries(
     out
 }
 
-fn runtime_c_path() -> PathBuf {
+pub(crate) fn runtime_c_path() -> PathBuf {
     // Release archives keep runtime.c next to the snc binary; dev checkouts
     // resolve it the same way (…/target/release/snc walks up to compiler/).
     let mut dir = std::env::current_exe()
@@ -1893,7 +1942,11 @@ fn load_recursive(
     if let Some(s) = stat_stamp(path) {
         stamps.push(s);
     }
-    let src = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let src = fs::read_to_string(path).map_err(|e| {
+        let msg = format!("cannot read {}: {e}", path.display());
+        let card = crate::intake::classify_seam_error(&msg);
+        crate::intake::tag_intake_error(msg, card)
+    })?;
     let id = files.len() as u32;
     let file = SourceFile::new(id, path.display().to_string(), src.clone());
     let mut program = Parser::parse_file(id, &src).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1913,11 +1966,13 @@ fn load_recursive(
             let parent = found.parent().unwrap_or(from_dir).to_path_buf();
             load_recursive(&found, files, programs, loaded, &parent, p, stamps)?;
         } else {
-            return Err(format!(
+            let msg = format!(
                 "cannot find module '{}' imported from {}",
                 p.join("."),
                 path.display()
-            ));
+            );
+            let card = crate::intake::classify_seam_error(&msg);
+            return Err(crate::intake::tag_intake_error(msg, card));
         }
     }
     Ok(())

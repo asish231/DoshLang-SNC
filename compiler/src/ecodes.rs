@@ -95,6 +95,7 @@ const fn emitted(
     }
 }
 
+#[allow(dead_code)]
 const fn allocated(code: &'static str, band: &'static str, summary: &'static str) -> ECode {
     ECode {
         code,
@@ -289,39 +290,393 @@ static REGISTRY: &[ECode] = &[
         "Key rejected at runtime by the SFC collection (type/range outside the declared layout).",
         "Fix the key to match the declared layout.",
     ),
-    // ---- allocated by the ruling, NOT emitted by this compiler ------------
-    allocated("E00xx-E02xx", "E00xx-E02xx — SN-RP intake", "Intake: healing, parse and seam/gap classes (gap cards carry S*/H* ids alongside codes)."),
-    allocated("E03xx-E06xx", "E03xx-E06xx — type/inference/check re-coding", "Today's uncoded check.rs diagnostics (type errors, arity, unknown members, capture errors) re-coded into stable bands — the largest uncoded surface (~240 emission sites)."),
-    allocated("E0750", "E07xx — verified fn + proof obligations", "Merge gate: green-tests-required (planned)."),
-    allocated("E0901", "E09xx — origins & security (WARRANT)", "Origin flow violation (planned)."),
-    allocated("E0902", "E09xx — origins & security (WARRANT)", "Exfiltration (planned)."),
-    allocated("E0903", "E09xx — origins & security (WARRANT)", "Grant violation (planned)."),
-    allocated("E0904", "E09xx — origins & security (WARRANT)", "Implicit-flow advisory (planned; P2 also cites it for ungradeable queries)."),
-    allocated("E1001", "E10xx — budgets & cost (TOLL)", "Closure-breaker: unproven trips, heap alloc in 0-alloc region, unpriced FFI, banned blocking ops, unpriced recursion, unknown dispatch (planned)."),
-    allocated("E1002", "E10xx — budgets & cost (TOLL)", "Budget overdraft (planned)."),
-    allocated("E1003", "E10xx — budgets & cost (TOLL)", "No-variant-fits (planned)."),
-    allocated("E1101", "E11xx — gates (FFI Belt)", "Ungated FFI call site (planned)."),
-    allocated("E1102", "E11xx — gates (FFI Belt)", "Stale manifest entry (planned)."),
-    allocated("E1103", "E11xx — gates (FFI Belt)", "Belt/ABI invalid — re-earn or re-mint (planned)."),
-    allocated("E1202", "E12xx — proof ledger (WARRANT)", "Contract violation with captured counterexample (planned)."),
-    allocated("E1203", "E12xx — proof ledger (WARRANT)", "Proof invalidated (demotion) (planned)."),
-    allocated("E1204", "E12xx — proof ledger (WARRANT)", "Unproven guard — degrades to a counted hole (planned)."),
-    allocated("E1205", "E12xx — proof ledger (WARRANT)", "Proof-gate failure: debt/hole budgets, including dropped pinned backstop checks (planned)."),
-    allocated("E1301", "E13xx — attempt/patch (SN-RP)", "Patch-match failure, with did-you-mean payload (planned)."),
-    allocated("E1302", "E13xx — attempt/patch (SN-RP)", "Overlay invalid (planned)."),
-    allocated("E1303", "E13xx — attempt/patch (SN-RP)", "Fork rejected (kill-3 demotion) (planned)."),
-    allocated("E1501", "E15xx — chronicle/history (P2)", "Ghost escape (planned)."),
-    allocated("E1502", "E15xx — chronicle/history (P2)", "Tick discipline (planned)."),
-    allocated("E1503", "E15xx — chronicle/history (P2)", "Observe cost (planned)."),
-    allocated("E1504", "E15xx — chronicle/history (P2)", "OPAQUE refusal, with fixit (planned)."),
-    allocated("E1505", "E15xx — chronicle/history (P2)", "Undeclared `unpure` (compile-time in sealed builds) (planned)."),
-    allocated("E1506", "E15xx — chronicle/history (P2)", "Grade downgrade (planned)."),
-    allocated("E1601", "E16xx — data ledger (LEDGER v2)", "Definition changed without epoch bump (planned)."),
-    allocated("E1602", "E16xx — data ledger (LEDGER v2)", "Non-total migration (planned)."),
-    allocated("E1613", "E16xx — data ledger (LEDGER v2)", "Orphan epoch (planned)."),
-    allocated("E1615", "E16xx — data ledger (LEDGER v2)", "Boundary refusal — both fingerprints plus structural diff (planned)."),
-    allocated("E9001", "E90xx — wells & traps", "Well trap (runtime exit 73) (planned)."),
-    allocated("E9002", "E90xx — wells & traps", "Stale wells.lock (planned)."),
+    emitted(
+        "E1001",
+        CodeKind::Error,
+        "E10xx — budgets & cost (TOLL)",
+        "TOLL closure-breaker inside a @budget/@noalloc function: unproven loop trip bound, heap allocation in a zero-alloc region, unpriced extern FFI call, banned blocking op, unpriced recursion, or unknown indirect dispatch.",
+        "Add a linear/octagon requires(...) bound for loop trips, remove heap allocations or blocking/FFI calls from @noalloc/@budget regions, or eliminate unbounded recursion.",
+    ),
+    emitted(
+        "E1002",
+        CodeKind::Error,
+        "E10xx — budgets & cost (TOLL)",
+        "TOLL static budget overdraft: worst-case static operation count or heap allocation count exceeds the declared @budget(ops = ..., alloc = ...) limit.",
+        "Optimize the function body, tighten loop-trip requires(...) bounds, or raise the declared @budget limit.",
+    ),
+    emitted(
+        "E1003",
+        CodeKind::Error,
+        "E10xx — budgets & cost (TOLL)",
+        "TOLL no-variant-fits: none of the candidate implementation variants satisfy the declared static op and allocation budget.",
+        "Add a lower-cost/zero-alloc variant or relax the @budget constraint at the dispatch site.",
+    ),
+    emitted(
+        "E0901",
+        CodeKind::Error,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT origin flow violation: untrusted/tainted data (user, net, file, env) reaches an integrity sink (exec or @sink) without passing through a @sanitize/@endorse boundary.",
+        "Validate and pass the untrusted value through a @sanitize function before sending it to the sink.",
+    ),
+    emitted(
+        "E0902",
+        CodeKind::Error,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT exfiltration violation: a secret/confidential value flows to an external sink (print, http_*, tcp_write, file_write, exec, or @sink) without passing through @declassify.",
+        "Redact, hash, or explicitly pass the value through a @declassify function before outputting or transmitting it.",
+    ),
+    emitted(
+        "E0903",
+        CodeKind::Error,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT grant violation: a function (directly or transitively through callees) invokes a privileged capability (net, fs, exec, env, ffi) not permitted by its @grant(...) or @sandbox policy.",
+        "Remove the privileged call or add the required capability to the function's @grant(...) annotation.",
+    ),
+    emitted(
+        "E0904",
+        CodeKind::Warning,
+        "E09xx — origins & security (WARRANT)",
+        "WARRANT implicit-flow advisory: control flow conditioned on a secret value influences a public variable assignment or external sink.",
+        "Use constant-time/secret-preserving selection or explicitly @declassify the branch predicate.",
+    ),
+    emitted(
+        "E1101",
+        CodeKind::Error,
+        "E11xx — gates (FFI Belt)",
+        "FFI Belt ungated call site: calling a @belt-protected extern function without declaring @ffi_gate(\"symbol\") on the caller.",
+        "Add @ffi_gate(\"<symbol>\") to the calling function or route the call through a dedicated gated FFI wrapper.",
+    ),
+    emitted(
+        "E1102",
+        CodeKind::Error,
+        "E11xx — gates (FFI Belt)",
+        "FFI Belt stale manifest entry: an entry in the FFI belt manifest no longer exists or its pinned SHA-256 C-ABI digest drifted from the live extern declaration.",
+        "Re-mint the FFI belt manifest after auditing the ABI change.",
+    ),
+    emitted(
+        "E1103",
+        CodeKind::Error,
+        "E11xx — gates (FFI Belt)",
+        "FFI Belt/ABI invalid: non-C-ABI type on a belted extern declaration, malformed or mismatched @belt(\"sha256:...\") digest, invalid belt version, or missing manifest entry.",
+        "Use C-ABI-safe primitive/ptr/struct types and re-earn or re-mint the @belt SHA-256 digest and manifest.",
+    ),
+    emitted(
+        "E1202",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "Contract violation with captured concrete integer counterexample synthesized by the T1 Octagon domain and independently verified against all preconditions and the falsified obligation.",
+        "Fix the function body or strengthen the requires clause so the counterexample input satisfies the postcondition.",
+    ),
+    emitted(
+        "E1203",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "Proof invalidated (demotion): an obligation previously discharged in the baseline proof ledger (SN_PROOF_LEDGER_BASELINE) is now degraded, refuted, or missing, or the ledger file was tampered with.",
+        "Restore the discharged proof obligation or re-mint the baseline proof ledger after auditing the contract change.",
+    ),
+    emitted(
+        "E1204",
+        CodeKind::Warning,
+        "E12xx — proof ledger (WARRANT)",
+        "Unproven guard degraded to a counted proof hole (either a runtime-fallback contract obligation or an explicit @assume(...) escape).",
+        "Strengthen preconditions or add assertions so the static solver discharges the guard and eliminates the proof hole.",
+    ),
+    emitted(
+        "E1205",
+        CodeKind::Error,
+        "E12xx — proof ledger (WARRANT)",
+        "Proof-gate failure: counted proof holes exceed @proof_gate(max_holes = N) budget, or a pinned backstop check (@proof_gate(pin = \"...\")) was dropped.",
+        "Discharge the unproven guards to fit within the max_holes budget, or restore the dropped pinned backstop check.",
+    ),
+    emitted(
+        "E1601",
+        CodeKind::Error,
+        "E16xx — data ledger (LEDGER v2)",
+        "Definition changed without epoch bump: a record's structural SHA-256 fingerprint mutated while its @epoch version remained unchanged.",
+        "Bump the @epoch(version = N+1) on a new record version and provide a total @migrate(from = ..., to = ...) function.",
+    ),
+    emitted(
+        "E1602",
+        CodeKind::Error,
+        "E16xx — data ledger (LEDGER v2)",
+        "Non-total migration: a @migrate(from = ..., to = ...) function fails static totality (missing return path, optional return, partial/aborting call, unbounded loop, or unsafe division).",
+        "Make the migration a pure, terminating, total function that unconditionally returns the target record on every control-flow path.",
+    ),
+    emitted(
+        "E1613",
+        CodeKind::Error,
+        "E16xx — data ledger (LEDGER v2)",
+        "Orphan epoch: a declared schema epoch v < v_head has no directed path of total forward migrations reaching the family's head epoch (or a @migrate references an unknown record).",
+        "Add a total @migrate function connecting the orphan epoch forward toward the head epoch.",
+    ),
+    emitted(
+        "E1615",
+        CodeKind::Error,
+        "E16xx — data ledger (LEDGER v2)",
+        "Boundary refusal: a @schema_boundary or data-ledger check detected a structural SHA-256 fingerprint mismatch, reporting both fingerprints and a field-level structural diff.",
+        "Align the record schema with the boundary contract or update the boundary pin and migrate persisted data.",
+    ),
+    emitted(
+        "E1501",
+        CodeKind::Error,
+        "E15xx — chronicle/history (P2)",
+        "Ghost escape: a @ghost parameter or ghost-tainted value escaped into runtime control flow, runtime field storage, a non-ghost call argument, or a non-ghost return value.",
+        "Keep @ghost values strictly inside @ghost helpers or specification clauses; never branch on or return them in runtime code.",
+    ),
+    emitted(
+        "E1502",
+        CodeKind::Error,
+        "E15xx — chronicle/history (P2)",
+        "Tick discipline violation: logical chronicle tick advanced inside a @tick_frozen/@pure function, inside an unbounded loop, or exceeding @tick_budget(max_ticks = N).",
+        "Remove tick-advancing operations from frozen/pure code or bound ticks within @tick_budget(max_ticks = N).",
+    ),
+    emitted(
+        "E1503",
+        CodeKind::Error,
+        "E15xx — chronicle/history (P2)",
+        "Observe cost violation: interprocedural chronicle observation cost exceeds @observe_budget(max_cost = B) or occurs inside an unbounded loop.",
+        "Reduce chronicle replay/query calls, hoist observations out of loops, or raise @observe_budget(max_cost = B).",
+    ),
+    emitted(
+        "E1504",
+        CodeKind::Error,
+        "E15xx — chronicle/history (P2)",
+        "OPAQUE extern refusal (with fixit): a @sealed or graded chronicle function invoked an unannotated OPAQUE extern.",
+        "Annotate the extern with '-> tape_delta(G)' / '@pure', or mark the calling function '@unpure'.",
+    ),
+    emitted(
+        "E1505",
+        CodeKind::Error,
+        "E15xx — chronicle/history (P2)",
+        "Undeclared unpure in sealed build/function: unpure I/O or an @unpure callee was invoked inside a @sealed function (or SN_SEALED_BUILD=1) without declaring @unpure.",
+        "Annotate the function with '@unpure' or isolate I/O behind an explicit unpure boundary.",
+    ),
+    emitted(
+        "E1506",
+        CodeKind::Error,
+        "E15xx — chronicle/history (P2)",
+        "Grade downgrade: a function declared at purity/replayability grade G transitively invoked a callee of strictly weaker grade G' > G in Pure ⊑ DeltaG ⊑ DeltaL ⊑ Unpure ⊑ Opaque.",
+        "Remove the weaker-grade call or weaken the caller's @grade(...) annotation explicitly.",
+    ),
+    emitted(
+        "E1301",
+        CodeKind::Error,
+        "E13xx — attempt/patch (SN-RP)",
+        "Patch-match failure: @patch(target = \"...\") references a missing target function (with exact Levenshtein did-you-mean suggestion) or has a parameter arity mismatch.",
+        "Fix the @patch target name (using the suggested candidate) and match the target function's parameter arity.",
+    ),
+    emitted(
+        "E1302",
+        CodeKind::Error,
+        "E13xx — attempt/patch (SN-RP)",
+        "Overlay invalid: @overlay declaration has a missing base, self-overlay, duplicate name, same-base priority conflict, or circular overlay dependency.",
+        "Resolve the duplicate name, assign distinct priorities on the same base, and break any circular overlay chain.",
+    ),
+    emitted(
+        "E1303",
+        CodeKind::Error,
+        "E13xx — attempt/patch (SN-RP)",
+        "Fork rejected (kill-3 demotion): speculative @attempt/@fork reached >= 3 failures or >= 3 cumulative attempts on the same fork ID.",
+        "Demote or abandon the failing fork and synthesize a fresh repair strategy under a new fork ID.",
+    ),
+    emitted(
+        "E9001",
+        CodeKind::Runtime,
+        "E90xx — wells & traps",
+        "Well trap fired at runtime via well_trap(well_id, reason): prints diagnostic to stderr and terminates immediately with exit code 73.",
+        "Inspect the well_id and trap reason; restore the violated isolation invariant before re-running.",
+    ),
+    emitted(
+        "E9002",
+        CodeKind::Error,
+        "E90xx — wells & traps",
+        "Stale or tampered wells.lock: a @well(...) boundary drifted from SN_WELLS_LOCK, was added/removed without re-minting, or had a tampered digest.",
+        "Audit the well boundary change and re-mint wells.lock.",
+    ),
+    emitted(
+        "E0301",
+        CodeKind::Error,
+        "E03xx — name resolution, scope & declarations",
+        "Unknown identifier, variable, function, type, blueprint, enum, contract, or module.",
+        "Declare or import the referenced symbol, or fix the spelling of its name.",
+    ),
+    emitted(
+        "E0302",
+        CodeKind::Error,
+        "E03xx — name resolution, scope & declarations",
+        "Duplicate declaration or redefinition of a function, field, variable, enum, variant, extern, or module path.",
+        "Remove or rename the colliding declaration so each symbol is uniquely defined in its scope.",
+    ),
+    emitted(
+        "E0303",
+        CodeKind::Error,
+        "E03xx — name resolution, scope & declarations",
+        "Invalid `self` usage, visibility/privacy violation, variance violation, or disallowed declaration modifier.",
+        "Respect method receiver, visibility, variance, and extern/contract placement rules.",
+    ),
+    emitted(
+        "E0401",
+        CodeKind::Error,
+        "E04xx — type checking, inference & conversions",
+        "Type mismatch in assignment, initialization, return path, condition, literal element, or conversion.",
+        "Align the expression type with the expected target, return, or condition type, or convert explicitly.",
+    ),
+    emitted(
+        "E0402",
+        CodeKind::Error,
+        "E04xx — type checking, inference & conversions",
+        "Invalid operator operand type, invalid index/key type, or non-hashable map key type.",
+        "Use operands and index/key types supported by the operator or collection.",
+    ),
+    emitted(
+        "E0403",
+        CodeKind::Error,
+        "E04xx — type checking, inference & conversions",
+        "Generic type-argument count mismatch or unsatisfied trait/contract bound or method signature.",
+        "Supply the exact required number of type arguments and implement every required contract method with matching types.",
+    ),
+    emitted(
+        "E0501",
+        CodeKind::Error,
+        "E05xx — calls, arity, members & control flow",
+        "Function, method, or constructor call arity mismatch or attempt to call a non-callable value.",
+        "Pass the expected number of arguments to a callable target.",
+    ),
+    emitted(
+        "E0502",
+        CodeKind::Error,
+        "E05xx — calls, arity, members & control flow",
+        "Unknown field, method, or enum variant on the receiver type.",
+        "Check the receiver's blueprint/enum definition and use an existing field, method, or variant name.",
+    ),
+    emitted(
+        "E0503",
+        CodeKind::Error,
+        "E05xx — calls, arity, members & control flow",
+        "Invalid assignment target, mutation of a `const` binding, invalid loop control flow, or invalid pattern/match arm.",
+        "Assign only to mutable variables/fields/indices, keep `stop`/`skip` inside loops, and make match arms valid and exhaustive.",
+    ),
+    emitted(
+        "E0601",
+        CodeKind::Error,
+        "E06xx — ownership, borrowing, captures & concurrency",
+        "Ownership violation: use of a moved value/ref (`own<T>` or channel transfer) or use of a freed pointer.",
+        "Re-assign or clone before moving, and never dereference a pointer after freeing it.",
+    ),
+    emitted(
+        "E0602",
+        CodeKind::Error,
+        "E06xx — ownership, borrowing, captures & concurrency",
+        "Borrow-checker conflict, container invalidation after borrow, or pointer/reference escaping its declaring scope.",
+        "End conflicting borrows before mutating or shrinking the container, and avoid storing addresses of shorter-lived locals.",
+    ),
+    emitted(
+        "E0603",
+        CodeKind::Error,
+        "E06xx — ownership, borrowing, captures & concurrency",
+        "Mutation of an immutable closure capture or unsynchronized reference/blueprint passed into `spawn` (data-race hazard).",
+        "Treat captured outer variables as immutable snapshots, and synchronize or lock shared state before crossing a `spawn` boundary.",
+    ),
+    emitted(
+        "E0750",
+        CodeKind::Error,
+        "E07xx — verified fn + proof obligations",
+        "Merge gate failed (green-tests-required): zero tests found, one or more tests failed, or `SN_TEST_RECEIPT` is missing, tampered, or stale against the live source.",
+        "Run `snc test --merge-gate` (and re-mint the test receipt if using `SN_TEST_RECEIPT`) until all tests pass.",
+    ),
+    emitted(
+        "E0001",
+        CodeKind::Error,
+        "E00xx — SN-RP lexical & source intake",
+        "Unexpected or invalid character encountered during lexing (gap card: H-LEX-CHAR).",
+        "Remove or replace the invalid source character.",
+    ),
+    emitted(
+        "E0002",
+        CodeKind::Error,
+        "E00xx — SN-RP lexical & source intake",
+        "Unterminated string literal or malformed string/Unicode escape sequence (gap card: H-LEX-STR).",
+        "Close the string literal or repair the escape sequence (e.g. valid \\u{XXXX} hex digits).",
+    ),
+    emitted(
+        "E0003",
+        CodeKind::Error,
+        "E00xx — SN-RP lexical & source intake",
+        "Invalid numeric or hexadecimal literal during lexing (gap card: H-LEX-NUM).",
+        "Provide valid digits for the integer or hexadecimal literal.",
+    ),
+    emitted(
+        "E0101",
+        CodeKind::Error,
+        "E01xx — SN-RP syntactic parse & attribute intake",
+        "Unexpected token or missing delimiter/keyword during parsing (gap card: H-PARSE-TOKEN).",
+        "Insert or correct the expected token, delimiter, or keyword at the reported location.",
+    ),
+    emitted(
+        "E0102",
+        CodeKind::Error,
+        "E01xx — SN-RP syntactic parse & attribute intake",
+        "Unknown or malformed `@attribute`, attribute key, or attribute value (gap card: H-PARSE-ATTR).",
+        "Use a valid SNlang attribute name, supported key, and expected literal type.",
+    ),
+    emitted(
+        "E0103",
+        CodeKind::Error,
+        "E01xx — SN-RP syntactic parse & attribute intake",
+        "Malformed declaration, reserved keyword in identifier position, or non-literal array dimension (gap card: H-PARSE-DECL).",
+        "Choose a non-reserved identifier or supply a constant integer array dimension.",
+    ),
+    emitted(
+        "E0201",
+        CodeKind::Error,
+        "E02xx — SN-RP module seam & gap cards",
+        "Source file could not be read from disk during intake (gap card: S-MOD-READ).",
+        "Verify that the source file exists and has read permissions.",
+    ),
+    emitted(
+        "E0202",
+        CodeKind::Error,
+        "E02xx — SN-RP module seam & gap cards",
+        "Unresolved `use` module import during intake (gap card: S-MOD-MISSING).",
+        "Create the referenced module file or register the dependency in `sn.toml`.",
+    ),
+    emitted(
+        "E0203",
+        CodeKind::Error,
+        "E02xx — SN-RP module seam & gap cards",
+        "Unhealed blocking `@gap(id = \"S...\"|\"H...\", ...)` seam/gap card or invalid gap card ID (gap card: S-GAP-UNHEALED).",
+        "Resolve the underlying seam/healing gap and remove `@gap(...)`, or use a valid `S*`/`H*` gap ID.",
+    ),
+
+
+
+    ECode {
+        code: "E1701",
+        band: "Derive & Synthesis",
+        kind: CodeKind::Error,
+        status: CodeStatus::Emitted,
+        stable_since: "0.3.1",
+        summary: "Unknown or malformed @derive(...) trait.",
+        remedy: "Use supported traits: @derive(Eq, Debug, Json).",
+    },
+    ECode {
+        code: "E1702",
+        band: "Derive & Synthesis",
+        kind: CodeKind::Error,
+        status: CodeStatus::Emitted,
+        stable_since: "0.3.1",
+        summary: "Unsupported field type in @derive(...) synthesis (e.g. raw ptr in @derive(Json)).",
+        remedy: "Use JSON-serializable field types (int, float, bool, str, json, or nested derived types) or implement to_json() manually.",
+    },
+    ECode {
+        code: "E1703",
+        band: "Derive & Synthesis",
+        kind: CodeKind::Error,
+        status: CodeStatus::Emitted,
+        stable_since: "0.3.1",
+        summary: "Invalid @derive(...) target or derived symbol collision.",
+        remedy: "Apply @derive(...) to blueprint, resource, record, packed record, or enum declarations without conflicting method signatures.",
+    },
 ];
 
 /// Look up the registry entry for a diagnostic message.
@@ -482,8 +837,58 @@ pub fn render_catalog_markdown(version: &str) -> String {
     out
 }
 
+/// Case-insensitive lookup of a single diagnostic code in the registry.
+pub fn lookup_code(code: &str) -> Option<&'static ECode> {
+    let q = code.trim();
+    REGISTRY.iter().find(|e| e.code.eq_ignore_ascii_case(q))
+}
+
+/// Render a single diagnostic code entry as Markdown (`snc llm-dump --code <CODE>`).
+pub fn render_single_code_markdown(version: &str, e: &ECode) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# snc llm-dump — `{}`
+
+", e.code));
+    out.push_str(&format!(
+        "snc version: {version} · registry version: {REGISTRY_VERSION}
+
+"
+    ));
+    out.push_str(&code_line(e));
+    out.push_str(&format!(
+        "
+- status: {}
+- meaning: {}
+- remedy: {}
+",
+        if e.status == CodeStatus::Emitted { "emitted" } else { "allocated" },
+        e.summary,
+        e.remedy
+    ));
+    out
+}
+
+/// Render a single diagnostic code entry as JSON (`snc llm-dump --code <CODE> --json`).
+pub fn render_single_code_json(version: &str, e: &ECode) -> serde_json::Value {
+    serde_json::json!({
+        "snc_version": version,
+        "registry_version": REGISTRY_VERSION,
+        "code": ejson(e),
+    })
+}
+
 /// One file's diagnostics, annotated, plus the catalog.
 pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> String {
+    render_dump_markdown_opts(version, file, report, true)
+}
+
+/// One file's diagnostics, annotated, with optional catalog inclusion (`--no-catalog`).
+pub fn render_dump_markdown_opts(
+    version: &str,
+    file: &str,
+    report: &CheckDump,
+    include_catalog: bool,
+) -> String {
     let mut out = String::new();
     out.push_str("# snc llm-dump — SNlang agent primer\n\n");
     // Z0.1: a file whose contract was REFUTED is never "PASSED" — the
@@ -564,7 +969,9 @@ pub fn render_dump_markdown(version: &str, file: &str, report: &CheckDump) -> St
         }
         out.push('\n');
     }
-    out.push_str(&render_catalog_markdown(version));
+    if include_catalog {
+        out.push_str(&render_catalog_markdown(version));
+    }
     out
 }
 
@@ -591,6 +998,16 @@ pub fn render_catalog_json(version: &str) -> serde_json::Value {
 
 /// One file's annotated diagnostics plus the catalog, as JSON.
 pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_json::Value {
+    render_dump_json_opts(version, file, report, true)
+}
+
+/// One file's annotated diagnostics as JSON, with optional catalog inclusion (`--no-catalog`).
+pub fn render_dump_json_opts(
+    version: &str,
+    file: &str,
+    report: &CheckDump,
+    include_catalog: bool,
+) -> serde_json::Value {
     let diagnostics: Vec<serde_json::Value> = annotate_all(report)
         .into_iter()
         .map(|a| {
@@ -641,7 +1058,11 @@ pub fn render_dump_json(version: &str, file: &str, report: &CheckDump) -> serde_
         },
         "diagnostics": diagnostics,
         "contract_goals": goals,
-        "catalog": render_catalog_json(version)["catalog"],
+        "catalog": if include_catalog {
+            render_catalog_json(version)["catalog"].clone()
+        } else {
+            serde_json::Value::Null
+        },
     })
 }
 

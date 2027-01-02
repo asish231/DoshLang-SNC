@@ -1,0 +1,141 @@
+use toml.toml
+use std.test
+
+fn expect_parse_error(str input) {
+    TomlDoc bad = TomlDoc.empty()
+    error bad_err = none
+    bad, bad_err = parse_toml(input)
+    assert_err(bad_err)
+}
+
+fn main() {
+    // 1. Sections, nested sections, comments, escapes, literal strings, ints, bools, arrays
+    str sample = "# Top-level comment\n"
+    sample = sample + "title = \"SNlang Config\"\n"
+    sample = sample + "raw_path = 'C:\\new\\tab'\n"
+    sample = sample + "escaped = \"line1\\nline2\\t\\\"quoted\\\"\\\\end\"\n"
+    sample = sample + "count = 42 # inline comment\n"
+    sample = sample + "neg = -17\n"
+    sample = sample + "enabled = true\n"
+    sample = sample + "debug = false\n"
+    sample = sample + "hash_in_str = \"color #fff\"\n"
+    sample = sample + "tags = [\"alpha\", 'beta', \"g\\\"amma\"]\n"
+    sample = sample + "empty_list = []\n"
+    sample = sample + "\n"
+    sample = sample + "[server]\n"
+    sample = sample + "host = \"127.0.0.1\"\n"
+    sample = sample + "port = 8080\n"
+    sample = sample + "\n"
+    sample = sample + "[database.primary]\n"
+    sample = sample + "name = \"appdb\"\n"
+    sample = sample + "pool_size = 16\n"
+    sample = sample + "ssl = true\n"
+    sample = sample + "hosts = [\"db1\", \"db2\"]\n"
+
+    TomlDoc doc = TomlDoc.empty()
+    error err = none
+    doc, err = parse_toml(sample)
+    assert_ok(err)
+
+    assert_true(doc.has("title"))
+    assert_false(doc.has("nonexistent"))
+    assert_eq_str(doc.get_str("title", ""), "SNlang Config")
+    assert_eq_str(doc.get_str("missing", "fallback"), "fallback")
+    assert_eq_str(doc.get_str("raw_path", ""), "C:\\new\\tab")
+    assert_eq_str(doc.get_str("escaped", ""), "line1\nline2\t\"quoted\"\\end")
+    assert_eq_str(doc.get_str("hash_in_str", ""), "color #fff")
+
+    assert_eq_int(doc.get_int("count", 0), 42)
+    assert_eq_int(doc.get_int("neg", 0), -17)
+    assert_eq_int(doc.get_int("title", 99), 99)
+    assert_eq_int(doc.get_int("missing_int", -1), -1)
+
+    assert_eq_bool(doc.get_bool("enabled", false), true)
+    assert_eq_bool(doc.get_bool("debug", true), false)
+    assert_eq_bool(doc.get_bool("title", true), true)
+    assert_eq_bool(doc.get_bool("missing_bool", false), false)
+
+    list<str> tags = doc.get_list("tags")
+    assert_eq_int(tags.length(), 3)
+    assert_eq_str(tags[0], "alpha")
+    assert_eq_str(tags[1], "beta")
+    assert_eq_str(tags[2], "g\"amma")
+
+    list<str> empty_l = doc.get_list("empty_list")
+    assert_eq_int(empty_l.length(), 0)
+    list<str> missing_l = doc.get_list("no_such_list")
+    assert_eq_int(missing_l.length(), 0)
+
+    // Sections & nested sections
+    assert_eq_str(doc.get_str("server.host", ""), "127.0.0.1")
+    assert_eq_int(doc.get_int("server.port", 0), 8080)
+    assert_eq_str(doc.get_str("database.primary.name", ""), "appdb")
+    assert_eq_int(doc.get_int("database.primary.pool_size", 0), 16)
+    assert_eq_bool(doc.get_bool("database.primary.ssl", false), true)
+    list<str> hosts = doc.get_list("database.primary.hosts")
+    assert_eq_int(hosts.length(), 2)
+    assert_eq_str(hosts[0], "db1")
+    assert_eq_str(hosts[1], "db2")
+
+    // keys() and set()
+    list<str> ks = doc.keys()
+    assert_eq_int(ks.length(), 16)
+    doc.set("custom.key", "hello")
+    assert_true(doc.has("custom.key"))
+    assert_eq_str(doc.get_str("custom.key", ""), "hello")
+    doc.set("custom.key", "updated")
+    assert_eq_str(doc.get_str("custom.key", ""), "updated")
+    assert_eq_int(doc.keys().length(), 17)
+
+    // 2. Roundtrip encode -> parse
+    str encoded = encode_toml(doc)
+    assert_contains(encoded, "[server]")
+    assert_contains(encoded, "[database.primary]")
+    assert_contains(encoded, "port = 8080")
+    assert_contains(encoded, "ssl = true")
+    assert_contains(encoded, "tags = [\"alpha\", \"beta\", \"g\\\"amma\"]")
+
+    TomlDoc doc2 = TomlDoc.empty()
+    error err2 = none
+    doc2, err2 = parse_toml(encoded)
+    assert_ok(err2)
+    assert_eq_str(doc2.get_str("title", ""), "SNlang Config")
+    assert_eq_str(doc2.get_str("escaped", ""), "line1\nline2\t\"quoted\"\\end")
+    assert_eq_int(doc2.get_int("count", 0), 42)
+    assert_eq_int(doc2.get_int("neg", 0), -17)
+    assert_eq_bool(doc2.get_bool("enabled", false), true)
+    assert_eq_bool(doc2.get_bool("debug", true), false)
+    assert_eq_str(doc2.get_str("server.host", ""), "127.0.0.1")
+    assert_eq_int(doc2.get_int("server.port", 0), 8080)
+    assert_eq_str(doc2.get_str("database.primary.name", ""), "appdb")
+    assert_eq_int(doc2.get_int("database.primary.pool_size", 0), 16)
+    assert_eq_bool(doc2.get_bool("database.primary.ssl", false), true)
+    assert_eq_str(doc2.get_str("custom.key", ""), "updated")
+    list<str> tags2 = doc2.get_list("tags")
+    assert_eq_int(tags2.length(), 3)
+    assert_eq_str(tags2[2], "g\"amma")
+
+    // Empty input
+    TomlDoc empty_doc = TomlDoc.empty()
+    error empty_err = none
+    empty_doc, empty_err = parse_toml("")
+    assert_ok(empty_err)
+    assert_eq_int(empty_doc.keys().length(), 0)
+    assert_eq_str(encode_toml(empty_doc), "")
+
+    // 3. Malformed-input error handling
+    expect_parse_error("no_equals_here")
+    expect_parse_error("[unterminated")
+    expect_parse_error("[]")
+    expect_parse_error("name = \"unterminated")
+    expect_parse_error("name = 'unterminated")
+    expect_parse_error("bad_val = not_a_bool_or_int")
+    expect_parse_error("empty_val = ")
+    expect_parse_error("arr = [\"a\", \"b\"")
+    expect_parse_error("bad_esc = \"\\q\"")
+    expect_parse_error("[a..b]")
+    expect_parse_error("trailing = \"ok\" junk")
+    expect_parse_error("= \"no_key\"")
+
+    print("toml_test: all assertions passed")
+}

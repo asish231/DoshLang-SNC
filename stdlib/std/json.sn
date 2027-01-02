@@ -1,3 +1,5 @@
+// Native JSON parse, encode, construction, and typed lookup helpers.
+
 fn parse(str s) -> (json, error) {
     return json_parse(s)
 }
@@ -11,7 +13,200 @@ fn object() -> json { return json_object_new() }
 fn array() -> json { return json_array_new() }
 fn from_str(str s) -> json { return json_string_new(s) }
 fn from_int(int v) -> json { return json_int_new(v) }
+fn from_float(float v) -> json { return json_float_new(v) }
 fn from_bool(bool v) -> json { return json_bool_new(v) }
 fn null_value() -> json { return json_null_new() }
 fn set(json obj, str key, json val) { json_set(obj, key, val) }
 fn push(json arr, json val) { json_push(arr, val) }
+
+fn has_key(json obj, str key) -> bool {
+    if (not obj.is_object()) {
+        return false
+    }
+    list<str> ks = obj.keys()
+    int i = 0
+    int n = ks.length()
+    while (i < n) {
+        if (ks[i] == key) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn get_str_or(json obj, str key, str fallback) -> str {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (v.is_null()) {
+        return fallback
+    }
+    return v.as_str()
+}
+
+fn get_int_or(json obj, str key, int fallback) -> int {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (not v.is_int()) {
+        return fallback
+    }
+    return v.as_int()
+}
+
+fn get_float_or(json obj, str key, float fallback) -> float {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (v.is_float()) {
+        return v.as_float()
+    }
+    if (v.is_int()) {
+        return cast(v.as_int(), float)
+    }
+    return fallback
+}
+
+fn get_bool_or(json obj, str key, bool fallback) -> bool {
+    if (not has_key(obj, key)) {
+        return fallback
+    }
+    json v = obj.get(key)
+    if (v.is_null()) {
+        return fallback
+    }
+    return v.as_bool()
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch JSON Parse & Encode (`nursery`)
+// =========================================================================
+
+// Parse multiple JSON payloads concurrently via chunked `nursery`.
+// Invalid payloads produce a JSON null value; exact input order is preserved.
+fn parse_batch(list<str> payloads) -> list<json> {
+    int n = payloads.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<json> seq = []
+        int i = 0
+        while (i < n) {
+            json v = json_null_new()
+            error err = none
+            v, err = parse(payloads[i])
+            if (err != none) { seq.push(json_null_new()) } else { seq.push(v) }
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<json>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<json> local = []
+                int i = lo
+                while (i < hi) {
+                    json pv = json_null_new()
+                    error perr = none
+                    pv, perr = parse(payloads[i])
+                    if (perr != none) { local.push(json_null_new()) } else { local.push(pv) }
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<json> out = []
+    int b = 0
+    while (b < workers) {
+        list<json> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}
+
+// Encode multiple JSON values concurrently via chunked `nursery`.
+fn encode_batch(list<json> values) -> list<str> {
+    int n = values.length()
+    if (n == 0) { return [] }
+    if (n < 8) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            seq.push(encode(values[i]))
+            i = i + 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi = bi + 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    local.push(encode(values[i]))
+                    i = i + 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w = w + 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j = j + 1
+        }
+        b = b + 1
+    }
+    return out
+}

@@ -1,0 +1,1552 @@
+// High-performance SNlang-native CSR graph algorithms package.
+// Zero-GC `region { lane_alloc(0, ...) }` flat buffers for CSR construction,
+// traversals, Union-Find, Tarjan SCC, binary min-heap Dijkstra, Tropical APSP,
+// Kruskal MST, Dinic Max-Flow, and `wave`-parallel PageRank SpMV.
+
+// Sentinel representing positive infinity for weighted shortest paths & flows.
+@pure
+fn graph_inf() -> float {
+    return 1.0e300
+}
+
+@pure
+fn graph_inf_check() -> float {
+    return 1.0e299
+}
+
+// ============================================================================
+// 1. High-Performance CSR Graph & Builder
+// ============================================================================
+
+blueprint Graph {
+    int num_nodes
+    bool directed
+    list<int> row_ptr
+    list<int> col_idx
+    list<float> weights
+
+    fn node_count() -> int {
+        return self.num_nodes
+    }
+
+    fn edge_count() -> int {
+        return self.col_idx.length()
+    }
+
+    fn out_degree(int u) -> int {
+        if (u < 0 or u >= self.num_nodes) {
+            return 0
+        }
+        return self.row_ptr[u + 1] - self.row_ptr[u]
+    }
+
+    fn neighbors(int u) -> list<int> {
+        list<int> out = []
+        if (u < 0 or u >= self.num_nodes) {
+            return out
+        }
+        int start = self.row_ptr[u]
+        int end = self.row_ptr[u + 1]
+        int i = start
+        while (i < end) {
+            out.push(self.col_idx[i])
+            i += 1
+        }
+        return out
+    }
+
+    fn has_edge(int u, int v) -> bool {
+        if (u < 0 or u >= self.num_nodes or v < 0 or v >= self.num_nodes) {
+            return false
+        }
+        int start = self.row_ptr[u]
+        int end = self.row_ptr[u + 1]
+        int i = start
+        while (i < end) {
+            if (self.col_idx[i] == v) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+blueprint GraphBuilder {
+    int num_nodes
+    bool directed
+    list<int> src
+    list<int> dst
+    list<float> wts
+
+    fn add_edge(int u, int v, float w) {
+        if (u < 0 or u >= self.num_nodes or v < 0 or v >= self.num_nodes) {
+            return
+        }
+        self.src.push(u)
+        self.dst.push(v)
+        self.wts.push(w)
+    }
+
+    // O(V + E) counting-sort CSR construction inside a zero-GC `region` Elastic Lane.
+    fn build() -> Graph {
+        int n = self.num_nodes
+        int raw_m = self.src.length()
+        bool is_dir = self.directed
+
+        list<int> rptr = []
+        list<int> cidx = []
+        list<float> warr = []
+
+        if (n <= 0) {
+            rptr.push(0)
+            new Graph empty_g(0, is_dir, rptr, cidx, warr)
+            return empty_g
+        }
+
+        int m = 0
+        int k = 0
+        while (k < raw_m) {
+            m += 1
+            if (not is_dir and self.src[k] != self.dst[k]) {
+                m += 1
+            }
+            k += 1
+        }
+
+        region {
+            ptr counts = lane_alloc(0, (n + 1) * 8)
+            ptr cursor = lane_alloc(0, (n + 1) * 8)
+            int out_cap = m
+            if (out_cap < 1) {
+                out_cap = 1
+            }
+            ptr out_col = lane_alloc(0, out_cap * 8)
+            ptr out_wt = lane_alloc(0, out_cap * 8)
+
+            // Zero counts
+            int i = 0
+            while (i <= n) {
+                ptr_store(counts, i * 8, 0)
+                i += 1
+            }
+
+            // Pass 1: count out-degrees
+            k = 0
+            while (k < raw_m) {
+                int u = self.src[k]
+                int v = self.dst[k]
+                int cu = ptr_load(counts, u * 8)
+                ptr_store(counts, u * 8, cu + 1)
+                if (not is_dir and u != v) {
+                    int cv = ptr_load(counts, v * 8)
+                    ptr_store(counts, v * 8, cv + 1)
+                }
+                k += 1
+            }
+
+            // Pass 2: prefix sum -> row_ptr & write cursor
+            int sum = 0
+            i = 0
+            while (i <= n) {
+                ptr_store(cursor, i * 8, sum)
+                rptr.push(sum)
+                int deg = ptr_load(counts, i * 8)
+                sum += deg
+                i += 1
+            }
+
+            // Pass 3: scatter edges into flat CSR buffers
+            k = 0
+            while (k < raw_m) {
+                int u = self.src[k]
+                int v = self.dst[k]
+                float w = self.wts[k]
+                int pos = ptr_load(cursor, u * 8)
+                ptr_store(cursor, u * 8, pos + 1)
+                ptr_store(out_col, pos * 8, v)
+                ptr_store_f64(out_wt, pos * 8, w)
+                if (not is_dir and u != v) {
+                    int pos2 = ptr_load(cursor, v * 8)
+                    ptr_store(cursor, v * 8, pos2 + 1)
+                    ptr_store(out_col, pos2 * 8, u)
+                    ptr_store_f64(out_wt, pos2 * 8, w)
+                }
+                k += 1
+            }
+
+            // Materialize CSR output lists
+            int e = 0
+            while (e < m) {
+                int target = ptr_load(out_col, e * 8)
+                float wt = ptr_load_f64(out_wt, e * 8)
+                cidx.push(target)
+                warr.push(wt)
+                e += 1
+            }
+        }
+
+        new Graph g(n, is_dir, rptr, cidx, warr)
+        return g
+    }
+}
+
+fn new_graph_builder(int num_nodes, bool directed) -> GraphBuilder {
+    int n = num_nodes
+    if (n < 0) {
+        n = 0
+    }
+    list<int> s = []
+    list<int> d = []
+    list<float> w = []
+    new GraphBuilder gb(n, directed, s, d, w)
+    return gb
+}
+
+// ============================================================================
+// Internal Zero-GC Union-Find Helpers (operate on caller's `region` buffers)
+// ============================================================================
+
+fn uf_find(ptr parent, int x) -> int {
+    int r = x
+    int p = ptr_load(parent, r * 8)
+    while (p != r) {
+        r = p
+        p = ptr_load(parent, r * 8)
+    }
+    int cur = x
+    while (cur != r) {
+        int nxt = ptr_load(parent, cur * 8)
+        ptr_store(parent, cur * 8, r)
+        cur = nxt
+    }
+    return r
+}
+
+fn uf_union(ptr parent, ptr rank, int a, int b) -> bool {
+    int ra = uf_find(parent, a)
+    int rb = uf_find(parent, b)
+    if (ra == rb) {
+        return false
+    }
+    int rka = ptr_load(rank, ra * 8)
+    int rkb = ptr_load(rank, rb * 8)
+    if (rka < rkb) {
+        ptr_store(parent, ra * 8, rb)
+    } else if (rka > rkb) {
+        ptr_store(parent, rb * 8, ra)
+    } else {
+        ptr_store(parent, rb * 8, ra)
+        ptr_store(rank, ra * 8, rka + 1)
+    }
+    return true
+}
+
+// ============================================================================
+// 2. Traversals & Connectivity (Zero-GC `region` Flat Arrays)
+// ============================================================================
+
+fn bfs(Graph g, int start) -> list<int> {
+    list<int> order = []
+    int n = g.num_nodes
+    if (n <= 0 or start < 0 or start >= n) {
+        return order
+    }
+    region {
+        ptr visited = lane_alloc(0, n * 8)
+        ptr queue = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store(visited, i * 8, 0)
+            i += 1
+        }
+        int head = 0
+        int tail = 0
+        ptr_store(visited, start * 8, 1)
+        ptr_store(queue, tail * 8, start)
+        tail += 1
+
+        while (head < tail) {
+            int u = ptr_load(queue, head * 8)
+            head += 1
+            order.push(u)
+            int s = g.row_ptr[u]
+            int e = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < e) {
+                int v = g.col_idx[idx]
+                int seen = ptr_load(visited, v * 8)
+                if (seen == 0) {
+                    ptr_store(visited, v * 8, 1)
+                    ptr_store(queue, tail * 8, v)
+                    tail += 1
+                }
+                idx += 1
+            }
+        }
+    }
+    return order
+}
+
+fn bfs_dist(Graph g, int start) -> list<int> {
+    list<int> out = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return out
+    }
+    if (start < 0 or start >= n) {
+        int j = 0
+        while (j < n) {
+            out.push(-1)
+            j += 1
+        }
+        return out
+    }
+    region {
+        ptr dist = lane_alloc(0, n * 8)
+        ptr queue = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store(dist, i * 8, -1)
+            i += 1
+        }
+        int head = 0
+        int tail = 0
+        ptr_store(dist, start * 8, 0)
+        ptr_store(queue, tail * 8, start)
+        tail += 1
+
+        while (head < tail) {
+            int u = ptr_load(queue, head * 8)
+            head += 1
+            int du = ptr_load(dist, u * 8)
+            int s = g.row_ptr[u]
+            int e = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < e) {
+                int v = g.col_idx[idx]
+                int dv = ptr_load(dist, v * 8)
+                if (dv == -1) {
+                    ptr_store(dist, v * 8, du + 1)
+                    ptr_store(queue, tail * 8, v)
+                    tail += 1
+                }
+                idx += 1
+            }
+        }
+
+        i = 0
+        while (i < n) {
+            int d = ptr_load(dist, i * 8)
+            out.push(d)
+            i += 1
+        }
+    }
+    return out
+}
+
+fn dfs(Graph g, int start) -> list<int> {
+    list<int> order = []
+    int n = g.num_nodes
+    if (n <= 0 or start < 0 or start >= n) {
+        return order
+    }
+    region {
+        ptr visited = lane_alloc(0, n * 8)
+        int stack_cap = g.col_idx.length() + n + 4
+        ptr stack = lane_alloc(0, stack_cap * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store(visited, i * 8, 0)
+            i += 1
+        }
+        int top = 0
+        ptr_store(stack, top * 8, start)
+        top += 1
+
+        while (top > 0) {
+            top -= 1
+            int u = ptr_load(stack, top * 8)
+            int seen = ptr_load(visited, u * 8)
+            if (seen != 0) {
+                skip
+            }
+            ptr_store(visited, u * 8, 1)
+            order.push(u)
+            int s = g.row_ptr[u]
+            int e = g.row_ptr[u + 1]
+            int idx = e - 1
+            while (idx >= s) {
+                int v = g.col_idx[idx]
+                int vseen = ptr_load(visited, v * 8)
+                if (vseen == 0) {
+                    ptr_store(stack, top * 8, v)
+                    top += 1
+                }
+                idx -= 1
+            }
+        }
+    }
+    return order
+}
+
+// Kahn's topological sort. Returns empty list if a cycle is detected.
+fn topo_sort(Graph g) -> list<int> {
+    list<int> order = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return order
+    }
+    if (not g.directed) {
+        return order
+    }
+    int count = 0
+    region {
+        ptr indeg = lane_alloc(0, n * 8)
+        ptr queue = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store(indeg, i * 8, 0)
+            i += 1
+        }
+        int m = g.col_idx.length()
+        int e = 0
+        while (e < m) {
+            int v = g.col_idx[e]
+            int d = ptr_load(indeg, v * 8)
+            ptr_store(indeg, v * 8, d + 1)
+            e += 1
+        }
+        int head = 0
+        int tail = 0
+        i = 0
+        while (i < n) {
+            int d = ptr_load(indeg, i * 8)
+            if (d == 0) {
+                ptr_store(queue, tail * 8, i)
+                tail += 1
+            }
+            i += 1
+        }
+        while (head < tail) {
+            int u = ptr_load(queue, head * 8)
+            head += 1
+            order.push(u)
+            count += 1
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                int dv = ptr_load(indeg, v * 8) - 1
+                ptr_store(indeg, v * 8, dv)
+                if (dv == 0) {
+                    ptr_store(queue, tail * 8, v)
+                    tail += 1
+                }
+                idx += 1
+            }
+        }
+    }
+    if (count != n) {
+        list<int> empty = []
+        return empty
+    }
+    return order
+}
+
+fn has_cycle(Graph g) -> bool {
+    int n = g.num_nodes
+    if (n <= 0) {
+        return false
+    }
+    if (g.directed) {
+        list<int> ts = topo_sort(g)
+        return ts.length() < n
+    }
+    bool found = false
+    region {
+        ptr parent = lane_alloc(0, n * 8)
+        ptr rank = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store(parent, i * 8, i)
+            ptr_store(rank, i * 8, 0)
+            i += 1
+        }
+        int u = 0
+        while (u < n and not found) {
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end and not found) {
+                int v = g.col_idx[idx]
+                if (u == v) {
+                    found = true
+                } else if (u < v) {
+                    bool merged = uf_union(parent, rank, u, v)
+                    if (not merged) {
+                        found = true
+                    }
+                }
+                idx += 1
+            }
+            u += 1
+        }
+    }
+    return found
+}
+
+// Union-Find connected components returning normalized component ID per node (0..k-1).
+fn connected_components(Graph g) -> list<int> {
+    list<int> comp = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return comp
+    }
+    region {
+        ptr parent = lane_alloc(0, n * 8)
+        ptr rank = lane_alloc(0, n * 8)
+        ptr remap = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store(parent, i * 8, i)
+            ptr_store(rank, i * 8, 0)
+            ptr_store(remap, i * 8, -1)
+            i += 1
+        }
+        int u = 0
+        while (u < n) {
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                uf_union(parent, rank, u, v)
+                idx += 1
+            }
+            u += 1
+        }
+        int next_id = 0
+        i = 0
+        while (i < n) {
+            int r = uf_find(parent, i)
+            int cid = ptr_load(remap, r * 8)
+            if (cid == -1) {
+                cid = next_id
+                ptr_store(remap, r * 8, cid)
+                next_id += 1
+            }
+            comp.push(cid)
+            i += 1
+        }
+    }
+    return comp
+}
+
+// Iterative Tarjan's Strongly Connected Components (zero recursion overflow, zero GC).
+// Returns SCC ID per node (0..num_scc-1).
+fn tarjan_scc(Graph g) -> list<int> {
+    list<int> scc_out = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return scc_out
+    }
+    region {
+        ptr disc = lane_alloc(0, n * 8)
+        ptr low = lane_alloc(0, n * 8)
+        ptr on_stack = lane_alloc(0, n * 8)
+        ptr scc_id = lane_alloc(0, n * 8)
+        ptr tstack = lane_alloc(0, n * 8)
+        ptr call_node = lane_alloc(0, n * 8)
+        ptr call_edge = lane_alloc(0, n * 8)
+
+        int i = 0
+        while (i < n) {
+            ptr_store(disc, i * 8, -1)
+            ptr_store(low, i * 8, 0)
+            ptr_store(on_stack, i * 8, 0)
+            ptr_store(scc_id, i * 8, -1)
+            i += 1
+        }
+
+        int timer = 0
+        int num_scc = 0
+        int ttop = 0
+
+        int root = 0
+        while (root < n) {
+            int rdisc = ptr_load(disc, root * 8)
+            if (rdisc != -1) {
+                root += 1
+                skip
+            }
+            int ctop = 0
+            ptr_store(disc, root * 8, timer)
+            ptr_store(low, root * 8, timer)
+            timer += 1
+            ptr_store(tstack, ttop * 8, root)
+            ttop += 1
+            ptr_store(on_stack, root * 8, 1)
+            ptr_store(call_node, ctop * 8, root)
+            ptr_store(call_edge, ctop * 8, g.row_ptr[root])
+            ctop += 1
+
+            while (ctop > 0) {
+                int top_idx = ctop - 1
+                int u = ptr_load(call_node, top_idx * 8)
+                int eidx = ptr_load(call_edge, top_idx * 8)
+                int eend = g.row_ptr[u + 1]
+                if (eidx < eend) {
+                    ptr_store(call_edge, top_idx * 8, eidx + 1)
+                    int v = g.col_idx[eidx]
+                    int vdisc = ptr_load(disc, v * 8)
+                    if (vdisc == -1) {
+                        ptr_store(disc, v * 8, timer)
+                        ptr_store(low, v * 8, timer)
+                        timer += 1
+                        ptr_store(tstack, ttop * 8, v)
+                        ttop += 1
+                        ptr_store(on_stack, v * 8, 1)
+                        ptr_store(call_node, ctop * 8, v)
+                        ptr_store(call_edge, ctop * 8, g.row_ptr[v])
+                        ctop += 1
+                    } else {
+                        int v_on = ptr_load(on_stack, v * 8)
+                        if (v_on != 0) {
+                            int lu = ptr_load(low, u * 8)
+                            if (vdisc < lu) {
+                                ptr_store(low, u * 8, vdisc)
+                            }
+                        }
+                    }
+                } else {
+                    int lu = ptr_load(low, u * 8)
+                    int du = ptr_load(disc, u * 8)
+                    if (lu == du) {
+                        while (ttop > 0) {
+                            ttop -= 1
+                            int w = ptr_load(tstack, ttop * 8)
+                            ptr_store(on_stack, w * 8, 0)
+                            ptr_store(scc_id, w * 8, num_scc)
+                            if (w == u) {
+                                stop
+                            }
+                        }
+                        num_scc += 1
+                    }
+                    ctop -= 1
+                    if (ctop > 0) {
+                        int p = ptr_load(call_node, (ctop - 1) * 8)
+                        int lp = ptr_load(low, p * 8)
+                        if (lu < lp) {
+                            ptr_store(low, p * 8, lu)
+                        }
+                    }
+                }
+            }
+            root += 1
+        }
+
+        i = 0
+        while (i < n) {
+            int sid = ptr_load(scc_id, i * 8)
+            scc_out.push(sid)
+            i += 1
+        }
+    }
+    return scc_out
+}
+
+// ============================================================================
+// 3. Peer-Reviewed Tropical Semiring & Weighted Shortest Paths (Paper 02a)
+// ============================================================================
+
+// O((V + E) log V) Dijkstra using a zero-GC binary min-heap inside `region`.
+fn dijkstra(Graph g, int start) -> list<float> {
+    list<float> out = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return out
+    }
+    float inf = graph_inf()
+    float inf_chk = graph_inf_check()
+    if (start < 0 or start >= n) {
+        int j = 0
+        while (j < n) {
+            out.push(inf)
+            j += 1
+        }
+        return out
+    }
+
+    int m = g.col_idx.length()
+    int heap_cap = m + n + 16
+
+    region {
+        ptr dist = lane_alloc(0, n * 8)
+        ptr heap_node = lane_alloc(0, heap_cap * 8)
+        ptr heap_dist = lane_alloc(0, heap_cap * 8)
+
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(dist, i * 8, inf)
+            i += 1
+        }
+        float zf = 0.0
+        ptr_store_f64(dist, start * 8, zf)
+
+        int hlen = 1
+        ptr_store(heap_node, 0, start)
+        ptr_store_f64(heap_dist, 0, zf)
+
+        while (hlen > 0) {
+            // Pop min element at index 0
+            int u = ptr_load(heap_node, 0)
+            float du = ptr_load_f64(heap_dist, 0)
+            hlen -= 1
+            if (hlen > 0) {
+                int last_n = ptr_load(heap_node, hlen * 8)
+                float last_d = ptr_load_f64(heap_dist, hlen * 8)
+                int p = 0
+                while (true) {
+                    int left = p * 2 + 1
+                    if (left >= hlen) {
+                        stop
+                    }
+                    int best = left
+                    float best_d = ptr_load_f64(heap_dist, left * 8)
+                    int right = left + 1
+                    if (right < hlen) {
+                        float rd = ptr_load_f64(heap_dist, right * 8)
+                        if (rd < best_d) {
+                            best = right
+                            best_d = rd
+                        }
+                    }
+                    if (best_d < last_d) {
+                        int bn = ptr_load(heap_node, best * 8)
+                        ptr_store(heap_node, p * 8, bn)
+                        ptr_store_f64(heap_dist, p * 8, best_d)
+                        p = best
+                    } else {
+                        stop
+                    }
+                }
+                ptr_store(heap_node, p * 8, last_n)
+                ptr_store_f64(heap_dist, p * 8, last_d)
+            }
+
+            // Lazy-deletion stale entry skip
+            float cur_du = ptr_load_f64(dist, u * 8)
+            if (du > cur_du) {
+                skip
+            }
+            if (du >= inf_chk) {
+                stop
+            }
+
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                float w = g.weights[idx]
+                float nd = du + w
+                float old_dv = ptr_load_f64(dist, v * 8)
+                if (nd < old_dv) {
+                    ptr_store_f64(dist, v * 8, nd)
+                    if (hlen < heap_cap) {
+                        int c = hlen
+                        hlen += 1
+                        while (c > 0) {
+                            int par = (c - 1) / 2
+                            float par_d = ptr_load_f64(heap_dist, par * 8)
+                            if (nd < par_d) {
+                                int par_n = ptr_load(heap_node, par * 8)
+                                ptr_store(heap_node, c * 8, par_n)
+                                ptr_store_f64(heap_dist, c * 8, par_d)
+                                c = par
+                            } else {
+                                stop
+                            }
+                        }
+                        ptr_store(heap_node, c * 8, v)
+                        ptr_store_f64(heap_dist, c * 8, nd)
+                    }
+                }
+                idx += 1
+            }
+        }
+
+        i = 0
+        while (i < n) {
+            float d = ptr_load_f64(dist, i * 8)
+            out.push(d)
+            i += 1
+        }
+    }
+    return out
+}
+
+// Bellman-Ford shortest paths (supports negative edge weights).
+fn bellman_ford(Graph g, int start) -> list<float> {
+    list<float> out = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return out
+    }
+    float inf = graph_inf()
+    float inf_chk = graph_inf_check()
+    float zf = 0.0
+    if (start < 0 or start >= n) {
+        int j = 0
+        while (j < n) {
+            out.push(inf)
+            j += 1
+        }
+        return out
+    }
+    region {
+        ptr dist = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(dist, i * 8, inf)
+            i += 1
+        }
+        ptr_store_f64(dist, start * 8, zf)
+
+        int iter = 0
+        while (iter < n - 1) {
+            bool changed = false
+            int u = 0
+            while (u < n) {
+                float du = ptr_load_f64(dist, u * 8)
+                if (du < inf_chk) {
+                    int s = g.row_ptr[u]
+                    int end = g.row_ptr[u + 1]
+                    int idx = s
+                    while (idx < end) {
+                        int v = g.col_idx[idx]
+                        float w = g.weights[idx]
+                        float nd = du + w
+                        float old_dv = ptr_load_f64(dist, v * 8)
+                        if (nd < old_dv) {
+                            ptr_store_f64(dist, v * 8, nd)
+                            changed = true
+                        }
+                        idx += 1
+                    }
+                }
+                u += 1
+            }
+            if (not changed) {
+                stop
+            }
+            iter += 1
+        }
+
+        i = 0
+        while (i < n) {
+            float d = ptr_load_f64(dist, i * 8)
+            out.push(d)
+            i += 1
+        }
+    }
+    return out
+}
+
+// Returns true if a negative-weight cycle is reachable from `start`.
+fn has_negative_cycle(Graph g, int start) -> bool {
+    int n = g.num_nodes
+    if (n <= 0 or start < 0 or start >= n) {
+        return false
+    }
+    float inf = graph_inf()
+    float inf_chk = graph_inf_check()
+    float zf = 0.0
+    bool neg = false
+    region {
+        ptr dist = lane_alloc(0, n * 8)
+        int i = 0
+        while (i < n) {
+            ptr_store_f64(dist, i * 8, inf)
+            i += 1
+        }
+        ptr_store_f64(dist, start * 8, zf)
+
+        int iter = 0
+        while (iter < n - 1) {
+            bool changed = false
+            int u = 0
+            while (u < n) {
+                float du = ptr_load_f64(dist, u * 8)
+                if (du < inf_chk) {
+                    int s = g.row_ptr[u]
+                    int end = g.row_ptr[u + 1]
+                    int idx = s
+                    while (idx < end) {
+                        int v = g.col_idx[idx]
+                        float w = g.weights[idx]
+                        float nd = du + w
+                        float old_dv = ptr_load_f64(dist, v * 8)
+                        if (nd < old_dv) {
+                            ptr_store_f64(dist, v * 8, nd)
+                            changed = true
+                        }
+                        idx += 1
+                    }
+                }
+                u += 1
+            }
+            if (not changed) {
+                stop
+            }
+            iter += 1
+        }
+
+        int u = 0
+        while (u < n and not neg) {
+            float du = ptr_load_f64(dist, u * 8)
+            if (du < inf_chk) {
+                int s = g.row_ptr[u]
+                int end = g.row_ptr[u + 1]
+                int idx = s
+                while (idx < end) {
+                    int v = g.col_idx[idx]
+                    float w = g.weights[idx]
+                    float dv = ptr_load_f64(dist, v * 8)
+                    if (du + w < dv) {
+                        neg = true
+                        stop
+                    }
+                    idx += 1
+                }
+            }
+            u += 1
+        }
+    }
+    return neg
+}
+
+// Tropical (min, +) semiring all-pairs shortest path matrix (Floyd-Warshall)
+// computed in a flat `region` f64 buffer. Returns row-major list of length n*n.
+fn tropical_apsp(Graph g) -> list<float> {
+    list<float> out = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return out
+    }
+    float inf = graph_inf()
+    float inf_chk = graph_inf_check()
+    int total = n * n
+
+    region {
+        ptr mat = lane_alloc(0, total * 8)
+        int idx = 0
+        while (idx < total) {
+            ptr_store_f64(mat, idx * 8, inf)
+            idx += 1
+        }
+        float zf = 0.0
+        int u = 0
+        while (u < n) {
+            ptr_store_f64(mat, (u * n + u) * 8, zf)
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int e = s
+            while (e < end) {
+                int v = g.col_idx[e]
+                float w = g.weights[e]
+                int off = (u * n + v) * 8
+                float cur = ptr_load_f64(mat, off)
+                if (w < cur) {
+                    ptr_store_f64(mat, off, w)
+                }
+                e += 1
+            }
+            u += 1
+        }
+
+        // Tropical matrix closure: D[i,j] = min(D[i,j], D[i,k] + D[k,j])
+        int k = 0
+        while (k < n) {
+            int i = 0
+            while (i < n) {
+                float dik = ptr_load_f64(mat, (i * n + k) * 8)
+                if (dik < inf_chk) {
+                    int row_i = i * n
+                    int row_k = k * n
+                    int j = 0
+                    while (j < n) {
+                        float dkj = ptr_load_f64(mat, (row_k + j) * 8)
+                        if (dkj < inf_chk) {
+                            float cand = dik + dkj
+                            int off_ij = (row_i + j) * 8
+                            float dij = ptr_load_f64(mat, off_ij)
+                            if (cand < dij) {
+                                ptr_store_f64(mat, off_ij, cand)
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+            k += 1
+        }
+
+        idx = 0
+        while (idx < total) {
+            float d = ptr_load_f64(mat, idx * 8)
+            out.push(d)
+            idx += 1
+        }
+    }
+    return out
+}
+
+// ============================================================================
+// 4. Optimization, Flow & Parallel Centrality
+// ============================================================================
+
+// Bottom-up iterative mergesort of edge arrays (eu, ev, ew) inside a `region`.
+// Guarantees O(E log E) worst-case with zero recursion and zero GC.
+fn sort_edges_region(ptr eu, ptr ev, ptr ew, ptr tu, ptr tv, ptr tw, int m) {
+    int width = 1
+    while (width < m) {
+        int lo = 0
+        while (lo < m) {
+            int mid = lo + width
+            if (mid > m) {
+                mid = m
+            }
+            int hi = lo + width * 2
+            if (hi > m) {
+                hi = m
+            }
+            int i = lo
+            int j = mid
+            int k = lo
+            while (i < mid and j < hi) {
+                float wi = ptr_load_f64(ew, i * 8)
+                float wj = ptr_load_f64(ew, j * 8)
+                if (wi <= wj) {
+                    ptr_store(tu, k * 8, ptr_load(eu, i * 8))
+                    ptr_store(tv, k * 8, ptr_load(ev, i * 8))
+                    ptr_store_f64(tw, k * 8, wi)
+                    i += 1
+                } else {
+                    ptr_store(tu, k * 8, ptr_load(eu, j * 8))
+                    ptr_store(tv, k * 8, ptr_load(ev, j * 8))
+                    ptr_store_f64(tw, k * 8, wj)
+                    j += 1
+                }
+                k += 1
+            }
+            while (i < mid) {
+                ptr_store(tu, k * 8, ptr_load(eu, i * 8))
+                ptr_store(tv, k * 8, ptr_load(ev, i * 8))
+                ptr_store_f64(tw, k * 8, ptr_load_f64(ew, i * 8))
+                i += 1
+                k += 1
+            }
+            while (j < hi) {
+                ptr_store(tu, k * 8, ptr_load(eu, j * 8))
+                ptr_store(tv, k * 8, ptr_load(ev, j * 8))
+                ptr_store_f64(tw, k * 8, ptr_load_f64(ew, j * 8))
+                j += 1
+                k += 1
+            }
+            lo = hi
+        }
+        int c = 0
+        while (c < m) {
+            ptr_store(eu, c * 8, ptr_load(tu, c * 8))
+            ptr_store(ev, c * 8, ptr_load(tv, c * 8))
+            ptr_store_f64(ew, c * 8, ptr_load_f64(tw, c * 8))
+            c += 1
+        }
+        width = width * 2
+    }
+}
+
+fn kruskal_mst_weight(Graph g) -> float {
+    int n = g.num_nodes
+    if (n <= 1) {
+        return 0.0
+    }
+    int raw_m = g.col_idx.length()
+    if (raw_m == 0) {
+        return 0.0
+    }
+    float total_w = 0.0
+    region {
+        ptr eu = lane_alloc(0, raw_m * 8)
+        ptr ev = lane_alloc(0, raw_m * 8)
+        ptr ew = lane_alloc(0, raw_m * 8)
+        ptr tu = lane_alloc(0, raw_m * 8)
+        ptr tv = lane_alloc(0, raw_m * 8)
+        ptr tw = lane_alloc(0, raw_m * 8)
+        ptr parent = lane_alloc(0, n * 8)
+        ptr rank = lane_alloc(0, n * 8)
+
+        int m = 0
+        int u = 0
+        while (u < n) {
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                if (g.directed or u < v) {
+                    ptr_store(eu, m * 8, u)
+                    ptr_store(ev, m * 8, v)
+                    ptr_store_f64(ew, m * 8, g.weights[idx])
+                    m += 1
+                }
+                idx += 1
+            }
+            u += 1
+        }
+
+        if (m > 1) {
+            sort_edges_region(eu, ev, ew, tu, tv, tw, m)
+        }
+
+        int i = 0
+        while (i < n) {
+            ptr_store(parent, i * 8, i)
+            ptr_store(rank, i * 8, 0)
+            i += 1
+        }
+
+        int picked = 0
+        int e = 0
+        while (e < m and picked < n - 1) {
+            int a = ptr_load(eu, e * 8)
+            int b = ptr_load(ev, e * 8)
+            if (uf_union(parent, rank, a, b)) {
+                total_w += ptr_load_f64(ew, e * 8)
+                picked += 1
+            }
+            e += 1
+        }
+    }
+    return total_w
+}
+
+// Returns flat list [u0, v0, u1, v1, ...] of selected MST edges.
+fn kruskal_mst_edges(Graph g) -> list<int> {
+    list<int> edges_out = []
+    int n = g.num_nodes
+    if (n <= 1) {
+        return edges_out
+    }
+    int raw_m = g.col_idx.length()
+    if (raw_m == 0) {
+        return edges_out
+    }
+    region {
+        ptr eu = lane_alloc(0, raw_m * 8)
+        ptr ev = lane_alloc(0, raw_m * 8)
+        ptr ew = lane_alloc(0, raw_m * 8)
+        ptr tu = lane_alloc(0, raw_m * 8)
+        ptr tv = lane_alloc(0, raw_m * 8)
+        ptr tw = lane_alloc(0, raw_m * 8)
+        ptr parent = lane_alloc(0, n * 8)
+        ptr rank = lane_alloc(0, n * 8)
+
+        int m = 0
+        int u = 0
+        while (u < n) {
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                if (g.directed or u < v) {
+                    ptr_store(eu, m * 8, u)
+                    ptr_store(ev, m * 8, v)
+                    ptr_store_f64(ew, m * 8, g.weights[idx])
+                    m += 1
+                }
+                idx += 1
+            }
+            u += 1
+        }
+
+        if (m > 1) {
+            sort_edges_region(eu, ev, ew, tu, tv, tw, m)
+        }
+
+        int i = 0
+        while (i < n) {
+            ptr_store(parent, i * 8, i)
+            ptr_store(rank, i * 8, 0)
+            i += 1
+        }
+
+        int picked = 0
+        int e = 0
+        while (e < m and picked < n - 1) {
+            int a = ptr_load(eu, e * 8)
+            int b = ptr_load(ev, e * 8)
+            if (uf_union(parent, rank, a, b)) {
+                edges_out.push(a)
+                edges_out.push(b)
+                picked += 1
+            }
+            e += 1
+        }
+    }
+    return edges_out
+}
+
+// PageRank power iteration on CSR with exact dangling-node mass redistribution
+// and `wave`-parallel pull-based SpMV for large graphs.
+fn pagerank(Graph g, float damping, int iters) -> list<float> {
+    list<float> out = []
+    int n = g.num_nodes
+    if (n <= 0) {
+        return out
+    }
+    float nf = cast(n, float)
+    float init_val = 1.0 / nf
+    if (iters <= 0) {
+        int j = 0
+        while (j < n) {
+            out.push(init_val)
+            j += 1
+        }
+        return out
+    }
+
+    int m = g.col_idx.length()
+    int m_cap = m
+    if (m_cap < 1) {
+        m_cap = 1
+    }
+
+    region {
+        // Build transpose (incoming-edge) CSR for lock-free pull-based SpMV
+        ptr out_deg = lane_alloc(0, n * 8)
+        ptr in_cnt = lane_alloc(0, (n + 1) * 8)
+        ptr in_rptr = lane_alloc(0, (n + 1) * 8)
+        ptr in_cur = lane_alloc(0, (n + 1) * 8)
+        ptr in_col = lane_alloc(0, m_cap * 8)
+
+        ptr rank_a = lane_alloc(0, n * 8)
+        ptr rank_b = lane_alloc(0, n * 8)
+        ptr scaled = lane_alloc(0, n * 8)
+
+        int i = 0
+        while (i <= n) {
+            ptr_store(in_cnt, i * 8, 0)
+            i += 1
+        }
+
+        i = 0
+        while (i < n) {
+            int s = g.row_ptr[i]
+            int end = g.row_ptr[i + 1]
+            ptr_store(out_deg, i * 8, end - s)
+            ptr_store_f64(rank_a, i * 8, init_val)
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                int cv = ptr_load(in_cnt, v * 8)
+                ptr_store(in_cnt, v * 8, cv + 1)
+                idx += 1
+            }
+            i += 1
+        }
+
+        int sum = 0
+        i = 0
+        while (i <= n) {
+            ptr_store(in_rptr, i * 8, sum)
+            ptr_store(in_cur, i * 8, sum)
+            sum += ptr_load(in_cnt, i * 8)
+            i += 1
+        }
+
+        i = 0
+        while (i < n) {
+            int s = g.row_ptr[i]
+            int end = g.row_ptr[i + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                int pos = ptr_load(in_cur, v * 8)
+                ptr_store(in_cur, v * 8, pos + 1)
+                ptr_store(in_col, pos * 8, i)
+                idx += 1
+            }
+            i += 1
+        }
+
+        float teleport = (1.0 - damping) / nf
+        bool use_wave = (n >= 2048 and m >= 4096)
+        int ntiles = 8
+        bool cur_is_a = true
+
+        int it = 0
+        while (it < iters) {
+            ptr r_cur = rank_a
+            ptr r_nxt = rank_b
+            if (not cur_is_a) {
+                r_cur = rank_b
+                r_nxt = rank_a
+            }
+
+            float dangling = 0.0
+            i = 0
+            while (i < n) {
+                float rv = ptr_load_f64(r_cur, i * 8)
+                int deg = ptr_load(out_deg, i * 8)
+                if (deg == 0) {
+                    dangling += rv
+                    float zf = 0.0
+                    ptr_store_f64(scaled, i * 8, zf)
+                } else {
+                    ptr_store_f64(scaled, i * 8, rv / cast(deg, float))
+                }
+                i += 1
+            }
+
+            float base = teleport + (damping * dangling) / nf
+
+            if (use_wave) {
+                // Lock-free wave-parallel pull-based SpMV across disjoint node ranges
+                wave (tid in 0..ntiles) {
+                    int lo = (tid * n) / ntiles
+                    int hi = ((tid + 1) * n) / ntiles
+                    int node = lo
+                    while (node < hi) {
+                        int st = ptr_load(in_rptr, node * 8)
+                        int en = ptr_load(in_rptr, (node + 1) * 8)
+                        float acc = 0.0
+                        int pe = st
+                        while (pe < en) {
+                            int src_n = ptr_load(in_col, pe * 8)
+                            acc += ptr_load_f64(scaled, src_n * 8)
+                            pe += 1
+                        }
+                        ptr_store_f64(r_nxt, node * 8, base + damping * acc)
+                        node += 1
+                    }
+                }
+            } else {
+                int node = 0
+                while (node < n) {
+                    int st = ptr_load(in_rptr, node * 8)
+                    int en = ptr_load(in_rptr, (node + 1) * 8)
+                    float acc = 0.0
+                    int pe = st
+                    while (pe < en) {
+                        int src_n = ptr_load(in_col, pe * 8)
+                        acc += ptr_load_f64(scaled, src_n * 8)
+                        pe += 1
+                    }
+                    ptr_store_f64(r_nxt, node * 8, base + damping * acc)
+                    node += 1
+                }
+            }
+
+            cur_is_a = not cur_is_a
+            it += 1
+        }
+
+        ptr final_buf = rank_a
+        if (not cur_is_a) {
+            final_buf = rank_b
+        }
+        i = 0
+        while (i < n) {
+            float val = ptr_load_f64(final_buf, i * 8)
+            out.push(val)
+            i += 1
+        }
+    }
+    return out
+}
+
+// Iterative Dinic's Max-Flow algorithm on a zero-GC `region` residual network.
+fn max_flow(Graph g, int source, int sink) -> float {
+    int n = g.num_nodes
+    if (n <= 0 or source < 0 or source >= n or sink < 0 or sink >= n) {
+        return 0.0
+    }
+    if (source == sink) {
+        return 0.0
+    }
+    int raw_m = g.col_idx.length()
+    if (raw_m == 0) {
+        return 0.0
+    }
+
+    float flow = 0.0
+    float eps = 1.0e-12
+    float inf = graph_inf()
+    int max_edges = raw_m * 2 + 2
+
+    region {
+        ptr head = lane_alloc(0, n * 8)
+        ptr level = lane_alloc(0, n * 8)
+        ptr work = lane_alloc(0, n * 8)
+        ptr queue = lane_alloc(0, n * 8)
+
+        ptr to = lane_alloc(0, max_edges * 8)
+        ptr nxt = lane_alloc(0, max_edges * 8)
+        ptr cap = lane_alloc(0, max_edges * 8)
+
+        ptr st_node = lane_alloc(0, n * 8)
+        ptr st_edge = lane_alloc(0, n * 8)
+        ptr st_pushed = lane_alloc(0, n * 8)
+
+        int i = 0
+        while (i < n) {
+            ptr_store(head, i * 8, -1)
+            i += 1
+        }
+
+        // Build paired forward/reverse residual edges (e and e^1)
+        int ecnt = 0
+        int u = 0
+        while (u < n) {
+            int s = g.row_ptr[u]
+            int end = g.row_ptr[u + 1]
+            int idx = s
+            while (idx < end) {
+                int v = g.col_idx[idx]
+                float w = g.weights[idx]
+                if (w > 0.0 and u != v) {
+                    // Forward edge
+                    ptr_store(to, ecnt * 8, v)
+                    ptr_store(nxt, ecnt * 8, ptr_load(head, u * 8))
+                    ptr_store_f64(cap, ecnt * 8, w)
+                    ptr_store(head, u * 8, ecnt)
+                    ecnt += 1
+                    // Reverse edge (capacity 0 initially)
+                    ptr_store(to, ecnt * 8, u)
+                    ptr_store(nxt, ecnt * 8, ptr_load(head, v * 8))
+                    float zf = 0.0
+                    ptr_store_f64(cap, ecnt * 8, zf)
+                    ptr_store(head, v * 8, ecnt)
+                    ecnt += 1
+                }
+                idx += 1
+            }
+            u += 1
+        }
+
+        while (true) {
+            // BFS to build level graph
+            i = 0
+            while (i < n) {
+                ptr_store(level, i * 8, -1)
+                i += 1
+            }
+            int qh = 0
+            int qt = 0
+            ptr_store(level, source * 8, 0)
+            ptr_store(queue, qt * 8, source)
+            qt += 1
+
+            while (qh < qt) {
+                int cur = ptr_load(queue, qh * 8)
+                qh += 1
+                int lcur = ptr_load(level, cur * 8)
+                int e = ptr_load(head, cur * 8)
+                while (e != -1) {
+                    float ce = ptr_load_f64(cap, e * 8)
+                    int dst = ptr_load(to, e * 8)
+                    int ldst = ptr_load(level, dst * 8)
+                    if (ce > eps and ldst == -1) {
+                        ptr_store(level, dst * 8, lcur + 1)
+                        ptr_store(queue, qt * 8, dst)
+                        qt += 1
+                    }
+                    e = ptr_load(nxt, e * 8)
+                }
+            }
+
+            if (ptr_load(level, sink * 8) == -1) {
+                stop
+            }
+
+            i = 0
+            while (i < n) {
+                ptr_store(work, i * 8, ptr_load(head, i * 8))
+                i += 1
+            }
+
+            // Iterative DFS blocking-flow augmentation
+            while (true) {
+                int sp = 0
+                ptr_store(st_node, 0, source)
+                ptr_store(st_edge, 0, -1)
+                ptr_store_f64(st_pushed, 0, inf)
+
+                bool augmented = false
+                while (sp >= 0) {
+                    int cur = ptr_load(st_node, sp * 8)
+                    if (cur == sink) {
+                        augmented = true
+                        stop
+                    }
+                    int e = ptr_load(work, cur * 8)
+                    int lcur = ptr_load(level, cur * 8)
+                    bool advanced = false
+                    while (e != -1) {
+                        float ce = ptr_load_f64(cap, e * 8)
+                        int dst = ptr_load(to, e * 8)
+                        int ldst = ptr_load(level, dst * 8)
+                        if (ce > eps and ldst == lcur + 1) {
+                            ptr_store(work, cur * 8, e)
+                            float pflow = ptr_load_f64(st_pushed, sp * 8)
+                            float next_p = pflow
+                            if (ce < next_p) {
+                                next_p = ce
+                            }
+                            sp += 1
+                            ptr_store(st_node, sp * 8, dst)
+                            ptr_store(st_edge, sp * 8, e)
+                            ptr_store_f64(st_pushed, sp * 8, next_p)
+                            advanced = true
+                            stop
+                        }
+                        e = ptr_load(nxt, e * 8)
+                    }
+                    if (not advanced) {
+                        ptr_store(work, cur * 8, -1)
+                        ptr_store(level, cur * 8, -1)
+                        sp -= 1
+                    }
+                }
+
+                if (not augmented) {
+                    stop
+                }
+
+                float bottle = ptr_load_f64(st_pushed, sp * 8)
+                if (bottle <= eps) {
+                    stop
+                }
+                flow += bottle
+                int k = sp
+                while (k > 0) {
+                    int e = ptr_load(st_edge, k * 8)
+                    int rev = e ^ 1
+                    float c_fwd = ptr_load_f64(cap, e * 8)
+                    float c_rev = ptr_load_f64(cap, rev * 8)
+                    ptr_store_f64(cap, e * 8, c_fwd - bottle)
+                    ptr_store_f64(cap, rev * 8, c_rev + bottle)
+                    k -= 1
+                }
+            }
+        }
+    }
+    return flow
+}

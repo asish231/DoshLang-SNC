@@ -1,0 +1,212 @@
+// Comprehensive unit test suite for `packages/stats/stats.sn`
+
+use std.test
+use std.math
+use stats.stats
+
+fn main() {
+    // 1. Descriptive stats (single-pass Welford + Kahan summation)
+    list<float> xs = []
+    xs.push(2.0)
+    xs.push(4.0)
+    xs.push(4.0)
+    xs.push(4.0)
+    xs.push(5.0)
+    xs.push(5.0)
+    xs.push(7.0)
+    xs.push(9.0)
+
+    assert_true(approx_eq(sum_kahan(xs), 40.0, 1e-12))
+    assert_true(approx_eq(mean(xs), 5.0, 1e-12))
+    assert_true(approx_eq(min_val(xs), 2.0, 1e-12))
+    assert_true(approx_eq(max_val(xs), 9.0, 1e-12))
+    assert_true(approx_eq(pvariance(xs), 4.0, 1e-12))
+    assert_true(approx_eq(pstdev(xs), 2.0, 1e-12))
+    float exp_var = 4.571428571428571
+    assert_true(approx_eq(variance(xs), exp_var, 1e-12))
+    assert_true(approx_eq(stdev(xs), sqrt(exp_var), 1e-12))
+
+    // Symmetric dataset should have skewness ~ 0
+    list<float> sym = []
+    sym.push(1.0)
+    sym.push(2.0)
+    sym.push(3.0)
+    sym.push(4.0)
+    sym.push(5.0)
+    assert_true(approx_eq(skewness(sym), 0.0, 1e-12))
+    // scipy.stats.kurtosis([1,2,3,4,5]) = -1.3
+    assert_true(approx_eq(kurtosis(sym), -1.3, 1e-12))
+
+    // Kahan summation stability test: 1e10 + 10000 * 1e-5 - 1e10 = 0.1
+    list<float> kxs = []
+    kxs.push(1e10)
+    int ki = 0
+    while (ki < 10000) {
+        kxs.push(1e-5)
+        ki += 1
+    }
+    kxs.push(-1e10)
+    assert_true(approx_eq(sum_kahan(kxs), 0.1, 1e-6))
+
+    // 2. Order statistics (region-allocated merge sort)
+    list<float> u = []
+    u.push(7.0)
+    u.push(1.0)
+    u.push(9.0)
+    u.push(3.0)
+    u.push(5.0)
+    u.push(2.0)
+    list<float> sorted_u = sort_floats(u)
+    assert_true(approx_eq(sorted_u[0], 1.0, 1e-12))
+    assert_true(approx_eq(sorted_u[5], 9.0, 1e-12))
+    assert_true(approx_eq(median(u), 4.0, 1e-12))
+    assert_true(approx_eq(quantile(u, 0.0), 1.0, 1e-12))
+    assert_true(approx_eq(quantile(u, 1.0), 9.0, 1e-12))
+    assert_true(approx_eq(quantile(u, 0.25), 2.25, 1e-12))
+    assert_true(approx_eq(quantile(u, 0.75), 6.5, 1e-12))
+    assert_true(approx_eq(iqr(u), 4.25, 1e-12))
+    assert_true(approx_eq(mad(u), 2.5, 1e-12))
+    assert_true(approx_eq(percentile_rank(u, 5.0), 66.66666666666666, 1e-9))
+
+    // 3. Streaming WelfordAccumulator + Chan's parallel merge
+    WelfordAccumulator a1 = new_welford()
+    WelfordAccumulator a2 = new_welford()
+    int wi = 0
+    while (wi < 4) {
+        a1.push(xs[wi])
+        wi += 1
+    }
+    while (wi < 8) {
+        a2.push(xs[wi])
+        wi += 1
+    }
+    a1.merge(a2)
+    assert_eq_int(a1.n(), 8)
+    assert_true(approx_eq(a1.mean(), 5.0, 1e-12))
+    assert_true(approx_eq(a1.variance(), variance(xs), 1e-12))
+    assert_true(approx_eq(a1.pvariance(), pvariance(xs), 1e-12))
+    assert_true(approx_eq(a1.stdev(), stdev(xs), 1e-12))
+    assert_true(approx_eq(a1.pstdev(), pstdev(xs), 1e-12))
+    assert_true(approx_eq(a1.min_val(), 2.0, 1e-12))
+    assert_true(approx_eq(a1.max_val(), 9.0, 1e-12))
+
+    // 4. Bivariate & correlation (covariance, pearson_r, spearman_r with ties)
+    list<float> cx = []
+    list<float> cy = []
+    cx.push(1.0)
+    cx.push(2.0)
+    cx.push(2.0)
+    cx.push(4.0)
+    cx.push(5.0)
+    cy.push(10.0)
+    cy.push(20.0)
+    cy.push(25.0)
+    cy.push(30.0)
+    cy.push(50.0)
+    assert_true(covariance(cx, cy) > 0.0)
+    assert_true(pearson_r(cx, cy) > 0.94)
+    assert_true(approx_eq(spearman_r(cx, cy), 0.9746794344808963, 1e-9))
+
+    // 5. Special functions & probability distributions
+    assert_true(approx_eq(log_gamma(5.0), ln(24.0), 1e-12))
+    assert_true(approx_eq(log_gamma(0.5), 0.5 * ln(pi()), 1e-12))
+    assert_true(approx_eq(normal_pdf(0.0, 0.0, 1.0), 0.3989422804014327, 1e-12))
+    assert_true(approx_eq(normal_cdf(0.0, 0.0, 1.0), 0.5, 1e-12))
+    assert_true(approx_eq(normal_cdf(1.959963984540054, 0.0, 1.0), 0.975, 1e-7))
+    assert_true(approx_eq(normal_ppf(0.975, 0.0, 1.0), 1.959963984540054, 1e-7))
+    float p01_expected = 5.347304251918318
+    assert_true(approx_eq(normal_ppf(0.01, 10.0, 2.0), p01_expected, 1e-6))
+
+    // Roundtrip normal_cdf(normal_ppf(p)) == p
+    assert_true(approx_eq(normal_cdf(normal_ppf(0.15, 3.0, 4.0), 3.0, 4.0), 0.15, 1e-7))
+    assert_true(approx_eq(normal_cdf(normal_ppf(0.99, -2.0, 0.5), -2.0, 0.5), 0.99, 1e-7))
+
+    // Student's t
+    assert_true(approx_eq(t_cdf(0.0, 10.0), 0.5, 1e-12))
+    assert_true(approx_eq(t_cdf(2.2281388519649385, 10.0), 0.975, 1e-7))
+    assert_true(approx_eq(t_pdf(0.0, 1.0), 1.0 / pi(), 1e-10))
+
+    // Chi-squared
+    assert_true(approx_eq(chi2_cdf(3.841458820694124, 1.0), 0.95, 1e-7))
+    assert_true(approx_eq(chi2_cdf(11.070497693516351, 5.0), 0.95, 1e-7))
+    assert_true(approx_eq(chi2_pdf(2.0, 2.0), 0.5 * exp(-1.0), 1e-10))
+
+    // Exponential & Uniform
+    assert_true(approx_eq(exponential_pdf(1.0, 2.0), 2.0 * exp(-2.0), 1e-12))
+    assert_true(approx_eq(exponential_cdf(1.0, 2.0), 1.0 - exp(-2.0), 1e-12))
+    assert_true(approx_eq(exponential_ppf(0.5, 2.0), ln2() / 2.0, 1e-12))
+    assert_true(approx_eq(uniform_pdf(2.5, 1.0, 5.0), 0.25, 1e-12))
+    assert_true(approx_eq(uniform_cdf(2.5, 1.0, 5.0), 0.375, 1e-12))
+
+    // Binomial & Poisson
+    assert_true(approx_eq(binomial_pmf(3, 10, 0.3), 0.266827932, 1e-8))
+    assert_true(approx_eq(binomial_cdf(3, 10, 0.3), 0.6496107184, 1e-8))
+    assert_true(approx_eq(poisson_pmf(3, 2.5), 0.21376301724973645, 1e-8))
+    assert_true(approx_eq(poisson_cdf(3, 2.5), 0.7575761331330662, 1e-8))
+
+    // 6. Hypothesis tests & regression
+    TestResult t1 = t_test_1samp(xs, 5.0)
+    assert_true(approx_eq(t1.stat, 0.0, 1e-12))
+    assert_true(approx_eq(t1.p_value, 1.0, 1e-12))
+    assert_true(approx_eq(t1.df, 7.0, 1e-12))
+
+    list<float> ys = []
+    ys.push(1.0)
+    ys.push(1.5)
+    ys.push(2.0)
+    ys.push(2.2)
+    ys.push(2.8)
+    ys.push(3.0)
+    TestResult tw = t_test_welch(xs, ys)
+    assert_true(tw.stat > 2.5)
+    assert_true(tw.p_value < 0.05)
+
+    list<float> obs = []
+    list<float> exp_f = []
+    obs.push(22.0)
+    obs.push(18.0)
+    obs.push(20.0)
+    exp_f.push(20.0)
+    exp_f.push(20.0)
+    exp_f.push(20.0)
+    TestResult gof = chi2_gof(obs, exp_f)
+    assert_true(approx_eq(gof.stat, 0.4, 1e-12))
+    assert_true(approx_eq(gof.df, 2.0, 1e-12))
+    assert_true(gof.p_value > 0.8)
+
+    // OLS fit: y = 3.0 + 2.0 * x (exact line)
+    list<float> rx = []
+    list<float> ry = []
+    int ri = 0
+    while (ri < 10) {
+        float fx = cast(ri, float)
+        rx.push(fx)
+        ry.push(3.0 + 2.0 * fx)
+        ri += 1
+    }
+    OlsResult ols = ols_fit(rx, ry)
+    assert_true(approx_eq(ols.slope, 2.0, 1e-12))
+    assert_true(approx_eq(ols.intercept, 3.0, 1e-12))
+    assert_true(approx_eq(ols.r_squared, 1.0, 1e-12))
+    assert_true(approx_eq(ols.std_err, 0.0, 1e-12))
+    assert_true(approx_eq(ols_predict(ols, 10.0), 23.0, 1e-12))
+
+    // Ridge shrinks slope toward 0
+    OlsResult ridge = ridge_simple(rx, ry, 10.0)
+    assert_true(ridge.slope > 0.0 and ridge.slope < ols.slope)
+
+    // 7. Wave-parallel deterministic bootstrap CI
+    BootstrapCI ci1 = bootstrap_mean_ci_wave(xs, 200, 0.05, 42)
+    BootstrapCI ci2 = bootstrap_mean_ci_wave(xs, 200, 0.05, 42)
+    assert_eq_int(ci1.n_resamples, 200)
+    assert_true(ci1.ci_low < ci1.estimate and ci1.estimate < ci1.ci_high)
+    assert_true(approx_eq(ci1.ci_low, ci2.ci_low, 1e-12))
+    assert_true(approx_eq(ci1.ci_high, ci2.ci_high, 1e-12))
+
+    // 8. Contract-checked variants
+    list<float> checked_xs = sort_floats(xs)
+    assert_true(approx_eq(quantile_checked(checked_xs, 50), 4.5, 1e-12))
+    assert_true(approx_eq(normal_ppf_checked(50, 10.0, 2.0), 10.0, 1e-12))
+
+    print("stats_test: ALL PASSED")
+}

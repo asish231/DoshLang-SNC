@@ -1,0 +1,903 @@
+// SemVer 2.0.0 parsing, validation, comparison, range matching, sorting,
+// and chunked parallel batch processing for SNlang.
+
+// =========================================================================
+// Pure byte-level helpers (@pure)
+// =========================================================================
+
+@pure
+fn _sv_is_digit(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn _sv_is_alpha(int b) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+@pure
+fn _sv_is_ident_char(int b) -> bool {
+    // [0-9A-Za-z-]
+    return _sv_is_digit(b) or _sv_is_alpha(b) or b == 45
+}
+
+@pure
+fn _sv_is_space(int b) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+@pure
+fn _sv_cmp_int(int a, int b) -> int {
+    if (a < b) {
+        return -1
+    }
+    if (a > b) {
+        return 1
+    }
+    return 0
+}
+
+@pure
+fn _sv_slice_bytes(ptr ba, int lo, int hi) -> str {
+    int cap = hi - lo
+    if (cap <= 0) {
+        return ""
+    }
+    ptr sb = sb_new(cap)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+@pure
+fn _sv_parse_uint_slice(ptr ba, int lo, int hi) -> int {
+    int acc = 0
+    int i = lo
+    while (i < hi) {
+        acc = acc * 10 + (bytearray_get(ba, i) - 48)
+        i += 1
+    }
+    return acc
+}
+
+fn _sv_is_all_digits(str s) -> bool {
+    int n = s.length()
+    if (n == 0) {
+        return false
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+    int i = 0
+    while (i < n) {
+        if (not _sv_is_digit(bytearray_get(ba, i))) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn _sv_parse_int_str(str s) -> int {
+    int n = s.length()
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+    return _sv_parse_uint_slice(ba, 0, n)
+}
+
+fn _sv_trim(str s) -> str {
+    int n = s.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+    int lo = 0
+    while (lo < n and _sv_is_space(bytearray_get(ba, lo))) {
+        lo += 1
+    }
+    int hi = n
+    while (hi > lo and _sv_is_space(bytearray_get(ba, hi - 1))) {
+        hi -= 1
+    }
+    if (lo == 0 and hi == n) {
+        return s
+    }
+    return _sv_slice_bytes(ba, lo, hi)
+}
+
+fn _sv_cmp_ascii_str(str a, str b) -> int {
+    int na = a.length()
+    int nb = b.length()
+    ptr ba_a = bytearray_new(na)
+    bytearray_append_str(ba_a, a)
+    ptr ba_b = bytearray_new(nb)
+    bytearray_append_str(ba_b, b)
+    int limit = na
+    if (nb < limit) {
+        limit = nb
+    }
+    int i = 0
+    while (i < limit) {
+        int ca = bytearray_get(ba_a, i)
+        int cb = bytearray_get(ba_b, i)
+        if (ca < cb) {
+            return -1
+        }
+        if (ca > cb) {
+            return 1
+        }
+        i += 1
+    }
+    return _sv_cmp_int(na, nb)
+}
+
+// =========================================================================
+// Blueprint SemVer
+// =========================================================================
+
+blueprint SemVer {
+    int major
+    int minor
+    int patch
+    str prerelease
+    str build
+
+    fn to_str() -> str {
+        str core = cast(self.major, str) + "." + cast(self.minor, str) + "." + cast(self.patch, str)
+        if (self.prerelease.length() > 0) {
+            core = core + "-" + self.prerelease
+        }
+        if (self.build.length() > 0) {
+            core = core + "+" + self.build
+        }
+        return core
+    }
+
+    fn is_prerelease() -> bool {
+        return self.prerelease.length() > 0
+    }
+
+    fn bump_major() -> SemVer {
+        new SemVer next_v(major: self.major + 1, minor: 0, patch: 0, prerelease: "", build: "")
+        return next_v
+    }
+
+    fn bump_minor() -> SemVer {
+        new SemVer next_v(major: self.major, minor: self.minor + 1, patch: 0, prerelease: "", build: "")
+        return next_v
+    }
+
+    fn bump_patch() -> SemVer {
+        new SemVer next_v(major: self.major, minor: self.minor, patch: self.patch + 1, prerelease: "", build: "")
+        return next_v
+    }
+}
+
+fn semver_new(int maj, int min, int pat, str pre, str bld) -> SemVer {
+    new SemVer v(major: maj, minor: min, patch: pat, prerelease: pre, build: bld)
+    return v
+}
+
+// Contract-checked constructor for non-negative major/minor/patch components.
+fn semver_new_checked(int maj, int min, int pat) -> SemVer
+    requires(maj >= 0 and min >= 0 and pat >= 0)
+{
+    new SemVer v(major: maj, minor: min, patch: pat, prerelease: "", build: "")
+    return v
+}
+
+// =========================================================================
+// Byte-loop SemVer 2.0.0 Parser & Validator
+// =========================================================================
+
+// Validate prerelease or build dot-separated identifiers in ba[lo..hi].
+// If forbid_leading_zeros is true, numeric-only identifiers cannot have leading zeros.
+fn _sv_validate_idents(ptr ba, int lo, int hi, bool forbid_leading_zeros) -> bool {
+    if (lo >= hi) {
+        return false
+    }
+    int pos = lo
+    while (pos <= hi) {
+        int id_start = pos
+        bool all_digits = true
+        while (pos < hi and bytearray_get(ba, pos) != 46) {
+            int ch = bytearray_get(ba, pos)
+            if (not _sv_is_ident_char(ch)) {
+                return false
+            }
+            if (not _sv_is_digit(ch)) {
+                all_digits = false
+            }
+            pos += 1
+        }
+        int id_len = pos - id_start
+        if (id_len == 0) {
+            return false
+        }
+        if (forbid_leading_zeros and all_digits and id_len > 1 and bytearray_get(ba, id_start) == 48) {
+            return false
+        }
+        if (pos == hi) {
+            stop
+        }
+        // Skip '.' separator
+        pos += 1
+        if (pos == hi) {
+            // Trailing dot is invalid
+            return false
+        }
+    }
+    return true
+}
+
+// Parse a strict SemVer 2.0.0 version string.
+// Returns (SemVer, none) on success or (SemVer(0,0,0,"",""), error) on failure.
+fn parse_semver(str s) -> (SemVer, error) {
+    SemVer empty = semver_new(0, 0, 0, "", "")
+    int n = s.length()
+    if (n == 0) {
+        return (empty, error("parse_semver: empty version string"))
+    }
+
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+
+    // Parse major
+    int pos = 0
+    int maj_start = pos
+    while (pos < n and _sv_is_digit(bytearray_get(ba, pos))) {
+        pos += 1
+    }
+    int maj_len = pos - maj_start
+    if (maj_len == 0) {
+        return (empty, error("parse_semver: missing major version"))
+    }
+    if (maj_len > 1 and bytearray_get(ba, maj_start) == 48) {
+        return (empty, error("parse_semver: leading zero in major version"))
+    }
+    if (pos >= n or bytearray_get(ba, pos) != 46) {
+        return (empty, error("parse_semver: expected '.' after major version"))
+    }
+    int maj = _sv_parse_uint_slice(ba, maj_start, pos)
+    pos += 1
+
+    // Parse minor
+    int min_start = pos
+    while (pos < n and _sv_is_digit(bytearray_get(ba, pos))) {
+        pos += 1
+    }
+    int min_len = pos - min_start
+    if (min_len == 0) {
+        return (empty, error("parse_semver: missing minor version"))
+    }
+    if (min_len > 1 and bytearray_get(ba, min_start) == 48) {
+        return (empty, error("parse_semver: leading zero in minor version"))
+    }
+    if (pos >= n or bytearray_get(ba, pos) != 46) {
+        return (empty, error("parse_semver: expected '.' after minor version"))
+    }
+    int min_v = _sv_parse_uint_slice(ba, min_start, pos)
+    pos += 1
+
+    // Parse patch
+    int pat_start = pos
+    while (pos < n and _sv_is_digit(bytearray_get(ba, pos))) {
+        pos += 1
+    }
+    int pat_len = pos - pat_start
+    if (pat_len == 0) {
+        return (empty, error("parse_semver: missing patch version"))
+    }
+    if (pat_len > 1 and bytearray_get(ba, pat_start) == 48) {
+        return (empty, error("parse_semver: leading zero in patch version"))
+    }
+    int pat = _sv_parse_uint_slice(ba, pat_start, pos)
+
+    str pre = ""
+    str bld = ""
+
+    // Optional prerelease (-...)
+    if (pos < n and bytearray_get(ba, pos) == 45) {
+        pos += 1
+        int pre_start = pos
+        while (pos < n and bytearray_get(ba, pos) != 43) {
+            pos += 1
+        }
+        if (not _sv_validate_idents(ba, pre_start, pos, true)) {
+            return (empty, error("parse_semver: invalid prerelease identifier"))
+        }
+        pre = _sv_slice_bytes(ba, pre_start, pos)
+    }
+
+    // Optional build metadata (+...)
+    if (pos < n and bytearray_get(ba, pos) == 43) {
+        pos += 1
+        int bld_start = pos
+        pos = n
+        if (not _sv_validate_idents(ba, bld_start, pos, false)) {
+            return (empty, error("parse_semver: invalid build metadata"))
+        }
+        bld = _sv_slice_bytes(ba, bld_start, pos)
+    }
+
+    if (pos != n) {
+        return (empty, error("parse_semver: unexpected trailing characters"))
+    }
+
+    new SemVer parsed(major: maj, minor: min_v, patch: pat, prerelease: pre, build: bld)
+    return (parsed, none)
+}
+
+// Parse a SemVer string with optional surrounding whitespace and optional leading 'v'/'V'.
+fn parse_semver_loose(str s) -> (SemVer, error) {
+    str t = _sv_trim(s)
+    int n = t.length()
+    if (n > 0) {
+        str first = t.slice(0, 1)
+        if (first == "v" or first == "V") {
+            t = t.slice(1, n)
+        }
+    }
+    return parse_semver(t)
+}
+
+fn is_valid_semver(str s) -> bool {
+    SemVer v = semver_new(0, 0, 0, "", "")
+    error err = none
+    v, err = parse_semver(s)
+    return err == none
+}
+
+// =========================================================================
+// SemVer 2.0.0 §11 Precedence Comparison
+// =========================================================================
+
+fn _sv_compare_prerelease(str pre_a, str pre_b) -> int {
+    int len_a = pre_a.length()
+    int len_b = pre_b.length()
+    if (len_a == 0 and len_b == 0) {
+        return 0
+    }
+    if (len_a == 0) {
+        return 1
+    }
+    if (len_b == 0) {
+        return -1
+    }
+    if (pre_a == pre_b) {
+        return 0
+    }
+
+    list<str> parts_a = pre_a.split(".")
+    list<str> parts_b = pre_b.split(".")
+    int na = parts_a.length()
+    int nb = parts_b.length()
+    int limit = na
+    if (nb < limit) {
+        limit = nb
+    }
+
+    int i = 0
+    while (i < limit) {
+        str ia = parts_a[i]
+        str ib = parts_b[i]
+        if (ia != ib) {
+            bool num_a = _sv_is_all_digits(ia)
+            bool num_b = _sv_is_all_digits(ib)
+            if (num_a and num_b) {
+                return _sv_cmp_int(_sv_parse_int_str(ia), _sv_parse_int_str(ib))
+            }
+            if (num_a and not num_b) {
+                // Numeric identifiers always have lower precedence than non-numeric
+                return -1
+            }
+            if (not num_a and num_b) {
+                return 1
+            }
+            return _sv_cmp_ascii_str(ia, ib)
+        }
+        i += 1
+    }
+    return _sv_cmp_int(na, nb)
+}
+
+// Compare two SemVer instances per SemVer 2.0.0 §11.
+// Returns -1 if a < b, 0 if a == b, 1 if a > b. Build metadata is ignored.
+fn compare_semver(SemVer a, SemVer b) -> int {
+    int c = _sv_cmp_int(a.major, b.major)
+    if (c != 0) {
+        return c
+    }
+    c = _sv_cmp_int(a.minor, b.minor)
+    if (c != 0) {
+        return c
+    }
+    c = _sv_cmp_int(a.patch, b.patch)
+    if (c != 0) {
+        return c
+    }
+    return _sv_compare_prerelease(a.prerelease, b.prerelease)
+}
+
+// =========================================================================
+// Range / Constraint Matching
+// =========================================================================
+
+fn _sv_is_wildcard(str s) -> bool {
+    return s == "*" or s == "x" or s == "X"
+}
+
+fn _sv_strip_v(str s) -> str {
+    if (s.length() > 0) {
+        str c = s.slice(0, 1)
+        if (c == "v" or c == "V") {
+            return s.slice(1, s.length())
+        }
+    }
+    return s
+}
+
+// Parse a partial version like "1", "1.2", "1.x", "1.2.*", or full "1.2.3-alpha".
+// Returns (SemVer, parts_specified, error) where parts_specified is 0 (wildcard), 1, 2, or 3.
+fn _sv_parse_partial(str raw) -> (SemVer, int, error) {
+    SemVer empty = semver_new(0, 0, 0, "", "")
+    str s = _sv_strip_v(_sv_trim(raw))
+    if (s.length() == 0 or _sv_is_wildcard(s)) {
+        return (empty, 0, none)
+    }
+
+    // Try full strict parse first (handles prerelease & build metadata)
+    SemVer full = empty
+    error full_err = none
+    full, full_err = parse_semver(s)
+    if (full_err == none) {
+        return (full, 3, none)
+    }
+
+    // Partial: major[.minor[.patch]] with optional x/X/* wildcards
+    list<str> parts = s.split(".")
+    int np = parts.length()
+    if (np < 1 or np > 3) {
+        return (empty, 0, error("semver: invalid partial version"))
+    }
+
+    str p0 = parts[0]
+    if (_sv_is_wildcard(p0)) {
+        return (empty, 0, none)
+    }
+    if (not _sv_is_all_digits(p0)) {
+        return (empty, 0, error("semver: invalid major in partial version"))
+    }
+    int maj = _sv_parse_int_str(p0)
+    if (np == 1) {
+        return (semver_new(maj, 0, 0, "", ""), 1, none)
+    }
+
+    str p1 = parts[1]
+    if (_sv_is_wildcard(p1)) {
+        return (semver_new(maj, 0, 0, "", ""), 1, none)
+    }
+    if (not _sv_is_all_digits(p1)) {
+        return (empty, 0, error("semver: invalid minor in partial version"))
+    }
+    int min_v = _sv_parse_int_str(p1)
+    if (np == 2) {
+        return (semver_new(maj, min_v, 0, "", ""), 2, none)
+    }
+
+    str p2 = parts[2]
+    if (_sv_is_wildcard(p2)) {
+        return (semver_new(maj, min_v, 0, "", ""), 2, none)
+    }
+    if (not _sv_is_all_digits(p2)) {
+        return (empty, 0, error("semver: invalid patch in partial version"))
+    }
+    int pat = _sv_parse_int_str(p2)
+    return (semver_new(maj, min_v, pat, "", ""), 3, none)
+}
+
+fn _sv_match_token(SemVer v, str tok) -> bool {
+    str t = _sv_trim(tok)
+    int n = t.length()
+    if (n == 0 or _sv_is_wildcard(t)) {
+        return true
+    }
+
+    // Two-character operators: >=, <=
+    if (n >= 2) {
+        str op2 = t.slice(0, 2)
+        if (op2 == ">=") {
+            SemVer rhs = semver_new(0, 0, 0, "", "")
+            int pc = 0
+            error e = none
+            rhs, pc, e = _sv_parse_partial(t.slice(2, n))
+            if (e != none) { return false }
+            if (pc == 0) { return true }
+            return compare_semver(v, rhs) >= 0
+        }
+        if (op2 == "<=") {
+            SemVer rhs = semver_new(0, 0, 0, "", "")
+            int pc = 0
+            error e = none
+            rhs, pc, e = _sv_parse_partial(t.slice(2, n))
+            if (e != none) { return false }
+            if (pc == 0) { return true }
+            if (pc == 1) {
+                return compare_semver(v, semver_new(rhs.major + 1, 0, 0, "", "")) < 0
+            }
+            if (pc == 2) {
+                return compare_semver(v, semver_new(rhs.major, rhs.minor + 1, 0, "", "")) < 0
+            }
+            return compare_semver(v, rhs) <= 0
+        }
+    }
+
+    // Single-character operators: >, <, =, ^, ~
+    str op1 = t.slice(0, 1)
+    if (op1 == ">") {
+        SemVer rhs = semver_new(0, 0, 0, "", "")
+        int pc = 0
+        error e = none
+        rhs, pc, e = _sv_parse_partial(t.slice(1, n))
+        if (e != none) { return false }
+        if (pc == 0) { return true }
+        if (pc == 1) {
+            return compare_semver(v, semver_new(rhs.major + 1, 0, 0, "", "")) >= 0
+        }
+        if (pc == 2) {
+            return compare_semver(v, semver_new(rhs.major, rhs.minor + 1, 0, "", "")) >= 0
+        }
+        return compare_semver(v, rhs) > 0
+    }
+    if (op1 == "<") {
+        SemVer rhs = semver_new(0, 0, 0, "", "")
+        int pc = 0
+        error e = none
+        rhs, pc, e = _sv_parse_partial(t.slice(1, n))
+        if (e != none) { return false }
+        if (pc == 0) { return true }
+        return compare_semver(v, rhs) < 0
+    }
+    if (op1 == "=") {
+        SemVer rhs = semver_new(0, 0, 0, "", "")
+        int pc = 0
+        error e = none
+        rhs, pc, e = _sv_parse_partial(t.slice(1, n))
+        if (e != none) { return false }
+        if (pc == 0) { return true }
+        if (pc == 1) {
+            return v.major == rhs.major
+        }
+        if (pc == 2) {
+            return v.major == rhs.major and v.minor == rhs.minor
+        }
+        return compare_semver(v, rhs) == 0
+    }
+    if (op1 == "^") {
+        SemVer lo = semver_new(0, 0, 0, "", "")
+        int pc = 0
+        error e = none
+        lo, pc, e = _sv_parse_partial(t.slice(1, n))
+        if (e != none) { return false }
+        if (pc == 0) { return true }
+        if (v.is_prerelease()) {
+            if (not (lo.is_prerelease() and v.major == lo.major and v.minor == lo.minor and v.patch == lo.patch)) {
+                return false
+            }
+        }
+        if (compare_semver(v, lo) < 0) {
+            return false
+        }
+        SemVer hi = semver_new(lo.major + 1, 0, 0, "", "")
+        if (lo.major == 0) {
+            if (pc == 1) {
+                hi = semver_new(1, 0, 0, "", "")
+            } else if (pc == 2) {
+                hi = semver_new(0, lo.minor + 1, 0, "", "")
+            } else {
+                if (lo.minor == 0) {
+                    hi = semver_new(0, 0, lo.patch + 1, "", "")
+                } else {
+                    hi = semver_new(0, lo.minor + 1, 0, "", "")
+                }
+            }
+        }
+        return compare_semver(v, hi) < 0
+    }
+    if (op1 == "~") {
+        SemVer lo = semver_new(0, 0, 0, "", "")
+        int pc = 0
+        error e = none
+        lo, pc, e = _sv_parse_partial(t.slice(1, n))
+        if (e != none) { return false }
+        if (pc == 0) { return true }
+        if (v.is_prerelease()) {
+            if (not (lo.is_prerelease() and v.major == lo.major and v.minor == lo.minor and v.patch == lo.patch)) {
+                return false
+            }
+        }
+        if (compare_semver(v, lo) < 0) {
+            return false
+        }
+        SemVer hi = semver_new(lo.major, lo.minor + 1, 0, "", "")
+        if (pc == 1) {
+            hi = semver_new(lo.major + 1, 0, 0, "", "")
+        }
+        return compare_semver(v, hi) < 0
+    }
+
+    // Bare version or wildcard (e.g. "1.2.3", "1.2.x", "1.*", "1.2")
+    SemVer target = semver_new(0, 0, 0, "", "")
+    int pc = 0
+    error e = none
+    target, pc, e = _sv_parse_partial(t)
+    if (e != none) { return false }
+    if (pc == 0) { return true }
+    if (pc == 1) {
+        return v.major == target.major
+    }
+    if (pc == 2) {
+        return v.major == target.major and v.minor == target.minor
+    }
+    return compare_semver(v, target) == 0
+}
+
+fn _sv_split_ws(str s) -> list<str> {
+    list<str> tokens = []
+    int n = s.length()
+    if (n == 0) {
+        return tokens
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, s)
+    int i = 0
+    while (i < n) {
+        while (i < n and _sv_is_space(bytearray_get(ba, i))) {
+            i += 1
+        }
+        int start = i
+        while (i < n and not _sv_is_space(bytearray_get(ba, i))) {
+            i += 1
+        }
+        if (i > start) {
+            tokens.push(_sv_slice_bytes(ba, start, i))
+        }
+    }
+    return tokens
+}
+
+// Check if SemVer `v` satisfies `constraint`.
+// Supports `=`, `>`, `>=`, `<`, `<=`, `^`, `~`, `*`/`x`, space-separated AND, and `||` OR.
+fn semver_satisfies(SemVer v, str constraint) -> bool {
+    str trimmed = _sv_trim(constraint)
+    if (trimmed.length() == 0 or _sv_is_wildcard(trimmed)) {
+        return true
+    }
+
+    list<str> or_clauses = trimmed.split("||")
+    int oi = 0
+    int on = or_clauses.length()
+    while (oi < on) {
+        str clause = _sv_trim(or_clauses[oi])
+        list<str> and_tokens = _sv_split_ws(clause)
+        bool all_ok = true
+        int ai = 0
+        int an = and_tokens.length()
+        if (an == 0) {
+            return true
+        }
+        while (ai < an) {
+            if (not _sv_match_token(v, and_tokens[ai])) {
+                all_ok = false
+                stop
+            }
+            ai += 1
+        }
+        if (all_ok) {
+            return true
+        }
+        oi += 1
+    }
+    return false
+}
+
+// =========================================================================
+// Sorting & Selection
+// =========================================================================
+
+// Return a new list sorted in ascending SemVer 2.0.0 precedence order.
+fn semver_sort(list<SemVer> vs) -> list<SemVer> {
+    list<SemVer> out = []
+    int n = vs.length()
+    int k = 0
+    while (k < n) {
+        out.push(vs[k])
+        k += 1
+    }
+    int i = 1
+    while (i < n) {
+        SemVer key = out[i]
+        int j = i - 1
+        while (j >= 0 and compare_semver(out[j], key) > 0) {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    return out
+}
+
+// Return the highest-precedence version string in `versions` that satisfies `constraint`,
+// or "" if none match.
+fn semver_max_satisfying(list<str> versions, str constraint) -> str {
+    bool found = false
+    str best_raw = ""
+    SemVer best_v = semver_new(0, 0, 0, "", "")
+    int i = 0
+    int n = versions.length()
+    while (i < n) {
+        str raw = versions[i]
+        SemVer cur = semver_new(0, 0, 0, "", "")
+        error err = none
+        cur, err = parse_semver_loose(raw)
+        if (err == none and semver_satisfies(cur, constraint)) {
+            if (not found or compare_semver(cur, best_v) > 0) {
+                found = true
+                best_raw = raw
+                best_v = cur
+            }
+        }
+        i += 1
+    }
+    return best_raw
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch Operations (`nursery` work-stealing pool)
+// =========================================================================
+
+// Parse a batch of version strings concurrently via chunked `nursery`.
+// Preserves input order and skips invalid entries.
+fn semver_parse_batch(list<str> raw) -> list<SemVer> {
+    int n = raw.length()
+    if (n == 0) { return [] }
+    if (n < 16) {
+        list<SemVer> seq = []
+        int i = 0
+        while (i < n) {
+            SemVer v = semver_new(0, 0, 0, "", "")
+            error err = none
+            v, err = parse_semver_loose(raw[i])
+            if (err == none) {
+                seq.push(v)
+            }
+            i += 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<SemVer>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi += 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<SemVer> local = []
+                int i = lo
+                while (i < hi) {
+                    SemVer v = semver_new(0, 0, 0, "", "")
+                    error err = none
+                    v, err = parse_semver_loose(raw[i])
+                    if (err == none) {
+                        local.push(v)
+                    }
+                    i += 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w += 1
+        }
+    }
+
+    list<SemVer> out = []
+    int b = 0
+    while (b < workers) {
+        list<SemVer> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j += 1
+        }
+        b += 1
+    }
+    return out
+}
+
+// Filter a batch of version strings against `constraint` concurrently via chunked `nursery`.
+// Preserves input order and skips invalid entries.
+fn semver_filter_batch(list<str> versions, str constraint) -> list<str> {
+    int n = versions.length()
+    if (n == 0) { return [] }
+    if (n < 16) {
+        list<str> seq = []
+        int i = 0
+        while (i < n) {
+            str item = versions[i]
+            SemVer v = semver_new(0, 0, 0, "", "")
+            error err = none
+            v, err = parse_semver_loose(item)
+            if (err == none and semver_satisfies(v, constraint)) {
+                seq.push(item)
+            }
+            i += 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) { workers = n }
+    list<list<str>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi += 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<str> local = []
+                int i = lo
+                while (i < hi) {
+                    str item = versions[i]
+                    SemVer v = semver_new(0, 0, 0, "", "")
+                    error err = none
+                    v, err = parse_semver_loose(item)
+                    if (err == none and semver_satisfies(v, constraint)) {
+                        local.push(item)
+                    }
+                    i += 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w += 1
+        }
+    }
+
+    list<str> out = []
+    int b = 0
+    while (b < workers) {
+        list<str> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j += 1
+        }
+        b += 1
+    }
+    return out
+}

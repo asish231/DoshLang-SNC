@@ -1,0 +1,206 @@
+use jwt.jwt
+use std.encoding
+use std.json
+use std.test
+use std.time
+
+fn main() {
+    str secret = "super-secret-hs256-signing-key"
+    int iat = 1700000000
+    int exp = 1700003600
+
+    // 1. Build claims + sign + verify round-trip
+    str claims = jwt_build_claims("user-42", "doshlang.dev", "api-clients", iat, exp)
+    str token = jwt_sign_hs256(claims, secret)
+    list<str> segs = token.split(".")
+    assert_eq_int(segs.length(), 3)
+    assert_false(token.contains("="))
+
+    JwtToken tok = JwtToken.empty()
+    error verr = none
+    tok, verr = jwt_verify_hs256(token, secret, 1700001000)
+    assert_ok(verr)
+    assert_true(tok.valid)
+    assert_eq_str(tok.alg, "HS256")
+    assert_eq_str(tok.sub, "user-42")
+    assert_eq_str(tok.iss, "doshlang.dev")
+    assert_eq_str(tok.aud, "api-clients")
+    assert_eq_int(tok.iat, iat)
+    assert_eq_int(tok.exp, exp)
+    assert_eq_int(tok.nbf, 0)
+    assert_eq_str(tok.header_json, "\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}")
+    assert_eq_str(tok.payload_json, claims)
+
+    // 2. jwt_decode_unverified extracts claims without marking valid
+    JwtToken unv = JwtToken.empty()
+    error uerr = none
+    unv, uerr = jwt_decode_unverified(token)
+    assert_ok(uerr)
+    assert_false(unv.valid)
+    assert_eq_str(unv.alg, "HS256")
+    assert_eq_str(unv.sub, "user-42")
+    assert_eq_str(unv.iss, "doshlang.dev")
+    assert_eq_str(unv.aud, "api-clients")
+    assert_eq_int(unv.iat, iat)
+    assert_eq_int(unv.exp, exp)
+
+    // 3. Wrong secret rejection
+    JwtToken ws = JwtToken.empty()
+    error wserr = none
+    ws, wserr = jwt_verify_hs256(token, "wrong-secret", 1700001000)
+    assert_err(wserr)
+    assert_false(ws.valid)
+
+    // 4. Tampered payload rejection
+    str evil_payload = jwt_build_claims("admin", "doshlang.dev", "api-clients", iat, exp)
+    str tampered_pld = segs[0] + "." + base64url_encode(evil_payload) + "." + segs[2]
+    JwtToken tp = JwtToken.empty()
+    error tperr = none
+    tp, tperr = jwt_verify_hs256(tampered_pld, secret, 1700001000)
+    assert_err(tperr)
+    assert_false(tp.valid)
+
+    // 5. Tampered signature rejection
+    str bad_sig_char = "A"
+    if (segs[2].slice(0, 1) == "A") { bad_sig_char = "B" }
+    str tampered_sig = segs[0] + "." + segs[1] + "." + bad_sig_char + segs[2].slice(1, segs[2].length())
+    JwtToken ts = JwtToken.empty()
+    error tserr = none
+    ts, tserr = jwt_verify_hs256(tampered_sig, secret, 1700001000)
+    assert_err(tserr)
+    assert_false(ts.valid)
+
+    // 6. Algorithm downgrade rejection (alg != HS256)
+    str none_hdr = base64url_encode("\{\"alg\":\"none\",\"typ\":\"JWT\"\}")
+    str none_tok = none_hdr + "." + segs[1] + "." + segs[2]
+    JwtToken nt = JwtToken.empty()
+    error nterr = none
+    nt, nterr = jwt_verify_hs256(none_tok, secret, 1700001000)
+    assert_err(nterr)
+    assert_false(nt.valid)
+
+    // 7. Expired (exp) rejection (now >= exp)
+    JwtToken ex1 = JwtToken.empty()
+    error ex1err = none
+    ex1, ex1err = jwt_verify_hs256(token, secret, exp)
+    assert_err(ex1err)
+    assert_false(ex1.valid)
+
+    JwtToken ex2 = JwtToken.empty()
+    error ex2err = none
+    ex2, ex2err = jwt_verify_hs256(token, secret, exp + 60)
+    assert_err(ex2err)
+    assert_false(ex2.valid)
+
+    // 8. Not-yet-valid (nbf) rejection and acceptance
+    json nbf_obj = object()
+    set(nbf_obj, "sub", from_str("future-user"))
+    set(nbf_obj, "iss", from_str("doshlang.dev"))
+    set(nbf_obj, "aud", from_str("api-clients"))
+    set(nbf_obj, "iat", from_int(1700000000))
+    set(nbf_obj, "nbf", from_int(1700001000))
+    set(nbf_obj, "exp", from_int(1700005000))
+    str nbf_tok = jwt_sign_hs256(encode(nbf_obj), secret)
+
+    JwtToken nb_early = JwtToken.empty()
+    error nb_early_err = none
+    nb_early, nb_early_err = jwt_verify_hs256(nbf_tok, secret, 1700000999)
+    assert_err(nb_early_err)
+    assert_false(nb_early.valid)
+
+    JwtToken nb_ok = JwtToken.empty()
+    error nb_ok_err = none
+    nb_ok, nb_ok_err = jwt_verify_hs256(nbf_tok, secret, 1700001000)
+    assert_ok(nb_ok_err)
+    assert_true(nb_ok.valid)
+    assert_eq_int(nb_ok.nbf, 1700001000)
+    assert_eq_str(nb_ok.sub, "future-user")
+
+    // 9. Malformed token rejection
+    list<str> malformed = [
+        "",
+        "only-one-part",
+        "two.parts",
+        "a.b.c.d",
+        "a..c",
+        "!!!.???.sig",
+        base64url_encode("not-json") + "." + segs[1] + "." + segs[2],
+        segs[0] + "." + base64url_encode("not-json") + "." + segs[2]
+    ]
+    int mi = 0
+    while (mi < malformed.length()) {
+        JwtToken mt = JwtToken.empty()
+        error merr = none
+        mt, merr = jwt_verify_hs256(malformed[mi], secret, 1700001000)
+        assert_err(merr)
+        assert_false(mt.valid)
+        mi = mi + 1
+    }
+
+    // 10. jwt_verify_hs256_now round-trip
+    int cur = now_ms() / 1000
+    str live_claims = jwt_build_claims("live-user", "doshlang.dev", "web", cur - 10, cur + 3600)
+    str live_tok = jwt_sign_hs256(live_claims, secret)
+    JwtToken live_res = JwtToken.empty()
+    error live_err = none
+    live_res, live_err = jwt_verify_hs256_now(live_tok, secret)
+    assert_ok(live_err)
+    assert_true(live_res.valid)
+    assert_eq_str(live_res.sub, "live-user")
+
+    // 11. Parallel nursery batch sign + verify with 24 tokens
+    int count = 24
+    list<str> payloads = []
+    int i = 0
+    while (i < count) {
+        int t_exp = exp
+        if (i == 7) { t_exp = 1700000500 } // expired at now=1700001000
+        payloads.push(jwt_build_claims("user-" + cast(i, str), "batch-iss", "batch-aud", iat, t_exp))
+        i = i + 1
+    }
+
+    list<str> signed_batch = jwt_sign_batch_hs256(payloads, secret)
+    assert_eq_int(signed_batch.length(), count)
+
+    // Tamper index 13 and replace index 19 with a malformed token
+    list<str> verify_inputs = []
+    int vi = 0
+    while (vi < count) {
+        if (vi == 13) {
+            list<str> p13 = signed_batch[vi].split(".")
+            str flip = "A"
+            if (p13[2].slice(0, 1) == "A") { flip = "B" }
+            verify_inputs.push(p13[0] + "." + p13[1] + "." + flip + p13[2].slice(1, p13[2].length()))
+        } else if (vi == 19) {
+            verify_inputs.push("malformed.token")
+        } else {
+            verify_inputs.push(signed_batch[vi])
+        }
+        vi = vi + 1
+    }
+
+    list<bool> results = jwt_verify_batch_hs256(verify_inputs, secret, 1700001000)
+    assert_eq_int(results.length(), count)
+
+    int ri = 0
+    while (ri < count) {
+        if (ri == 7 or ri == 13 or ri == 19) {
+            assert_false(results[ri])
+        } else {
+            assert_true(results[ri])
+            JwtToken chk = JwtToken.empty()
+            error cerr = none
+            chk, cerr = jwt_decode_unverified(signed_batch[ri])
+            assert_ok(cerr)
+            assert_eq_str(chk.sub, "user-" + cast(ri, str))
+        }
+        ri = ri + 1
+    }
+
+    // Empty batch edge case
+    list<str> empty_plds = []
+    list<str> empty_signed = jwt_sign_batch_hs256(empty_plds, secret)
+    assert_eq_int(empty_signed.length(), 0)
+    list<bool> empty_verified = jwt_verify_batch_hs256(empty_signed, secret, 1700001000)
+    assert_eq_int(empty_verified.length(), 0)
+}

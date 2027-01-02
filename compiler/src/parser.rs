@@ -12,19 +12,34 @@ pub struct Parser {
 impl Parser {
     pub fn parse_file(file: u32, src: &str) -> Result<Program, String> {
         let mut lexer = Lexer::new(file, src);
-        let tokens = lexer.tokenize()?;
+        let tokens = lexer.tokenize().map_err(|e| {
+            let card = crate::intake::classify_lex_error(&e);
+            crate::intake::tag_intake_error(e, card)
+        })?;
         let mut p = Parser {
             tokens,
             pos: 0,
             file,
         };
-        p.parse_program()
+        p.parse_program().map_err(|e| {
+            let card = crate::intake::classify_parse_error(&e);
+            crate::intake::tag_intake_error(e, card)
+        })
     }
 
     fn parse_program(&mut self) -> Result<Program, String> {
         let mut items = Vec::new();
         while !self.at(TokenKind::Eof) {
-            items.push(self.parse_item()?);
+            let item = self.parse_item()?;
+            let extra_ext = match &item {
+                Item::Record(r) if !r.derives.is_empty() => Some(synthesize_record_derives(r)?),
+                Item::Enum(e) if !e.derives.is_empty() => Some(synthesize_enum_derives(e)?),
+                _ => None,
+            };
+            items.push(item);
+            if let Some(ext) = extra_ext {
+                items.push(Item::Extension(ext));
+            }
         }
         Ok(Program {
             file: self.file,
@@ -37,11 +52,123 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Use => Ok(Item::Use(self.parse_use()?)),
             TokenKind::At => {
-                let (exp, sym) = self.parse_fn_attrs()?;
+                let attrs = self.parse_fn_attrs()?;
+                if self.at(TokenKind::Record) {
+                    let mut r = self.parse_record()?;
+                    if attrs.11.is_some() {
+                        return Err(format!(
+                            "@pure / chronicle grade attribute is not valid on record '{}'",
+                            r.name
+                        ));
+                    }
+                    r.epoch = attrs.8;
+                    r.derives = attrs.17;
+                    return Ok(Item::Record(r));
+                }
+                if self.at(TokenKind::PackedKw) {
+                    if matches!(self.peek_n(1), TokenKind::EnumKw) {
+                        self.bump();
+                        let mut e = self.parse_enum()?;
+                        if attrs.11.is_some() {
+                            return Err(format!(
+                                "@pure / chronicle grade attribute is not valid on packed enum '{}'",
+                                e.name
+                            ));
+                        }
+                        e.derives = attrs.17;
+                        return Ok(Item::Enum(e));
+                    }
+                    let mut r = self.parse_packed_record()?;
+                    if attrs.11.is_some() {
+                        return Err(format!(
+                            "@pure / chronicle grade attribute is not valid on packed record '{}'",
+                            r.name
+                        ));
+                    }
+                    r.epoch = attrs.8;
+                    r.derives = attrs.17;
+                    return Ok(Item::Record(r));
+                }
+                if self.at(TokenKind::EnumKw) {
+                    let mut e = self.parse_enum()?;
+                    if attrs.11.is_some() {
+                        return Err(format!(
+                            "@pure / chronicle grade attribute is not valid on enum '{}'",
+                            e.name
+                        ));
+                    }
+                    e.derives = attrs.17;
+                    return Ok(Item::Enum(e));
+                }
+                if self.at(TokenKind::Blueprint) || self.at(TokenKind::Resource) {
+                    let mut b = self.parse_blueprint()?;
+                    b.derives = attrs.17;
+                    if let Some(ref ch) = attrs.11 {
+                        for m in &mut b.methods {
+                            if m.chronicle.is_none() {
+                                m.chronicle = Some(ch.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref w) = attrs.3 {
+                        for m in &mut b.methods {
+                            if m.warrant.is_none() {
+                                m.warrant = Some(w.clone());
+                            }
+                        }
+                    }
+                    synthesize_blueprint_derives(&mut b)?;
+                    return Ok(Item::Blueprint(b));
+                }
                 let mut f = self.parse_fn()?;
-                f.export_name = exp.map(|s| if s.is_empty() { f.name.clone() } else { s });
-                if sym.is_some() {
-                    f.symbol_name = sym;
+                f.export_name = attrs.0.map(|s| if s.is_empty() { f.name.clone() } else { s });
+                if attrs.1.is_some() {
+                    f.symbol_name = attrs.1;
+                }
+                if attrs.2.is_some() {
+                    f.budget = attrs.2;
+                }
+                if attrs.3.is_some() {
+                    f.warrant = attrs.3;
+                }
+                if attrs.4.is_some() {
+                    f.belt = attrs.4;
+                }
+                if attrs.5.is_some() {
+                    f.ffi_gates = attrs.5;
+                }
+                if attrs.6.is_some() {
+                    f.proof_gate = attrs.6;
+                }
+                if !attrs.7.is_empty() {
+                    f.assumes = attrs.7;
+                }
+                if attrs.9.is_some() {
+                    f.migration = attrs.9;
+                }
+                if !attrs.10.is_empty() {
+                    f.schema_boundaries = attrs.10;
+                }
+                if attrs.11.is_some() {
+                    f.chronicle = attrs.11;
+                }
+                if attrs.12.is_some() {
+                    f.well = attrs.12;
+                }
+                if attrs.13.is_some() {
+                    f.patch = attrs.13;
+                }
+                if attrs.14.is_some() {
+                    f.overlay = attrs.14;
+                }
+                if attrs.15.is_some() {
+                    f.attempt = attrs.15;
+                }
+                if attrs.16.is_some() {
+                    f.gap = attrs.16;
+                }
+                if attrs.18.is_some() {
+                    f.prop_cases = attrs.18;
                 }
                 Ok(Item::Fn(f))
             }
@@ -77,34 +204,775 @@ impl Parser {
         })
     }
 
-    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>), String> {
+    #[allow(clippy::type_complexity)]
+    fn parse_fn_attrs(&mut self) -> Result<(Option<String>, Option<String>, Option<TollBudget>, Option<WarrantSpec>, Option<FfiBeltSpec>, Option<Vec<String>>, Option<ProofGateSpec>, Vec<String>, Option<SchemaEpochSpec>, Option<MigrationSpec>, Vec<SchemaBoundarySpec>, Option<ChronicleSpec>, Option<WellSpec>, Option<PatchSpec>, Option<OverlaySpec>, Option<AttemptSpec>, Option<GapSpec>, Vec<String>, Option<usize>), String> {
         let mut export_name = None;
         let mut symbol_name = None;
+        let mut budget: Option<TollBudget> = None;
+        let mut warrant: Option<WarrantSpec> = None;
+        let mut belt: Option<FfiBeltSpec> = None;
+        let mut ffi_gates: Option<Vec<String>> = None;
+        let mut proof_gate: Option<ProofGateSpec> = None;
+        let mut assumes: Vec<String> = Vec::new();
+        let mut epoch: Option<SchemaEpochSpec> = None;
+        let mut migration: Option<MigrationSpec> = None;
+        let mut schema_boundaries: Vec<SchemaBoundarySpec> = Vec::new();
+        let mut chronicle: Option<ChronicleSpec> = None;
+        let mut well: Option<WellSpec> = None;
+        let mut patch: Option<PatchSpec> = None;
+        let mut overlay: Option<OverlaySpec> = None;
+        let mut attempt: Option<AttemptSpec> = None;
+        let mut gap: Option<GapSpec> = None;
+        let mut derives: Vec<String> = Vec::new();
+        let mut prop_cases: Option<usize> = None;
         while self.eat_if(TokenKind::At) {
             let attr = self.expect_ident()?;
-            let arg = if self.eat_if(TokenKind::LParen) {
-                let t = match &self.peek().kind {
-                    TokenKind::String => {
-                        let tok = self.bump();
-                        tok.text.trim_matches('"').to_string()
-                    }
-                    _ => return Err(format!("@{attr}(...) expects a string literal")),
-                };
-                self.eat(TokenKind::RParen)?;
-                Some(t)
-            } else {
-                None
-            };
             match attr.as_str() {
-                "export" => export_name = Some(arg.unwrap_or_default()),
+                "export" => {
+                    let arg = if self.eat_if(TokenKind::LParen) {
+                        let t = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@export(...) expects a string literal".to_string()),
+                        };
+                        self.eat(TokenKind::RParen)?;
+                        Some(t)
+                    } else {
+                        None
+                    };
+                    export_name = Some(arg.unwrap_or_default());
+                }
                 "symbol" => {
+                    let arg = if self.eat_if(TokenKind::LParen) {
+                        let t = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@symbol(...) expects a string literal".to_string()),
+                        };
+                        self.eat(TokenKind::RParen)?;
+                        Some(t)
+                    } else {
+                        None
+                    };
                     let sym = arg.ok_or_else(|| "@symbol(\"name\") requires a symbol name".to_string())?;
                     symbol_name = Some(sym);
+                }
+                "noalloc" => {
+                    let b = budget.get_or_insert(TollBudget { max_ops: None, max_allocs: None });
+                    b.max_allocs = Some(0);
+                }
+                "budget" => {
+                    self.eat(TokenKind::LParen)?;
+                    let b = budget.get_or_insert(TollBudget { max_ops: None, max_allocs: None });
+                    let mut parsed_any = false;
+                    while !self.at(TokenKind::RParen) {
+                        parsed_any = true;
+                        if matches!(self.peek_kind(), TokenKind::Int) {
+                            let tok = self.bump();
+                            if tok.int < 0 {
+                                return Err("@budget(...) expects a non-negative integer".to_string());
+                            }
+                            b.max_ops = Some(tok.int as u64);
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            if !matches!(self.peek_kind(), TokenKind::Int) {
+                                return Err(format!("@budget({key} = ...) expects a non-negative integer"));
+                            }
+                            let tok = self.bump();
+                            if tok.int < 0 {
+                                return Err(format!("@budget({key} = ...) expects a non-negative integer"));
+                            }
+                            match key.as_str() {
+                                "ops" => b.max_ops = Some(tok.int as u64),
+                                "alloc" | "allocs" => b.max_allocs = Some(tok.int as u64),
+                                _ => return Err(format!("unknown @budget key '{key}'; expected 'ops' or 'alloc'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    if !parsed_any {
+                        return Err("@budget(...) requires at least one limit (e.g. ops = 100, alloc = 0)".to_string());
+                    }
+                }
+                "origin" => {
+                    self.eat(TokenKind::LParen)?;
+                    let first = match &self.peek().kind {
+                        TokenKind::String => {
+                            let tok = self.bump();
+                            tok.text.trim_matches('"').to_string()
+                        }
+                        _ => return Err("@origin(...) expects a string literal".to_string()),
+                    };
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    if self.eat_if(TokenKind::Comma) {
+                        let tag = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@origin(\"param\", \"tag\") expects a string tag".to_string()),
+                        };
+                        w.param_origins.insert(first, tag);
+                    } else {
+                        w.return_origin = Some(first);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "taint" => {
+                    self.eat(TokenKind::LParen)?;
+                    let param = match &self.peek().kind {
+                        TokenKind::String => {
+                            let tok = self.bump();
+                            tok.text.trim_matches('"').to_string()
+                        }
+                        _ => self.expect_ident()?,
+                    };
+                    let tag = if self.eat_if(TokenKind::Comma) {
+                        match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@taint(param, \"origin\") expects a string origin tag".to_string()),
+                        }
+                    } else {
+                        "user".to_string()
+                    };
+                    self.eat(TokenKind::RParen)?;
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.param_origins.insert(param, tag);
+                }
+                "secret" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            let pname = match &self.peek().kind {
+                                TokenKind::String => {
+                                    let tok = self.bump();
+                                    tok.text.trim_matches('"').to_string()
+                                }
+                                _ => self.expect_ident()?,
+                            };
+                            w.param_origins.insert(pname, "secret".to_string());
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    } else {
+                        w.return_origin = Some("secret".to_string());
+                    }
+                }
+                "sink" => {
+                    self.eat(TokenKind::LParen)?;
+                    let kind = match &self.peek().kind {
+                        TokenKind::String => {
+                            let tok = self.bump();
+                            tok.text.trim_matches('"').to_string()
+                        }
+                        _ => return Err("@sink(\"kind\") expects a string literal".to_string()),
+                    };
+                    self.eat(TokenKind::RParen)?;
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.sink_kind = Some(kind);
+                }
+                "sanitize" | "endorse" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.is_sanitize = true;
+                }
+                "declassify" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.is_declassify = true;
+                }
+                "sandbox" => {
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    w.grants = Some(Vec::new());
+                }
+                "grant" => {
+                    self.eat(TokenKind::LParen)?;
+                    let w = warrant.get_or_insert_with(WarrantSpec::default);
+                    let list = w.grants.get_or_insert_with(Vec::new);
+                    while !self.at(TokenKind::RParen) {
+                        let cap = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@grant(...) expects string capability names".to_string()),
+                        };
+                        if cap != "none" {
+                            list.push(cap);
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "belt" => {
+                    let b = belt.get_or_insert(FfiBeltSpec { version: 1, abi_pin: None });
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            if matches!(self.peek_kind(), TokenKind::String) {
+                                let tok = self.bump();
+                                let v = tok.text.trim_matches('"').to_string();
+                                if v != "auto" {
+                                    b.abi_pin = Some(v);
+                                }
+                            } else {
+                                let key = self.expect_ident()?;
+                                if key == "auto" && !self.at(TokenKind::Eq) {
+                                    // `@belt(auto)` — enforce C-ABI safety & @ffi_gate without an inline hash pin.
+                                    if !self.eat_if(TokenKind::Comma) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                self.eat(TokenKind::Eq)?;
+                                match key.as_str() {
+                                    "abi" | "sha256" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@belt(abi = ...) expects a string literal".to_string()),
+                                        };
+                                        b.abi_pin = Some(tok.text.trim_matches('"').to_string());
+                                    }
+                                    "version" | "v" => {
+                                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                                            return Err("@belt(version = ...) expects an integer".to_string());
+                                        }
+                                        let tok = self.bump();
+                                        b.version = tok.int.max(0) as u32;
+                                    }
+                                    _ => return Err(format!("unknown @belt key '{key}'; expected 'abi' or 'version'")),
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                }
+                "ffi_gate" | "gate" => {
+                    self.eat(TokenKind::LParen)?;
+                    let list = ffi_gates.get_or_insert_with(Vec::new);
+                    while !self.at(TokenKind::RParen) {
+                        let sym = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => self.expect_ident()?,
+                        };
+                        list.push(sym);
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "proof_gate" => {
+                    let pg = proof_gate.get_or_insert_with(ProofGateSpec::default);
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            let key = self.expect_ident()?;
+                            if key == "strict" && !self.at(TokenKind::Eq) {
+                                pg.max_holes = Some(0);
+                                pg.fail_on_counterexample = true;
+                            } else {
+                                self.eat(TokenKind::Eq)?;
+                                match key.as_str() {
+                                    "max_holes" | "holes" => {
+                                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                                            return Err("@proof_gate(max_holes = ...) expects an integer".to_string());
+                                        }
+                                        let tok = self.bump();
+                                        pg.max_holes = Some(tok.int.max(0) as u32);
+                                    }
+                                    "counterexample" | "ce" => {
+                                        match self.peek_kind() {
+                                            TokenKind::True => { self.bump(); pg.fail_on_counterexample = true; }
+                                            TokenKind::False => { self.bump(); pg.fail_on_counterexample = false; }
+                                            _ => return Err("@proof_gate(counterexample = ...) expects true or false".to_string()),
+                                        }
+                                    }
+                                    "pin" | "backstop" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@proof_gate(pin = ...) expects a string literal".to_string()),
+                                        };
+                                        pg.pinned_backstops.push(tok.text.trim_matches('"').to_string());
+                                    }
+                                    _ => return Err(format!("unknown @proof_gate key '{key}'; expected 'strict', 'max_holes', 'counterexample', or 'pin'")),
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                }
+                "assume" => {
+                    let reason = if self.eat_if(TokenKind::LParen) {
+                        let r = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => return Err("@assume(...) expects a string literal reason".to_string()),
+                        };
+                        self.eat(TokenKind::RParen)?;
+                        r
+                    } else {
+                        "unverified assumption".to_string()
+                    };
+                    assumes.push(reason);
+                }
+                "epoch" => {
+                    let ep = epoch.get_or_insert(SchemaEpochSpec {
+                        family: None,
+                        version: 1,
+                        pin: None,
+                    });
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            if matches!(self.peek_kind(), TokenKind::Int) {
+                                let tok = self.bump();
+                                ep.version = tok.int.max(0) as u32;
+                            } else {
+                                let key = self.expect_ident()?;
+                                self.eat(TokenKind::Eq)?;
+                                match key.as_str() {
+                                    "family" | "name" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@epoch(family = ...) expects a string literal".to_string()),
+                                        };
+                                        ep.family = Some(tok.text.trim_matches('"').to_string());
+                                    }
+                                    "version" | "v" | "epoch" => {
+                                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                                            return Err("@epoch(version = ...) expects an integer".to_string());
+                                        }
+                                        let tok = self.bump();
+                                        ep.version = tok.int.max(0) as u32;
+                                    }
+                                    "pin" | "sha256" => {
+                                        let tok = match &self.peek().kind {
+                                            TokenKind::String => self.bump(),
+                                            _ => return Err("@epoch(pin = ...) expects a string literal".to_string()),
+                                        };
+                                        ep.pin = Some(tok.text.trim_matches('"').to_string());
+                                    }
+                                    _ => return Err(format!("unknown @epoch key '{key}'; expected 'family', 'version', or 'pin'")),
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                }
+                "migrate" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut from_rec: Option<String> = None;
+                    let mut to_rec: Option<String> = None;
+                    while !self.at(TokenKind::RParen) {
+                        let key = match self.peek_kind() {
+                            TokenKind::Ident | TokenKind::From | TokenKind::Record => self.bump().text,
+                            _ => self.expect_ident()?,
+                        };
+                        self.eat(TokenKind::Eq)?;
+                        let val = match &self.peek().kind {
+                            TokenKind::String => {
+                                let tok = self.bump();
+                                tok.text.trim_matches('"').to_string()
+                            }
+                            _ => self.expect_ident()?,
+                        };
+                        match key.as_str() {
+                            "from" => from_rec = Some(val),
+                            "to" => to_rec = Some(val),
+                            _ => return Err(format!("unknown @migrate key '{key}'; expected 'from' or 'to'")),
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    let from_record = from_rec.ok_or_else(|| "@migrate requires 'from = ...'".to_string())?;
+                    let to_record = to_rec.ok_or_else(|| "@migrate requires 'to = ...'".to_string())?;
+                    migration = Some(MigrationSpec { from_record, to_record });
+                }
+                "schema_boundary" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut rec_name: Option<String> = None;
+                    let mut expected: Option<String> = None;
+                    let mut expected_fields: Option<String> = None;
+                    while !self.at(TokenKind::RParen) {
+                        let key = match self.peek_kind() {
+                            TokenKind::Ident | TokenKind::Record | TokenKind::From => self.bump().text,
+                            _ => self.expect_ident()?,
+                        };
+                        self.eat(TokenKind::Eq)?;
+                        let tok = match &self.peek().kind {
+                            TokenKind::String => self.bump(),
+                            _ => return Err("@schema_boundary values must be string literals".to_string()),
+                        };
+                        let val = tok.text.trim_matches('"').to_string();
+                        match key.as_str() {
+                            "record" | "schema" => rec_name = Some(val),
+                            "expected" | "sha256" | "pin" => expected = Some(val),
+                            "expected_fields" | "fields" => expected_fields = Some(val),
+                            _ => return Err(format!("unknown @schema_boundary key '{key}'")),
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    schema_boundaries.push(SchemaBoundarySpec {
+                        record_name: rec_name.ok_or_else(|| "@schema_boundary requires 'record = ...'".to_string())?,
+                        expected_sha256: expected.ok_or_else(|| "@schema_boundary requires 'expected = ...'".to_string())?,
+                        expected_fields,
+                    });
+                }
+                "pure" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.grade = Some(PurityGrade::Pure);
+                }
+                "unpure" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.grade = Some(PurityGrade::Unpure);
+                }
+                "grade" => {
+                    self.eat(TokenKind::LParen)?;
+                    let tok = match &self.peek().kind {
+                        TokenKind::String => self.bump(),
+                        _ => return Err("@grade(...) expects a string literal ('pure', 'delta_g', 'delta_l', 'unpure', 'opaque')".to_string()),
+                    };
+                    let val = tok.text.trim_matches('"').to_ascii_lowercase();
+                    self.eat(TokenKind::RParen)?;
+                    let g = match val.as_str() {
+                        "pure" => PurityGrade::Pure,
+                        "delta_g" | "g" => PurityGrade::DeltaG,
+                        "delta_l" | "l" => PurityGrade::DeltaL,
+                        "unpure" => PurityGrade::Unpure,
+                        "opaque" => PurityGrade::Opaque,
+                        _ => return Err(format!("unknown @grade '{val}'; expected pure, delta_g, delta_l, unpure, or opaque")),
+                    };
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.grade = Some(g);
+                }
+                "sealed" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.sealed = true;
+                }
+                "ghost" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) {
+                            let p = match &self.peek().kind {
+                                TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                _ => self.expect_ident()?,
+                            };
+                            ch.ghost_params.push(p);
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    } else {
+                        ch.is_ghost_fn = true;
+                    }
+                }
+                "tick_frozen" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.tick_frozen = true;
+                }
+                "tick_advance" => {
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    ch.tick_advance = true;
+                }
+                "tick_budget" => {
+                    self.eat(TokenKind::LParen)?;
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if matches!(self.peek_kind(), TokenKind::Int) {
+                        ch.max_ticks = Some(self.bump().int.max(0) as u64);
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "max_ticks" && key != "ticks" {
+                            return Err(format!("unknown @tick_budget key '{key}'; expected 'max_ticks'"));
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                            return Err("@tick_budget expects an integer".to_string());
+                        }
+                        ch.max_ticks = Some(self.bump().int.max(0) as u64);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "observe" => {
+                    self.eat(TokenKind::LParen)?;
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if matches!(self.peek_kind(), TokenKind::Int) {
+                        ch.observe_cost = Some(self.bump().int.max(0) as u64);
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "cost" {
+                            return Err(format!("unknown @observe key '{key}'; expected 'cost'"));
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                            return Err("@observe(cost = ...) expects an integer".to_string());
+                        }
+                        ch.observe_cost = Some(self.bump().int.max(0) as u64);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "observe_budget" => {
+                    self.eat(TokenKind::LParen)?;
+                    let ch = chronicle.get_or_insert_with(ChronicleSpec::default);
+                    if matches!(self.peek_kind(), TokenKind::Int) {
+                        ch.max_observe_cost = Some(self.bump().int.max(0) as u64);
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "max_cost" && key != "cost" {
+                            return Err(format!("unknown @observe_budget key '{key}'; expected 'max_cost'"));
+                        }
+                        if !matches!(self.peek_kind(), TokenKind::Int) {
+                            return Err("@observe_budget expects an integer".to_string());
+                        }
+                        ch.max_observe_cost = Some(self.bump().int.max(0) as u64);
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "well" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut id: Option<String> = None;
+                    let mut pin: Option<String> = None;
+                    while !self.at(TokenKind::RParen) {
+                        if matches!(self.peek_kind(), TokenKind::String) {
+                            id = Some(self.bump().text.trim_matches('"').to_string());
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            let val = match &self.peek().kind {
+                                TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                _ => return Err("@well(...) values must be string literals".to_string()),
+                            };
+                            match key.as_str() {
+                                "id" | "name" => id = Some(val),
+                                "pin" | "sha256" => pin = Some(val),
+                                _ => return Err(format!("unknown @well key '{key}'; expected 'id' or 'pin'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    well = Some(WellSpec {
+                        id: id.ok_or_else(|| "@well(...) requires an id".to_string())?,
+                        pin,
+                    });
+                }
+                "patch" => {
+                    self.eat(TokenKind::LParen)?;
+                    let target = if matches!(self.peek_kind(), TokenKind::String) {
+                        self.bump().text.trim_matches('"').to_string()
+                    } else {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        if key != "target" && key != "fn" {
+                            return Err(format!("unknown @patch key '{key}'; expected 'target'"));
+                        }
+                        match &self.peek().kind {
+                            TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                            _ => self.expect_ident()?,
+                        }
+                    };
+                    self.eat(TokenKind::RParen)?;
+                    patch = Some(PatchSpec { target });
+                }
+                "overlay" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut name: Option<String> = None;
+                    let mut base: Option<String> = None;
+                    let mut priority: i64 = 0;
+                    while !self.at(TokenKind::RParen) {
+                        let key = self.expect_ident()?;
+                        self.eat(TokenKind::Eq)?;
+                        match key.as_str() {
+                            "name" | "id" => {
+                                name = Some(match &self.peek().kind {
+                                    TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                    _ => self.expect_ident()?,
+                                });
+                            }
+                            "base" | "target" => {
+                                base = Some(match &self.peek().kind {
+                                    TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                    _ => self.expect_ident()?,
+                                });
+                            }
+                            "priority" | "prio" => {
+                                if !matches!(self.peek_kind(), TokenKind::Int) {
+                                    return Err("@overlay(priority = ...) expects an integer".to_string());
+                                }
+                                priority = self.bump().int;
+                            }
+                            _ => return Err(format!("unknown @overlay key '{key}'; expected 'name', 'base', or 'priority'")),
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    overlay = Some(OverlaySpec {
+                        name: name.ok_or_else(|| "@overlay requires 'name = ...'".to_string())?,
+                        base: base.ok_or_else(|| "@overlay requires 'base = ...'".to_string())?,
+                        priority,
+                    });
+                }
+                "attempt" | "fork" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut fork_id: Option<String> = None;
+                    let mut failures: u32 = 0;
+                    while !self.at(TokenKind::RParen) {
+                        if matches!(self.peek_kind(), TokenKind::String) {
+                            fork_id = Some(self.bump().text.trim_matches('"').to_string());
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            match key.as_str() {
+                                "fork" | "id" => {
+                                    fork_id = Some(match &self.peek().kind {
+                                        TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                        _ => self.expect_ident()?,
+                                    });
+                                }
+                                "failures" | "retries" | "kills" => {
+                                    if !matches!(self.peek_kind(), TokenKind::Int) {
+                                        return Err("@attempt(failures = ...) expects an integer".to_string());
+                                    }
+                                    failures = self.bump().int.max(0) as u32;
+                                }
+                                _ => return Err(format!("unknown @attempt key '{key}'; expected 'fork' or 'failures'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    attempt = Some(AttemptSpec {
+                        fork_id: fork_id.ok_or_else(|| "@attempt requires 'fork = ...'".to_string())?,
+                        failures,
+                    });
+                }
+                "gap" => {
+                    self.eat(TokenKind::LParen)?;
+                    let mut gid: Option<String> = None;
+                    let mut reason = String::new();
+                    let mut blocking = true;
+                    while !self.at(TokenKind::RParen) {
+                        if matches!(self.peek_kind(), TokenKind::String) && gid.is_none() {
+                            gid = Some(self.bump().text.trim_matches('"').to_string());
+                        } else {
+                            let key = self.expect_ident()?;
+                            self.eat(TokenKind::Eq)?;
+                            match key.as_str() {
+                                "id" => {
+                                    gid = Some(match &self.peek().kind {
+                                        TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                        _ => self.expect_ident()?,
+                                    });
+                                }
+                                "reason" | "msg" => {
+                                    reason = match &self.peek().kind {
+                                        TokenKind::String => self.bump().text.trim_matches('"').to_string(),
+                                        _ => self.expect_ident()?,
+                                    };
+                                }
+                                "blocking" => {
+                                    blocking = match self.peek_kind() {
+                                        TokenKind::True => { self.bump(); true }
+                                        TokenKind::False => { self.bump(); false }
+                                        _ => return Err("@gap(blocking = ...) expects 'true' or 'false'".to_string()),
+                                    };
+                                }
+                                _ => return Err(format!("unknown @gap key '{key}'; expected 'id', 'reason', or 'blocking'")),
+                            }
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                    gap = Some(GapSpec {
+                        id: gid.ok_or_else(|| "@gap requires \'id = \"S...\"|\"H...\"\'".to_string())?,
+                        reason,
+                        blocking,
+                    });
+                }
+                "derive" => {
+                    self.eat(TokenKind::LParen)?;
+                    while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                        let tr = self.expect_ident()?;
+                        if tr != "Eq" && tr != "Debug" && tr != "Json" {
+                            return Err(format!(
+                                "unknown @derive trait '{tr}' (supported: Eq, Debug, Json) [E1701]"
+                            ));
+                        }
+                        if !derives.contains(&tr) {
+                            derives.push(tr);
+                        }
+                        if !self.eat_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat(TokenKind::RParen)?;
+                }
+                "prop" => {
+                    let mut cases = 32usize;
+                    if self.eat_if(TokenKind::LParen) {
+                        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                            if self.at(TokenKind::Int) {
+                                let tok = self.bump();
+                                cases = tok.text.parse::<usize>().unwrap_or(32).max(1);
+                            } else {
+                                let key = self.expect_ident()?;
+                                self.eat(TokenKind::Eq)?;
+                                let tok = self.bump();
+                                if key == "cases" {
+                                    cases = tok.text.parse::<usize>().unwrap_or(32).max(1);
+                                }
+                            }
+                            if !self.eat_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.eat(TokenKind::RParen)?;
+                    }
+                    prop_cases = Some(cases);
                 }
                 _ => return Err(format!("unknown attribute '@{attr}'")),
             }
         }
-        Ok((export_name, symbol_name))
+        Ok((export_name, symbol_name, budget, warrant, belt, ffi_gates, proof_gate, assumes, epoch, migration, schema_boundaries, chronicle, well, patch, overlay, attempt, gap, derives, prop_cases))
     }
 
     /// `fn name(params) -> T` with no body, for `extern` blocks.
@@ -147,6 +1015,21 @@ impl Parser {
             body: Vec::new(),
             export_name: None,
             symbol_name: None,
+            budget: None,
+            warrant: None,
+            belt: None,
+            ffi_gates: None,
+            proof_gate: None,
+            assumes: Vec::new(),
+            migration: None,
+            schema_boundaries: Vec::new(),
+            chronicle: None,
+            well: None,
+            patch: None,
+            overlay: None,
+            attempt: None,
+            gap: None,
+            prop_cases: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -244,6 +1127,21 @@ impl Parser {
             body,
             export_name: None,
             symbol_name: None,
+            budget: None,
+            warrant: None,
+            belt: None,
+            ffi_gates: None,
+            proof_gate: None,
+            assumes: Vec::new(),
+            migration: None,
+            schema_boundaries: Vec::new(),
+            chronicle: None,
+            well: None,
+            patch: None,
+            overlay: None,
+            attempt: None,
+            gap: None,
+            prop_cases: None,
             span: start_span.merge(self.prev_span()),
         })
     }
@@ -315,7 +1213,22 @@ impl Parser {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            if self.at(TokenKind::Static) {
+            if self.at(TokenKind::At) {
+                let attrs = self.parse_fn_attrs()?;
+                let is_static = self.eat_if(TokenKind::Static);
+                let mut m = self.parse_fn()?;
+                m.is_static = is_static;
+                if attrs.3.is_some() {
+                    m.warrant = attrs.3;
+                }
+                if attrs.11.is_some() {
+                    m.chronicle = attrs.11;
+                }
+                if attrs.18.is_some() {
+                    m.prop_cases = attrs.18;
+                }
+                methods.push(m);
+            } else if self.at(TokenKind::Static) {
                 self.bump();
                 let mut m = self.parse_fn()?;
                 m.is_static = true;
@@ -342,6 +1255,7 @@ impl Parser {
             contracts,
             fields,
             methods,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -359,6 +1273,8 @@ impl Parser {
             name,
             fields,
             packed: false,
+            epoch: None,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -377,6 +1293,8 @@ impl Parser {
             name,
             fields,
             packed: true,
+            epoch: None,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -426,6 +1344,7 @@ impl Parser {
         Ok(EnumItem {
             name,
             variants,
+            derives: Vec::new(),
             span: start.merge(self.prev_span()),
         })
     }
@@ -464,6 +1383,8 @@ impl Parser {
                     name,
                     fields,
                     packed: true,
+                    epoch: None,
+                    derives: Vec::new(),
                     span: s_start.merge(self.prev_span()),
                 });
                 continue;
@@ -487,11 +1408,26 @@ impl Parser {
                 });
                 continue;
             }
-            let (exp, sym) = self.parse_fn_attrs()?;
+            let attrs = self.parse_fn_attrs()?;
             let mut f = self.parse_extern_fn()?;
-            f.export_name = exp;
-            if sym.is_some() {
-                f.symbol_name = sym;
+            f.export_name = attrs.0;
+            if attrs.1.is_some() {
+                f.symbol_name = attrs.1;
+            }
+            if attrs.2.is_some() {
+                f.budget = attrs.2;
+            }
+            if attrs.3.is_some() {
+                f.warrant = attrs.3;
+            }
+            if attrs.4.is_some() {
+                f.belt = attrs.4;
+            }
+            if attrs.11.is_some() {
+                f.chronicle = attrs.11;
+            }
+            if attrs.5.is_some() {
+                f.ffi_gates = attrs.5;
             }
             funcs.push(f);
         }
@@ -511,7 +1447,22 @@ impl Parser {
         self.eat(TokenKind::LBrace)?;
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            if self.at(TokenKind::Static) {
+            if self.at(TokenKind::At) {
+                let attrs = self.parse_fn_attrs()?;
+                let is_static = self.eat_if(TokenKind::Static);
+                let mut m = self.parse_fn()?;
+                m.is_static = is_static;
+                if attrs.3.is_some() {
+                    m.warrant = attrs.3;
+                }
+                if attrs.11.is_some() {
+                    m.chronicle = attrs.11;
+                }
+                if attrs.18.is_some() {
+                    m.prop_cases = attrs.18;
+                }
+                methods.push(m);
+            } else if self.at(TokenKind::Static) {
                 self.bump(); // consume "static"
                 let mut m = self.parse_fn()?;
                 m.is_static = true;
@@ -2654,4 +3605,431 @@ fn desugar_compare_chains(e: Expr) -> Expr {
         }
         _ => e,
     }
+}
+
+/// Wave C (Track 6): synthesize real AST methods for `@derive(Eq, Debug)` on a
+/// Wave C — Track 6: synthesize real AST methods for `@derive(Eq, Debug, Json)`.
+fn make_derived_fn(
+    name: &str,
+    params: Vec<Param>,
+    ret: TypeAst,
+    body: Vec<Stmt>,
+    sp: Span,
+) -> FnItem {
+    FnItem {
+        access: Access::Open,
+        is_static: false,
+        is_async: false,
+        is_abstract: false,
+        is_verified: false,
+        name: name.to_string(),
+        type_params: Vec::new(),
+        params,
+        ret: Some(ret),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        body,
+        export_name: None,
+        symbol_name: None,
+        budget: None,
+        warrant: None,
+        belt: None,
+        ffi_gates: None,
+        proof_gate: None,
+        assumes: Vec::new(),
+        migration: None,
+        schema_boundaries: Vec::new(),
+        chronicle: None,
+        well: None,
+        patch: None,
+        overlay: None,
+        attempt: None,
+        gap: None,
+        prop_cases: None,
+        span: sp,
+    }
+}
+
+fn build_eq_body(fields: &[Field], sp: Span) -> Vec<Stmt> {
+    let eq_expr = if fields.is_empty() {
+        Expr { kind: ExprKind::Bool(true), span: sp }
+    } else {
+        let mut iter = fields.iter().map(|f| {
+            let lhs = Expr {
+                kind: ExprKind::Member {
+                    base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                    name: f.name.clone(),
+                },
+                span: sp,
+            };
+            let rhs = Expr {
+                kind: ExprKind::Member {
+                    base: Box::new(Expr {
+                        kind: ExprKind::Ident("other".to_string()),
+                        span: sp,
+                    }),
+                    name: f.name.clone(),
+                },
+                span: sp,
+            };
+            if matches!(&f.ty, TypeAst::Named(n) if n != "json") {
+                Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Member {
+                                base: Box::new(lhs),
+                                name: "equals".to_string(),
+                            },
+                            span: sp,
+                        }),
+                        type_args: Vec::new(),
+                        args: vec![Arg::Pos(rhs)],
+                    },
+                    span: sp,
+                }
+            } else {
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Eq,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    span: sp,
+                }
+            }
+        });
+        let first = iter.next().unwrap();
+        iter.fold(first, |acc, next| Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::And,
+                lhs: Box::new(acc),
+                rhs: Box::new(next),
+            },
+            span: sp,
+        })
+    };
+    vec![Stmt::Return { value: Some(eq_expr), from_fn: None, span: sp }]
+}
+
+fn build_debug_expr(type_name: &str, fields: &[Field], sp: Span) -> Expr {
+    let mut parts: Vec<InterpPart> = Vec::new();
+    parts.push(InterpPart::Lit(format!("{type_name}(")));
+    for (idx, f) in fields.iter().enumerate() {
+        if idx > 0 {
+            parts.push(InterpPart::Lit(format!(", {}=", f.name)));
+        } else {
+            parts.push(InterpPart::Lit(format!("{}=", f.name)));
+        }
+        let self_field = Expr {
+            kind: ExprKind::Member {
+                base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                name: f.name.clone(),
+            },
+            span: sp,
+        };
+        let field_expr = match &f.ty {
+            TypeAst::Named(n) if n == "json" => Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr { kind: ExprKind::Ident("json_encode".to_string()), span: sp }),
+                    type_args: Vec::new(),
+                    args: vec![Arg::Pos(self_field)],
+                },
+                span: sp,
+            },
+            TypeAst::Named(_) => Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Member {
+                            base: Box::new(self_field),
+                            name: "debug_str".to_string(),
+                        },
+                        span: sp,
+                    }),
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                },
+                span: sp,
+            },
+            _ => self_field,
+        };
+        parts.push(InterpPart::Expr(field_expr));
+    }
+    parts.push(InterpPart::Lit(")".to_string()));
+    Expr { kind: ExprKind::Interpolate { parts }, span: sp }
+}
+
+fn field_to_json_expr(f: &Field, sp: Span) -> Result<Expr, String> {
+    let self_field = Expr {
+        kind: ExprKind::Member {
+            base: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+            name: f.name.clone(),
+        },
+        span: sp,
+    };
+    let wrap = |ctor: &str, arg: Expr| Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr { kind: ExprKind::Ident(ctor.to_string()), span: sp }),
+            type_args: Vec::new(),
+            args: vec![Arg::Pos(arg)],
+        },
+        span: sp,
+    };
+    match &f.ty {
+        TypeAst::Int
+        | TypeAst::I8
+        | TypeAst::I16
+        | TypeAst::I32
+        | TypeAst::U8
+        | TypeAst::U16
+        | TypeAst::U32
+        | TypeAst::U64 => Ok(wrap("json_int_new", self_field)),
+        TypeAst::Float | TypeAst::Dec(_) => Ok(wrap("json_float_new", self_field)),
+        TypeAst::Bool => Ok(wrap("json_bool_new", self_field)),
+        TypeAst::Str => Ok(wrap("json_string_new", self_field)),
+        TypeAst::Named(n) if n == "json" => Ok(self_field),
+        TypeAst::Named(_) => Ok(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Member {
+                        base: Box::new(self_field),
+                        name: "to_json".to_string(),
+                    },
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span: sp,
+        }),
+        other => Err(format!(
+            "unsupported field type '{other:?}' for field '{}' in @derive(Json) [E1702]",
+            f.name
+        )),
+    }
+}
+
+fn build_to_json_body(fields: &[Field], sp: Span) -> Result<Vec<Stmt>, String> {
+    let mut body = Vec::new();
+    body.push(Stmt::Decl {
+        is_const: false,
+        ty: Some(TypeAst::Named("json".to_string())),
+        names: vec!["_j".to_string()],
+        value: Some(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("json_object_new".to_string()),
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span: sp,
+        }),
+        mode: PoolMode::Frozen,
+        span: sp,
+    });
+    for f in fields {
+        let val_expr = field_to_json_expr(f, sp)?;
+        body.push(Stmt::Expr(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("json_set".to_string()),
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: vec![
+                    Arg::Pos(Expr { kind: ExprKind::Ident("_j".to_string()), span: sp }),
+                    Arg::Pos(Expr { kind: ExprKind::Str(f.name.clone()), span: sp }),
+                    Arg::Pos(val_expr),
+                ],
+            },
+            span: sp,
+        }));
+    }
+    body.push(Stmt::Return {
+        value: Some(Expr { kind: ExprKind::Ident("_j".to_string()), span: sp }),
+        from_fn: None,
+        span: sp,
+    });
+    Ok(body)
+}
+
+fn synthesize_blueprint_derives(b: &mut BlueprintItem) -> Result<(), String> {
+    if b.derives.is_empty() {
+        return Ok(());
+    }
+    let sp = b.span;
+    if b.derives.iter().any(|d| d == "Eq") && !b.methods.iter().any(|m| m.name == "equals") {
+        let other_ty = if b.type_params.is_empty() {
+            TypeAst::Named(b.name.clone())
+        } else {
+            TypeAst::Generic(
+                b.name.clone(),
+                b.type_params.iter().map(|tp| TypeAst::Named(tp.name.clone())).collect(),
+            )
+        };
+        let param = Param {
+            is_inout: false,
+            ty: other_ty,
+            name: "other".to_string(),
+            default: None,
+        };
+        b.methods.push(make_derived_fn(
+            "equals",
+            vec![param],
+            TypeAst::Bool,
+            build_eq_body(&b.fields, sp),
+            sp,
+        ));
+    }
+    if b.derives.iter().any(|d| d == "Debug") {
+        let dbg_expr = build_debug_expr(&b.name, &b.fields, sp);
+        if !b.methods.iter().any(|m| m.name == "debug_str") {
+            b.methods.push(make_derived_fn(
+                "debug_str",
+                Vec::new(),
+                TypeAst::Str,
+                vec![Stmt::Return { value: Some(dbg_expr.clone()), from_fn: None, span: sp }],
+                sp,
+            ));
+        }
+        if !b.methods.iter().any(|m| m.name == "to_str") {
+            b.methods.push(make_derived_fn(
+                "to_str",
+                Vec::new(),
+                TypeAst::Str,
+                vec![Stmt::Return { value: Some(dbg_expr), from_fn: None, span: sp }],
+                sp,
+            ));
+        }
+    }
+    if b.derives.iter().any(|d| d == "Json") && !b.methods.iter().any(|m| m.name == "to_json") {
+        let body = build_to_json_body(&b.fields, sp)?;
+        b.methods.push(make_derived_fn("to_json", Vec::new(), TypeAst::Named("json".to_string()), body, sp));
+    }
+    Ok(())
+}
+
+fn synthesize_record_derives(r: &RecordItem) -> Result<ExtensionItem, String> {
+    let sp = r.span;
+    let mut methods = Vec::new();
+    if r.derives.iter().any(|d| d == "Eq") {
+        let param = Param {
+            is_inout: false,
+            ty: TypeAst::Named(r.name.clone()),
+            name: "other".to_string(),
+            default: None,
+        };
+        methods.push(make_derived_fn(
+            "equals",
+            vec![param],
+            TypeAst::Bool,
+            build_eq_body(&r.fields, sp),
+            sp,
+        ));
+    }
+    if r.derives.iter().any(|d| d == "Debug") {
+        let dbg_expr = build_debug_expr(&r.name, &r.fields, sp);
+        methods.push(make_derived_fn(
+            "debug_str",
+            Vec::new(),
+            TypeAst::Str,
+            vec![Stmt::Return { value: Some(dbg_expr.clone()), from_fn: None, span: sp }],
+            sp,
+        ));
+        methods.push(make_derived_fn(
+            "to_str",
+            Vec::new(),
+            TypeAst::Str,
+            vec![Stmt::Return { value: Some(dbg_expr), from_fn: None, span: sp }],
+            sp,
+        ));
+    }
+    if r.derives.iter().any(|d| d == "Json") {
+        let body = build_to_json_body(&r.fields, sp)?;
+        methods.push(make_derived_fn("to_json", Vec::new(), TypeAst::Named("json".to_string()), body, sp));
+    }
+    Ok(ExtensionItem {
+        ty: TypeAst::Named(r.name.clone()),
+        methods,
+        span: sp,
+    })
+}
+
+fn synthesize_enum_derives(e: &EnumItem) -> Result<ExtensionItem, String> {
+    let sp = e.span;
+    let mut methods = Vec::new();
+    if e.derives.iter().any(|d| d == "Eq") {
+        let param = Param {
+            is_inout: false,
+            ty: TypeAst::Named(e.name.clone()),
+            name: "other".to_string(),
+            default: None,
+        };
+        let eq_expr = Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(Expr { kind: ExprKind::Self_, span: sp }),
+                rhs: Box::new(Expr { kind: ExprKind::Ident("other".to_string()), span: sp }),
+            },
+            span: sp,
+        };
+        methods.push(make_derived_fn(
+            "equals",
+            vec![param],
+            TypeAst::Bool,
+            vec![Stmt::Return { value: Some(eq_expr), from_fn: None, span: sp }],
+            sp,
+        ));
+    }
+    if e.derives.iter().any(|d| d == "Debug") {
+        let arms: Vec<(Expr, Vec<Stmt>)> = e
+            .variants
+            .iter()
+            .map(|v| {
+                let pat = Expr {
+                    kind: ExprKind::Member {
+                        base: Box::new(Expr { kind: ExprKind::Ident(e.name.clone()), span: sp }),
+                        name: v.name.clone(),
+                    },
+                    span: sp,
+                };
+                let ret_str = Expr {
+                    kind: ExprKind::Str(format!("{}::{}", e.name, v.name)),
+                    span: sp,
+                };
+                (pat, vec![Stmt::Return { value: Some(ret_str), from_fn: None, span: sp }])
+            })
+            .collect();
+        let body = vec![
+            Stmt::Match {
+                expr: Expr { kind: ExprKind::Self_, span: sp },
+                arms,
+                default: Some(vec![Stmt::Return {
+                    value: Some(Expr { kind: ExprKind::Str(e.name.clone()), span: sp }),
+                    from_fn: None,
+                    span: sp,
+                }]),
+                span: sp,
+            },
+            Stmt::Return {
+                value: Some(Expr { kind: ExprKind::Str(e.name.clone()), span: sp }),
+                from_fn: None,
+                span: sp,
+            },
+        ];
+        methods.push(make_derived_fn("debug_str", Vec::new(), TypeAst::Str, body.clone(), sp));
+        methods.push(make_derived_fn("to_str", Vec::new(), TypeAst::Str, body, sp));
+    }
+    if e.derives.iter().any(|d| d == "Json") {
+        return Err(format!(
+            "@derive(Json) is not yet supported on enum '{}' [E1703]",
+            e.name
+        ));
+    }
+    Ok(ExtensionItem {
+        ty: TypeAst::Named(e.name.clone()),
+        methods,
+        span: sp,
+    })
 }

@@ -274,7 +274,6 @@ pub fn fingerprint(
     h = fnv(h, runtime_bytes);
     h = fnv(h, &[0xff]);
     for f in files {
-        h = mix(h, &f.id.to_string());
         h = mix(h, &f.path);
         h = fnv(h, f.src.as_bytes());
         h = fnv(h, &[0xff]);
@@ -985,5 +984,14 @@ mod tests {
 
     fn rt(bytes: &[u8], triple: &str, opt: &str, cov: bool, g: bool, fs: bool, pt: bool) -> String {
         runtime_fingerprint(bytes, "clang-probe-nonexistent-xyz", triple, opt, cov, g, fs, pt)
+    }
+
+    #[test]
+    fn fingerprint_ignores_volatile_file_id() {
+        let a = vec![SourceFile::new(0, "main.sn".to_string(), "fn main() { print(1) }\n".to_string())];
+        let b = vec![SourceFile::new(7, "main.sn".to_string(), "fn main() { print(1) }\n".to_string())];
+        let fa = fingerprint(&a, "x86_64-unknown-linux-gnu", "0", &[], false, "clang", b"rt");
+        let fb = fingerprint(&b, "x86_64-unknown-linux-gnu", "0", &[], false, "clang", b"rt");
+        assert_eq!(fa, fb, "cache fingerprint must not depend on DFS file id");
     }
 }

@@ -152,8 +152,8 @@ fn main() {
     let (ok2, stdout2, stderr2) = run_llm_dump(&["llm-dump", "--json"]);
     assert!(ok2, "catalog-only JSON must succeed: {stderr2}");
     let c: serde_json::Value = serde_json::from_str(&stdout2).unwrap();
-    assert!(c["catalog"]["emitted"].as_array().unwrap().len() >= 20);
-    assert!(c["catalog"]["allocated"].as_array().unwrap().len() >= 25);
+    assert!(c["catalog"]["emitted"].as_array().unwrap().len() >= 70);
+    assert_eq!(c["catalog"]["allocated"].as_array().unwrap().len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

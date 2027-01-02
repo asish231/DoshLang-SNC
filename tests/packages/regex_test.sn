@@ -1,0 +1,240 @@
+use regex.regex
+use std.test
+
+fn must_compile(str pattern) -> Regex {
+    Regex r = empty_regex()
+    error err = none
+    r, err = compile_regex(pattern)
+    assert_true(err == none)
+    return r
+}
+
+fn main() {
+    // 1. Literals and empty patterns
+    Regex r_empty = must_compile("")
+    assert_true(regex_is_match(r_empty, ""))
+    assert_true(regex_is_match(r_empty, "abc"))
+
+    Regex r_lit = must_compile("hello")
+    assert_true(regex_is_match(r_lit, "hello"))
+    assert_true(regex_is_match(r_lit, "say hello world"))
+    assert_false(regex_is_match(r_lit, "helo"))
+    assert_false(regex_is_match(r_lit, ""))
+
+    // 2. Wildcard '.' (does not match newline)
+    Regex r_dot = must_compile("a.c")
+    assert_true(regex_is_match(r_dot, "abc"))
+    assert_true(regex_is_match(r_dot, "a1c"))
+    assert_true(regex_is_match(r_dot, "a c"))
+    assert_false(regex_is_match(r_dot, "a\nc"))
+    assert_false(regex_is_match(r_dot, "ac"))
+
+    // 3. Anchors '^' and '$'
+    Regex r_bol = must_compile("^foo")
+    assert_true(regex_is_match(r_bol, "foobar"))
+    assert_false(regex_is_match(r_bol, "barfoo"))
+
+    Regex r_eol = must_compile("bar$")
+    assert_true(regex_is_match(r_eol, "foobar"))
+    assert_false(regex_is_match(r_eol, "barfoo"))
+
+    Regex r_exact = must_compile("^exact$")
+    assert_true(regex_is_match(r_exact, "exact"))
+    assert_false(regex_is_match(r_exact, "exact!"))
+    assert_false(regex_is_match(r_exact, " exact"))
+    assert_false(regex_is_match(r_exact, "not exact"))
+
+    // 4. Quantifiers '*', '+', '?'
+    Regex r_star = must_compile("^ab*c$")
+    assert_true(regex_is_match(r_star, "ac"))
+    assert_true(regex_is_match(r_star, "abc"))
+    assert_true(regex_is_match(r_star, "abbbc"))
+    assert_false(regex_is_match(r_star, "abdc"))
+
+    Regex r_plus = must_compile("^ab+c$")
+    assert_false(regex_is_match(r_plus, "ac"))
+    assert_true(regex_is_match(r_plus, "abc"))
+    assert_true(regex_is_match(r_plus, "abbbbc"))
+
+    Regex r_opt = must_compile("^colou?r$")
+    assert_true(regex_is_match(r_opt, "color"))
+    assert_true(regex_is_match(r_opt, "colour"))
+    assert_false(regex_is_match(r_opt, "colouur"))
+
+    // 5. Character classes [abc], [^abc], [a-z0-9_]
+    Regex r_cls = must_compile("^[a-z]+$")
+    assert_true(regex_is_match(r_cls, "hello"))
+    assert_false(regex_is_match(r_cls, "Hello"))
+    assert_false(regex_is_match(r_cls, "hello1"))
+
+    Regex r_ncls = must_compile("^[^0-9]+$")
+    assert_true(regex_is_match(r_ncls, "abc_!"))
+    assert_false(regex_is_match(r_ncls, "abc5"))
+    assert_false(regex_is_match(r_ncls, "0"))
+
+    Regex r_ident = must_compile("^[a-zA-Z_][a-zA-Z0-9_]*$")
+    assert_true(regex_is_match(r_ident, "_var_123"))
+    assert_true(regex_is_match(r_ident, "FooBar"))
+    assert_false(regex_is_match(r_ident, "123abc"))
+    assert_false(regex_is_match(r_ident, "a-b"))
+
+    Regex r_set = must_compile("^v[123]\\.[0-9]$")
+    assert_true(regex_is_match(r_set, "v2.5"))
+    assert_false(regex_is_match(r_set, "v4.5"))
+    assert_false(regex_is_match(r_set, "v2a5"))
+
+    // 6. Shorthand escapes \d, \D, \w, \W, \s, \S and literal escapes
+    Regex r_digits = must_compile("^\\d+$")
+    assert_true(regex_is_match(r_digits, "0123456789"))
+    assert_false(regex_is_match(r_digits, "12a34"))
+
+    Regex r_ndigit = must_compile("^\\D+$")
+    assert_true(regex_is_match(r_ndigit, "abc!"))
+    assert_false(regex_is_match(r_ndigit, "ab1c"))
+
+    Regex r_word = must_compile("^\\w+$")
+    assert_true(regex_is_match(r_word, "sn_lang_2027"))
+    assert_false(regex_is_match(r_word, "sn lang"))
+
+    Regex r_nword = must_compile("^\\W+$")
+    assert_true(regex_is_match(r_nword, " -!@"))
+    assert_false(regex_is_match(r_nword, " -a!"))
+
+    Regex r_space = must_compile("^a\\s+b$")
+    assert_true(regex_is_match(r_space, "a   b"))
+    assert_true(regex_is_match(r_space, "a\t\nb"))
+    assert_false(regex_is_match(r_space, "ab"))
+
+    Regex r_nspace = must_compile("^\\S+$")
+    assert_true(regex_is_match(r_nspace, "hello!"))
+    assert_false(regex_is_match(r_nspace, "hel lo"))
+
+    Regex r_esc = must_compile("^a\\.b\\*c\\+d\\?e\\\\f\\[g\\]h\\(i\\)j\\^k\\$l$")
+    assert_true(regex_is_match(r_esc, "a.b*c+d?e\\f[g]h(i)j^k$l"))
+
+    // 7. Alternation and grouping
+    Regex r_alt = must_compile("^(cat|dog)$")
+    assert_true(regex_is_match(r_alt, "cat"))
+    assert_true(regex_is_match(r_alt, "dog"))
+    assert_false(regex_is_match(r_alt, "bird"))
+    assert_false(regex_is_match(r_alt, "catdog"))
+
+    Regex r_grp = must_compile("^(ab)+$")
+    assert_true(regex_is_match(r_grp, "ab"))
+    assert_true(regex_is_match(r_grp, "ababab"))
+    assert_false(regex_is_match(r_grp, "aba"))
+    assert_false(regex_is_match(r_grp, ""))
+
+    Regex r_nested = must_compile("^((foo|bar)+\\d?)$")
+    assert_true(regex_is_match(r_nested, "foobar9"))
+    assert_true(regex_is_match(r_nested, "barfoo"))
+    assert_false(regex_is_match(r_nested, "foobaz"))
+
+    // 8. ReDoS resistance (Thompson NFA runs in linear time on (a+)+b)
+    Regex r_redos = must_compile("^(a+)+b$")
+    assert_false(regex_is_match(r_redos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaac"))
+    assert_true(regex_is_match(r_redos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"))
+
+    // 9. regex_find (leftmost greedy)
+    Regex r_num = must_compile("\\d+")
+    RegexMatch m1 = regex_find(r_num, "order 42 costs 100")
+    assert_true(m1.matched)
+    assert_eq_int(m1.start, 6)
+    assert_eq_int(m1.end, 8)
+    assert_eq_str(m1.text, "42")
+
+    RegexMatch m_miss = regex_find(r_num, "no numbers here")
+    assert_false(m_miss.matched)
+    assert_eq_int(m_miss.start, -1)
+    assert_eq_int(m_miss.end, -1)
+    assert_eq_str(m_miss.text, "")
+
+    // 10. regex_find_all (non-overlapping)
+    list<RegexMatch> all_m = regex_find_all(r_num, "a1 b22 c333 d4")
+    assert_eq_int(all_m.length(), 4)
+    assert_eq_str(all_m[0].text, "1")
+    assert_eq_str(all_m[1].text, "22")
+    assert_eq_str(all_m[2].text, "333")
+    assert_eq_str(all_m[3].text, "4")
+
+    // 11. regex_replace_all
+    str replaced = regex_replace_all(r_num, "x=10, y=200, z=3", "#")
+    assert_eq_str(replaced, "x=#, y=#, z=#")
+
+    Regex r_ws = must_compile("\\s+")
+    assert_eq_str(regex_replace_all(r_ws, "foo   bar\t\nbaz", " "), "foo bar baz")
+
+    // 12. regex_split
+    Regex r_sep = must_compile("[,;\\s]+")
+    list<str> parts = regex_split(r_sep, "one, two;  three,four")
+    assert_eq_int(parts.length(), 4)
+    assert_eq_str(parts[0], "one")
+    assert_eq_str(parts[1], "two")
+    assert_eq_str(parts[2], "three")
+    assert_eq_str(parts[3], "four")
+
+    // 13. Convenience regex_match_str
+    bool ok_conv = false
+    error err_conv = none
+    ok_conv, err_conv = regex_match_str("^\\w+@\\w+\\.\\w+$", "user@example.com")
+    assert_true(err_conv == none)
+    assert_true(ok_conv)
+
+    // 14. Error handling on invalid patterns
+    Regex bad = empty_regex()
+    error bad_err = none
+    bad, bad_err = compile_regex("[abc")
+    assert_true(bad_err != none)
+
+    bad, bad_err = compile_regex("(abc")
+    assert_true(bad_err != none)
+
+    bad, bad_err = compile_regex("abc)")
+    assert_true(bad_err != none)
+
+    bad, bad_err = compile_regex("abc\\")
+    assert_true(bad_err != none)
+
+    bad, bad_err = compile_regex("*abc")
+    assert_true(bad_err != none)
+
+    ok_conv, err_conv = regex_match_str("[unclosed", "abc")
+    assert_true(err_conv != none)
+    assert_false(ok_conv)
+
+    // 15. Parallel nursery batch matching/filtering (36 inputs >= 8 to trigger 4 workers)
+    Regex r_log = must_compile("^(ERROR|WARN):\\s+\\d+$")
+    list<str> batch = []
+    int i = 0
+    while (i < 36) {
+        if (i % 3 == 0) {
+            batch.push("ERROR: " + cast(i, str))
+        } else if (i % 3 == 1) {
+            batch.push("WARN: " + cast(i, str))
+        } else {
+            batch.push("INFO: " + cast(i, str))
+        }
+        i += 1
+    }
+    list<bool> flags = regex_match_batch(r_log, batch)
+    assert_eq_int(flags.length(), 36)
+    int true_count = 0
+    i = 0
+    while (i < 36) {
+        if (i % 3 == 2) {
+            assert_false(flags[i])
+        } else {
+            assert_true(flags[i])
+            true_count += 1
+        }
+        i += 1
+    }
+    assert_eq_int(true_count, 24)
+
+    list<str> filtered = regex_filter_batch(r_log, batch)
+    assert_eq_int(filtered.length(), 24)
+    assert_eq_str(filtered[0], "ERROR: 0")
+    assert_eq_str(filtered[1], "WARN: 1")
+    assert_eq_str(filtered[2], "ERROR: 3")
+    assert_eq_str(filtered[23], "WARN: 34")
+}

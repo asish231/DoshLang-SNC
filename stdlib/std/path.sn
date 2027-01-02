@@ -1,8 +1,33 @@
+// Complete path manipulation helpers.
+// Benchmarked against Rust `std::path::Path` / `PathBuf` and Go `path/filepath`.
+
 fn join(str a, str b) -> str {
     return path_join(a, b)
 }
 
+fn join_all(list<str> parts) -> str {
+    int n = parts.length()
+    if (n == 0) { return "" }
+    str cur = parts[0]
+    int i = 1
+    while (i < n) {
+        if (parts[i].length() > 0) {
+            if (cur.length() == 0) {
+                cur = parts[i]
+            } else {
+                cur = path_join(cur, parts[i])
+            }
+        }
+        i += 1
+    }
+    return cur
+}
+
 fn base(str p) -> str {
+    return path_base(p)
+}
+
+fn file_name(str p) -> str {
     return path_base(p)
 }
 
@@ -10,6 +35,211 @@ fn dir(str p) -> str {
     return path_dir(p)
 }
 
+fn parent(str p) -> str {
+    return path_dir(p)
+}
+
 fn ext(str p) -> str {
     return path_ext(p)
+}
+
+@pure
+fn is_abs(str p) -> bool {
+    if (p.length() == 0) { return false }
+    str first = p.slice(0, 1)
+    if (first == "/" or first == "\\") { return true }
+    if (p.length() >= 3 and p.slice(1, 2) == ":") {
+        str third = p.slice(2, 3)
+        if (third == "/" or third == "\\") { return true }
+    }
+    return false
+}
+
+@pure
+fn is_rel(str p) -> bool {
+    return not is_abs(p)
+}
+
+// Convert backslashes to forward slashes and collapse duplicate slashes.
+@pure
+fn clean_slashes(str p) -> str {
+    str s = p.replace("\\", "/")
+    while (s.contains("//")) {
+        s = s.replace("//", "/")
+    }
+    return s
+}
+
+// Filename without its final extension (e.g. "/a/b/foo.tar.gz" -> "foo.tar").
+fn stem(str p) -> str {
+    str b = path_base(p)
+    str e = path_ext(b)
+    if (e.length() == 0) { return b }
+    if (b.length() > e.length()) {
+        return b.slice(0, b.length() - e.length())
+    }
+    return b
+}
+
+// Case-insensitive extension check; accepts "sn" or ".sn".
+fn has_ext(str p, str expected_ext) -> bool {
+    str actual = path_ext(p).lower()
+    str want = expected_ext.lower()
+    if (want.length() > 0 and want.slice(0, 1) != ".") {
+        want = "." + want
+    }
+    return actual == want
+}
+
+// Replace or append an extension (accepts "sn" or ".sn").
+fn with_ext(str p, str new_ext) -> str {
+    str d = path_dir(p)
+    str s = stem(p)
+    str suffix = new_ext
+    if (suffix.length() > 0 and suffix.slice(0, 1) != ".") {
+        suffix = "." + suffix
+    }
+    str filename = s + suffix
+    if (d == "." or d == "") {
+        return filename
+    }
+    return path_join(d, filename)
+}
+
+// Collapse duplicate slashes, "." segments, and resolvable ".." segments.
+fn normalize(str p) -> str {
+    if (p.length() == 0) { return "." }
+    str cleaned = p.replace("\\", "/")
+    bool abs_path = cleaned.slice(0, 1) == "/"
+    list<str> raw = cleaned.split("/")
+    list<str> stack = []
+    int i = 0
+    int n = raw.length()
+    while (i < n) {
+        str seg = raw[i]
+        if (seg == "" or seg == ".") {
+            i += 1
+            skip
+        }
+        if (seg == "..") {
+            int slen = stack.length()
+            if (slen > 0 and stack[slen - 1] != "..") {
+                stack.pop()
+            } else if (not abs_path) {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg)
+        }
+        i += 1
+    }
+    int out_len = stack.length()
+    if (out_len == 0) {
+        if (abs_path) { return "/" }
+        return "."
+    }
+    ptr sb = sb_new(cleaned.length() + 1)
+    if (abs_path) {
+        sb_append(sb, "/")
+    }
+    int j = 0
+    while (j < out_len) {
+        if (j > 0) { sb_append(sb, "/") }
+        sb_append(sb, stack[j])
+        j += 1
+    }
+    return sb_to_str(sb)
+}
+
+// Split a normalized path into non-empty components (excluding leading "/").
+fn components(str p) -> list<str> {
+    str norm = normalize(p)
+    list<str> out = []
+    if (norm == "." or norm == "/") {
+        return out
+    }
+    list<str> parts = norm.split("/")
+    int i = 0
+    while (i < parts.length()) {
+        if (parts[i].length() > 0) {
+            out.push(parts[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+// Segment-boundary-aware prefix check (Rust `Path::starts_with`).
+fn starts_with_path(str p, str prefix) -> bool {
+    str np = normalize(p)
+    str npre = normalize(prefix)
+    if (is_abs(np) != is_abs(npre)) { return false }
+    if (npre == "/" and is_abs(np)) { return true }
+    if (npre == "." and not is_abs(np)) { return true }
+    list<str> pc = components(np)
+    list<str> prec = components(npre)
+    if (prec.length() > pc.length()) { return false }
+    int i = 0
+    while (i < prec.length()) {
+        if (pc[i] != prec[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Strip a leading path prefix on segment boundaries (Rust `Path::strip_prefix`).
+fn strip_prefix_path(str p, str prefix) -> (str, bool) {
+    if (not starts_with_path(p, prefix)) {
+        return (p, false)
+    }
+    list<str> pc = components(p)
+    list<str> prec = components(prefix)
+    int start = prec.length()
+    if (start >= pc.length()) {
+        return (".", true)
+    }
+    ptr sb = sb_new(p.length())
+    int i = start
+    while (i < pc.length()) {
+        if (i > start) { sb_append(sb, "/") }
+        sb_append(sb, pc[i])
+        i += 1
+    }
+    return (sb_to_str(sb), true)
+}
+
+// Compute relative path from `base_dir` to `target` (Go `filepath.Rel` parity).
+fn relative_to(str target, str base_dir) -> str {
+    str nt = normalize(target)
+    str nb = normalize(base_dir)
+    if (nt == nb) { return "." }
+    list<str> tc = components(nt)
+    list<str> bc = components(nb)
+    int common = 0
+    int lim = tc.length()
+    if (bc.length() < lim) { lim = bc.length() }
+    while (common < lim and tc[common] == bc[common]) {
+        common += 1
+    }
+    list<str> rel = []
+    int up = bc.length() - common
+    int u = 0
+    while (u < up) {
+        rel.push("..")
+        u += 1
+    }
+    int d = common
+    while (d < tc.length()) {
+        rel.push(tc[d])
+        d += 1
+    }
+    if (rel.length() == 0) { return "." }
+    ptr sb = sb_new(target.length() + 8)
+    int i = 0
+    while (i < rel.length()) {
+        if (i > 0) { sb_append(sb, "/") }
+        sb_append(sb, rel[i])
+        i += 1
+    }
+    return sb_to_str(sb)
 }

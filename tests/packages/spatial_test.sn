@@ -1,0 +1,280 @@
+// Unit test suite for `packages/spatial/spatial.sn`
+
+use std.test
+use std.math
+use spatial.spatial
+
+fn assert_close(float actual, float expected, float eps, str msg) {
+    float diff = fabs(actual - expected)
+    if (diff > eps) {
+        print("FAIL assert_close [{msg}]: actual={actual}, expected={expected}, diff={diff}")
+    }
+    assert_true(diff <= eps)
+}
+
+fn contains_int(list<int> xs, int target) -> bool {
+    int i = 0
+    while (i < xs.length()) {
+        if (xs[i] == target) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn main() {
+    // 1. Primitives & Distance Metrics
+    Point2D p1 = point2d(0.0, 0.0)
+    Point2D p2 = point2d(3.0, 4.0)
+    assert_close(dist2d_sq(p1.x, p1.y, p2.x, p2.y), 25.0, 1e-12, "dist2d_sq")
+    assert_close(dist2d(p1.x, p1.y, p2.x, p2.y), 5.0, 1e-12, "dist2d")
+    assert_close(manhattan2d(p1.x, p1.y, p2.x, p2.y), 7.0, 1e-12, "manhattan2d")
+    assert_close(chebyshev2d(p1.x, p1.y, p2.x, p2.y), 4.0, 1e-12, "chebyshev2d")
+
+    Point3D a3 = point3d(1.0, 2.0, 3.0)
+    Point3D b3 = point3d(4.0, 6.0, 15.0)
+    assert_close(dist3d_sq(a3.x, a3.y, a3.z, b3.x, b3.y, b3.z), 169.0, 1e-12, "dist3d_sq")
+    assert_close(dist3d(a3.x, a3.y, a3.z, b3.x, b3.y, b3.z), 13.0, 1e-12, "dist3d")
+
+    // Haversine WGS84 (R = 6371.0088 km)
+    // Equator 1 degree longitude = pi / 180 * 6371.0088
+    float eq1 = haversine_km(0.0, 0.0, 0.0, 1.0)
+    assert_close(eq1, 111.1950802335329, 1e-9, "haversine eq 1 deg")
+    // Same point = 0
+    assert_close(haversine_km(25.5941, 85.1376, 25.5941, 85.1376), 0.0, 1e-12, "haversine zero")
+    // Patna -> New Delhi (exact WGS84 haversine km)
+    float pn_dl = haversine_km(25.5941, 85.1376, 28.6139, 77.2090)
+    assert_close(pn_dl, 853.3515241477627, 1e-9, "haversine patna-delhi")
+    // Antipodal points = pi * R
+    float anti = haversine_km(0.0, 0.0, 0.0, 180.0)
+    assert_close(anti, pi() * wgs84_earth_radius_km(), 1e-9, "haversine antipodal")
+
+    // Bearing
+    assert_close(bearing_deg(0.0, 0.0, 10.0, 0.0), 0.0, 1e-9, "bearing north")
+    assert_close(bearing_deg(0.0, 0.0, 0.0, 10.0), 90.0, 1e-9, "bearing east")
+    assert_close(bearing_deg(10.0, 0.0, 0.0, 0.0), 180.0, 1e-9, "bearing south")
+    assert_close(bearing_deg(0.0, 10.0, 0.0, 0.0), 270.0, 1e-9, "bearing west")
+
+    // 2. BBox2D & BBox3D
+    BBox2D box_a = bbox2d(0.0, 0.0, 10.0, 10.0)
+    BBox2D box_b = bbox2d(5.0, 5.0, 15.0, 20.0)
+    BBox2D box_c = bbox2d(20.0, 20.0, 25.0, 25.0)
+    assert_true(bbox_contains(box_a, 5.0, 5.0))
+    assert_true(bbox_contains(box_a, 0.0, 10.0))
+    assert_false(bbox_contains(box_a, 10.1, 5.0))
+    assert_true(bbox_intersects(box_a, box_b))
+    assert_false(bbox_intersects(box_a, box_c))
+    assert_close(bbox_area(box_a), 100.0, 1e-12, "bbox_area")
+    BBox2D box_u = bbox_union(box_a, box_b)
+    assert_close(box_u.min_x, 0.0, 1e-12, "union min_x")
+    assert_close(box_u.min_y, 0.0, 1e-12, "union min_y")
+    assert_close(box_u.max_x, 15.0, 1e-12, "union max_x")
+    assert_close(box_u.max_y, 20.0, 1e-12, "union max_y")
+    BBox2D box_e = bbox_expand(box_a, 2.5)
+    assert_close(bbox_area(box_e), 225.0, 1e-12, "expand area")
+    BBox2D box_inv = bbox2d(5.0, 5.0, 2.0, 2.0)
+    assert_close(bbox_area(box_inv), 0.0, 1e-12, "inverted area")
+    BBox3D b3d = bbox3d(0.0, 0.0, 0.0, 1.0, 2.0, 3.0)
+    assert_close(b3d.max_z, 3.0, 1e-12, "bbox3d")
+
+    // 3. Morton & Hilbert 2D SFC round-trip
+    int mx = 17
+    int my = 42
+    int mc = morton_encode2d(mx, my)
+    assert_eq_int(morton_decode_x(mc), mx)
+    assert_eq_int(morton_decode_y(mc), my)
+
+    int hx = 23
+    int hy = 51
+    int hc = hilbert_encode2d(hx, hy, 8)
+    assert_eq_int(hilbert_decode_x(hc, 8), hx)
+    assert_eq_int(hilbert_decode_y(hc, 8), hy)
+
+    // 4. HilbertIndex2D: cell collisions, box_query, radius_query, exact knn
+    HilbertIndex2D idx = new_hilbert_index2d(8, 0.0, 0.0, 100.0, 100.0)
+    // Intentionally insert 3 colliding points in the same quantized cell!
+    idx.insert(10.001, 20.001, 1001)
+    idx.insert(10.002, 20.002, 1002)
+    idx.insert(10.003, 20.003, 1003)
+    idx.insert(50.0, 50.0, 2001)
+    idx.insert(80.0, 80.0, 3001)
+    idx.insert(10.5, 20.5, 1004)
+    int ep = idx.build()
+    assert_true(ep >= 1)
+    assert_eq_int(idx.len(), 6)
+    // Colliding points share a cell so cell_count < len
+    assert_true(idx.cell_count() < idx.len())
+
+    // Box query must recover ALL 3 colliding points
+    list<int> col_res = idx.box_query(9.9, 19.9, 10.1, 20.1)
+    assert_eq_int(col_res.length(), 3)
+    assert_true(contains_int(col_res, 1001))
+    assert_true(contains_int(col_res, 1002))
+    assert_true(contains_int(col_res, 1003))
+
+    // Radius query
+    list<int> rad_res = idx.radius_query(10.0, 20.0, 0.1)
+    assert_eq_int(rad_res.length(), 3)
+    list<int> rad_res2 = idx.radius_query(10.0, 20.0, 1.0)
+    assert_eq_int(rad_res2.length(), 4)
+    assert_true(contains_int(rad_res2, 1004))
+
+    // Empty / out-of-bounds box query
+    list<int> empty_res = idx.box_query(200.0, 200.0, 300.0, 300.0)
+    assert_eq_int(empty_res.length(), 0)
+
+    // Differential test: 300 pseudo-random points, verify box/radius/k-NN vs brute force
+    HilbertIndex2D ridx = new_hilbert_index2d(9, 0.0, 0.0, 1000.0, 1000.0)
+    list<float> rxs = []
+    list<float> rys = []
+    int seed = 1234567
+    int ri = 0
+    while (ri < 300) {
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        float rx = cast(seed % 100000, float) / 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        float ry = cast(seed % 100000, float) / 100.0
+        rxs.push(rx)
+        rys.push(ry)
+        ridx.insert(rx, ry, ri)
+        ri = ri + 1
+    }
+    ridx.build()
+
+    list<int> bq = ridx.box_query(250.0, 300.0, 620.0, 740.0)
+    int bf_box_count = 0
+    ri = 0
+    while (ri < 300) {
+        if (rxs[ri] >= 250.0 and rxs[ri] <= 620.0 and rys[ri] >= 300.0 and rys[ri] <= 740.0) {
+            bf_box_count = bf_box_count + 1
+            assert_true(contains_int(bq, ri))
+        }
+        ri = ri + 1
+    }
+    assert_eq_int(bq.length(), bf_box_count)
+
+    list<int> rq = ridx.radius_query(500.0, 500.0, 180.0)
+    int bf_rad_count = 0
+    ri = 0
+    while (ri < 300) {
+        if (dist2d_sq(rxs[ri], rys[ri], 500.0, 500.0) <= 180.0 * 180.0) {
+            bf_rad_count = bf_rad_count + 1
+            assert_true(contains_int(rq, ri))
+        }
+        ri = ri + 1
+    }
+    assert_eq_int(rq.length(), bf_rad_count)
+
+    // Verify exact k-NN (k=10) order & distances match brute force
+    list<int> knn_ids = ridx.knn(500.0, 500.0, 10)
+    assert_eq_int(knn_ids.length(), 10)
+    // Monotone non-decreasing distances
+    int ki = 1
+    while (ki < 10) {
+        float d_prev = dist2d_sq(rxs[knn_ids[ki - 1]], rys[knn_ids[ki - 1]], 500.0, 500.0)
+        float d_cur = dist2d_sq(rxs[knn_ids[ki]], rys[knn_ids[ki]], 500.0, 500.0)
+        assert_true(d_prev <= d_cur + 1e-12)
+        ki = ki + 1
+    }
+    // No point outside knn_ids is strictly closer than the 10th neighbor
+    float kth_dsq = dist2d_sq(rxs[knn_ids[9]], rys[knn_ids[9]], 500.0, 500.0)
+    ri = 0
+    while (ri < 300) {
+        if (not contains_int(knn_ids, ri)) {
+            assert_true(dist2d_sq(rxs[ri], rys[ri], 500.0, 500.0) >= kth_dsq - 1e-12)
+        }
+        ri = ri + 1
+    }
+
+    // 5. Computational Geometry: Convex Hull (with collinear & interior points)
+    list<float> hxs = []
+    list<float> hys = []
+    hxs.push(0.0)
+    hys.push(0.0)   // 0 corner
+    hxs.push(5.0)
+    hys.push(0.0)   // 1 collinear bottom
+    hxs.push(10.0)
+    hys.push(0.0)   // 2 corner
+    hxs.push(10.0)
+    hys.push(5.0)   // 3 collinear right
+    hxs.push(10.0)
+    hys.push(10.0)  // 4 corner
+    hxs.push(5.0)
+    hys.push(10.0)  // 5 collinear top
+    hxs.push(0.0)
+    hys.push(10.0)  // 6 corner
+    hxs.push(0.0)
+    hys.push(5.0)   // 7 collinear left
+    hxs.push(5.0)
+    hys.push(5.0)   // 8 interior
+    hxs.push(3.0)
+    hys.push(7.0)   // 9 interior
+    list<int> hull = convex_hull(hxs, hys)
+    assert_eq_int(hull.length(), 4)
+    assert_eq_int(hull[0], 0)
+    assert_eq_int(hull[1], 2)
+    assert_eq_int(hull[2], 4)
+    assert_eq_int(hull[3], 6)
+
+    // 6. Polygon Ops (unit 10x10 square)
+    list<float> pxs = []
+    list<float> pys = []
+    pxs.push(0.0)
+    pys.push(0.0)
+    pxs.push(10.0)
+    pys.push(0.0)
+    pxs.push(10.0)
+    pys.push(10.0)
+    pxs.push(0.0)
+    pys.push(10.0)
+    assert_close(polygon_area(pxs, pys), 100.0, 1e-12, "polygon_area")
+    assert_close(polygon_signed_area(pxs, pys), 100.0, 1e-12, "polygon_signed_area")
+    assert_close(polygon_perimeter(pxs, pys), 40.0, 1e-12, "polygon_perimeter")
+    assert_close(polygon_centroid_x(pxs, pys), 5.0, 1e-12, "polygon_centroid_x")
+    assert_close(polygon_centroid_y(pxs, pys), 5.0, 1e-12, "polygon_centroid_y")
+    assert_true(point_in_polygon(5.0, 5.0, pxs, pys))
+    assert_false(point_in_polygon(15.0, 5.0, pxs, pys))
+    assert_false(point_in_polygon(-1.0, 5.0, pxs, pys))
+
+    // 7. Pairwise Distance Matrix (`pairwise_dist_wave`: sequential & parallel wave paths)
+    list<float> ax_s = []
+    list<float> ay_s = []
+    list<float> bx_s = []
+    list<float> by_s = []
+    ax_s.push(0.0)
+    ay_s.push(0.0)
+    ax_s.push(3.0)
+    ay_s.push(4.0)
+    bx_s.push(0.0)
+    by_s.push(0.0)
+    bx_s.push(3.0)
+    by_s.push(4.0)
+    list<float> dm_s = pairwise_dist_wave(ax_s, ay_s, bx_s, by_s, false)
+    assert_eq_int(dm_s.length(), 4)
+    assert_close(dm_s[0], 0.0, 1e-12, "dm_s[0]")
+    assert_close(dm_s[1], 5.0, 1e-12, "dm_s[1]")
+    assert_close(dm_s[2], 5.0, 1e-12, "dm_s[2]")
+    assert_close(dm_s[3], 0.0, 1e-12, "dm_s[3]")
+
+    // Large parallel wave path (N=32, M=32 => 1024 entries >= 512 threshold)
+    list<float> ax_p = []
+    list<float> ay_p = []
+    list<float> bx_p = []
+    list<float> by_p = []
+    int wi = 0
+    while (wi < 32) {
+        ax_p.push(cast(wi, float) * 0.5)
+        ay_p.push(cast(wi, float) * 0.25)
+        bx_p.push(cast(wi, float) * 0.3)
+        by_p.push(cast(wi, float) * 0.7)
+        wi = wi + 1
+    }
+    list<float> dm_euc = pairwise_dist_wave(ax_p, ay_p, bx_p, by_p, false)
+    assert_eq_int(dm_euc.length(), 1024)
+    assert_close(dm_euc[5 * 32 + 9], dist2d(ax_p[5], ay_p[5], bx_p[9], by_p[9]), 1e-12, "wave euc")
+
+    list<float> dm_hav = pairwise_dist_wave(ax_p, ay_p, bx_p, by_p, true)
+    assert_eq_int(dm_hav.length(), 1024)
+    assert_close(dm_hav[7 * 32 + 13], haversine_km(ax_p[7], ay_p[7], bx_p[13], by_p[13]), 1e-12, "wave hav")
+
+    print("spatial_test: ALL TESTS PASSED")
+}

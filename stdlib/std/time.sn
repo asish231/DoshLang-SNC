@@ -1,3 +1,5 @@
+// Wall-clock time, durations, and Stopwatch helpers.
+
 fn now_ms() -> int {
     return time_now_ms()
 }
@@ -8,4 +10,48 @@ fn sleep_ms(int ms) {
 
 fn format(int ms) -> str {
     return time_format(ms)
+}
+
+@pure
+fn seconds_ms(int secs) -> int {
+    return secs * 1000
+}
+
+@pure
+fn minutes_ms(int mins) -> int {
+    return mins * 60000
+}
+
+@pure
+fn hours_ms(int hrs) -> int {
+    return hrs * 3600000
+}
+
+fn since_ms(int start_ms) -> int {
+    int diff = time_now_ms() - start_ms
+    if (diff < 0) {
+        return 0
+    }
+    return diff
+}
+
+blueprint Stopwatch {
+    int started_ms = 0
+
+    fn create() {
+        self.started_ms = time_now_ms()
+    }
+
+    fn elapsed_ms() -> int {
+        return since_ms(self.started_ms)
+    }
+
+    fn reset() {
+        self.started_ms = time_now_ms()
+    }
+}
+
+fn stopwatch() -> Stopwatch {
+    new Stopwatch sw()
+    return sw
 }

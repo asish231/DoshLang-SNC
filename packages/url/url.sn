@@ -1,0 +1,687 @@
+// RFC 3986 URL parser, query string parser/encoder, builder, and
+// chunked parallel batch parsing for SNlang.
+
+use std.encoding
+
+// =========================================================================
+// Pure byte-level helpers (@pure)
+// =========================================================================
+
+@pure
+fn _url_is_alpha(int b) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+@pure
+fn _url_is_digit(int b) -> bool {
+    return b >= 48 and b <= 57
+}
+
+@pure
+fn _url_is_scheme_char(int b) -> bool {
+    // ALPHA / DIGIT / "+" / "-" / "."
+    return _url_is_alpha(b) or _url_is_digit(b) or b == 43 or b == 45 or b == 46
+}
+
+@pure
+fn _url_lower_byte(int b) -> int {
+    if (b >= 65 and b <= 90) {
+        return b + 32
+    }
+    return b
+}
+
+@pure
+fn _url_slice_bytes(ptr ba, int lo, int hi) -> str {
+    int cap = hi - lo
+    if (cap <= 0) {
+        return ""
+    }
+    ptr sb = sb_new(cap)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, bytearray_get(ba, i))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+@pure
+fn _url_slice_lower_bytes(ptr ba, int lo, int hi) -> str {
+    int cap = hi - lo
+    if (cap <= 0) {
+        return ""
+    }
+    ptr sb = sb_new(cap)
+    int i = lo
+    while (i < hi) {
+        sb_append_byte(sb, _url_lower_byte(bytearray_get(ba, i)))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+// =========================================================================
+// Blueprint Url
+// =========================================================================
+
+blueprint Url {
+    str scheme
+    str userinfo
+    str host
+    int port
+    str path
+    str raw_query
+    str fragment
+
+    fn to_str() -> str {
+        int cap = self.scheme.length() + self.userinfo.length() + self.host.length() + self.path.length() + self.raw_query.length() + self.fragment.length() + 16
+        ptr sb = sb_new(cap)
+        if (self.scheme.length() > 0) {
+            sb_append(sb, self.scheme)
+            sb_append_byte(sb, 58)
+        }
+        bool has_auth = self.userinfo.length() > 0 or self.host.length() > 0 or self.port >= 0
+        if (has_auth) {
+            sb_append_byte(sb, 47)
+            sb_append_byte(sb, 47)
+            if (self.userinfo.length() > 0) {
+                sb_append(sb, self.userinfo)
+                sb_append_byte(sb, 64)
+            }
+            if (self.host.length() > 0) {
+                bool needs_brackets = self.host.contains(":") and self.host.slice(0, 1) != "["
+                if (needs_brackets) {
+                    sb_append_byte(sb, 91)
+                    sb_append(sb, self.host)
+                    sb_append_byte(sb, 93)
+                } else {
+                    sb_append(sb, self.host)
+                }
+            }
+            if (self.port >= 0) {
+                sb_append_byte(sb, 58)
+                sb_append(sb, cast(self.port, str))
+            }
+        }
+        if (self.path.length() > 0) {
+            sb_append(sb, self.path)
+        }
+        if (self.raw_query.length() > 0) {
+            sb_append_byte(sb, 63)
+            sb_append(sb, self.raw_query)
+        }
+        if (self.fragment.length() > 0) {
+            sb_append_byte(sb, 35)
+            sb_append(sb, self.fragment)
+        }
+        return sb_to_str(sb)
+    }
+
+    fn hostname() -> str {
+        int n = self.host.length()
+        if (n >= 2 and self.host.slice(0, 1) == "[" and self.host.slice(n - 1, n) == "]") {
+            return self.host.slice(1, n - 1).lower()
+        }
+        return self.host.lower()
+    }
+
+    fn effective_port() -> int {
+        if (self.port >= 0) {
+            return self.port
+        }
+        str sch = self.scheme.lower()
+        if (sch == "http") {
+            return 80
+        }
+        if (sch == "https") {
+            return 443
+        }
+        if (sch == "ftp") {
+            return 21
+        }
+        return self.port
+    }
+
+    fn query_params() -> map<str, str> {
+        return parse_query(self.raw_query)
+    }
+
+    fn query_get(str key, str fallback) -> str {
+        map<str, str> params = parse_query(self.raw_query)
+        if (key in params) {
+            return params[key]
+        }
+        return fallback
+    }
+}
+
+fn _url_empty() -> Url {
+    new Url empty_u(scheme: "", userinfo: "", host: "", port: -1, path: "", raw_query: "", fragment: "")
+    return empty_u
+}
+
+// Contract-checked builder returning a copy of `u` with a validated port (1..65535).
+fn url_with_port_checked(Url u, int port) -> Url
+    requires(port >= 1 and port <= 65535)
+{
+    new Url updated_u(
+        scheme: u.scheme,
+        userinfo: u.userinfo,
+        host: u.host,
+        port: port,
+        path: u.path,
+        raw_query: u.raw_query,
+        fragment: u.fragment
+    )
+    return updated_u
+}
+
+// =========================================================================
+// Query string parser & encoder
+// =========================================================================
+
+fn _url_decode_or_raw(str s) -> str {
+    str dec_s = ""
+    error err = none
+    dec_s, err = url_decode(s)
+    if (err != none) {
+        return s
+    }
+    return dec_s
+}
+
+fn parse_query(str raw_query) -> map<str, str> {
+    map<str, str> out = {}
+    int n = raw_query.length()
+    if (n == 0) {
+        return out
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, raw_query)
+    int pos = 0
+    if (bytearray_get(ba, 0) == 63) {
+        pos = 1
+    }
+    while (pos < n) {
+        int seg_start = pos
+        int eq_pos = -1
+        while (pos < n and bytearray_get(ba, pos) != 38) {
+            if (eq_pos < 0 and bytearray_get(ba, pos) == 61) {
+                eq_pos = pos
+            }
+            pos += 1
+        }
+        if (pos > seg_start) {
+            str raw_k = ""
+            str raw_v = ""
+            if (eq_pos >= 0) {
+                raw_k = _url_slice_bytes(ba, seg_start, eq_pos)
+                raw_v = _url_slice_bytes(ba, eq_pos + 1, pos)
+            } else {
+                raw_k = _url_slice_bytes(ba, seg_start, pos)
+            }
+            str k = _url_decode_or_raw(raw_k)
+            str v = _url_decode_or_raw(raw_v)
+            out[k] = v
+        }
+        pos += 1
+    }
+    return out
+}
+
+fn encode_query(map<str, str> params) -> str {
+    list<str> ks = params.keys()
+    int n = ks.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr sb = sb_new(n * 24)
+    int i = 0
+    while (i < n) {
+        if (i > 0) {
+            sb_append_byte(sb, 38)
+        }
+        str k = ks[i]
+        str v = params[k]
+        sb_append(sb, url_encode(k))
+        sb_append_byte(sb, 61)
+        sb_append(sb, url_encode(v))
+        i += 1
+    }
+    return sb_to_str(sb)
+}
+
+// =========================================================================
+// RFC 3986 single-pass byte-loop parser
+// =========================================================================
+
+fn parse_url(str raw) -> (Url, error) {
+    int n = raw.length()
+    if (n == 0) {
+        return (_url_empty(), none)
+    }
+
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, raw)
+
+    int pos = 0
+    str scheme = ""
+    str userinfo = ""
+    str host = ""
+    int port = -1
+    str path = ""
+    str raw_query = ""
+    str fragment = ""
+
+    // 1. Scan for scheme separator ':' before any '/', '?', or '#'.
+    int scan = 0
+    int colon_pos = -1
+    while (scan < n) {
+        int b = bytearray_get(ba, scan)
+        if (b == 58) {
+            colon_pos = scan
+            stop
+        }
+        if (b == 47 or b == 63 or b == 35) {
+            stop
+        }
+        scan += 1
+    }
+
+    if (colon_pos == 0) {
+        return (_url_empty(), error("parse_url: empty scheme"))
+    }
+
+    if (colon_pos > 0) {
+        int first_b = bytearray_get(ba, 0)
+        if (not _url_is_alpha(first_b)) {
+            return (_url_empty(), error("parse_url: invalid scheme start character"))
+        }
+        int si = 1
+        while (si < colon_pos) {
+            if (not _url_is_scheme_char(bytearray_get(ba, si))) {
+                return (_url_empty(), error("parse_url: invalid character in scheme"))
+            }
+            si += 1
+        }
+        scheme = _url_slice_lower_bytes(ba, 0, colon_pos)
+        pos = colon_pos + 1
+    }
+
+    // 2. Parse optional authority starting with "//".
+    if (pos + 1 < n and bytearray_get(ba, pos) == 47 and bytearray_get(ba, pos + 1) == 47) {
+        pos += 2
+        int auth_start = pos
+        int at_pos = -1
+        while (pos < n) {
+            int b = bytearray_get(ba, pos)
+            if (b == 47 or b == 63 or b == 35) {
+                stop
+            }
+            if (b == 64) {
+                at_pos = pos
+            }
+            pos += 1
+        }
+        int auth_end = pos
+        int host_start = auth_start
+        if (at_pos >= 0) {
+            userinfo = _url_slice_bytes(ba, auth_start, at_pos)
+            host_start = at_pos + 1
+        }
+
+        if (host_start < auth_end) {
+            if (bytearray_get(ba, host_start) == 91) {
+                // IPv6 bracketed literal: [::1] or [::1]:8080
+                int rb = host_start + 1
+                while (rb < auth_end and bytearray_get(ba, rb) != 93) {
+                    rb += 1
+                }
+                if (rb >= auth_end) {
+                    return (_url_empty(), error("parse_url: unclosed IPv6 host bracket"))
+                }
+                host = _url_slice_bytes(ba, host_start, rb + 1)
+                int after_rb = rb + 1
+                if (after_rb < auth_end) {
+                    if (bytearray_get(ba, after_rb) != 58) {
+                        return (_url_empty(), error("parse_url: unexpected characters after IPv6 host"))
+                    }
+                    int p_start = after_rb + 1
+                    if (p_start < auth_end) {
+                        int parsed_p = 0
+                        int pi = p_start
+                        while (pi < auth_end) {
+                            int pb = bytearray_get(ba, pi)
+                            if (not _url_is_digit(pb)) {
+                                return (_url_empty(), error("parse_url: non-numeric port"))
+                            }
+                            parsed_p = parsed_p * 10 + (pb - 48)
+                            if (parsed_p > 65535) {
+                                return (_url_empty(), error("parse_url: port out of range (0..65535)"))
+                            }
+                            pi += 1
+                        }
+                        port = parsed_p
+                    }
+                }
+            } else {
+                // Hostname or IPv4 address with optional :port
+                int port_colon = -1
+                int hi = auth_end - 1
+                while (hi >= host_start) {
+                    if (bytearray_get(ba, hi) == 58) {
+                        port_colon = hi
+                        stop
+                    }
+                    hi -= 1
+                }
+                if (port_colon >= 0) {
+                    host = _url_slice_bytes(ba, host_start, port_colon)
+                    int p_start = port_colon + 1
+                    if (p_start < auth_end) {
+                        int parsed_p = 0
+                        int pi = p_start
+                        while (pi < auth_end) {
+                            int pb = bytearray_get(ba, pi)
+                            if (not _url_is_digit(pb)) {
+                                return (_url_empty(), error("parse_url: non-numeric port"))
+                            }
+                            parsed_p = parsed_p * 10 + (pb - 48)
+                            if (parsed_p > 65535) {
+                                return (_url_empty(), error("parse_url: port out of range (0..65535)"))
+                            }
+                            pi += 1
+                        }
+                        port = parsed_p
+                    }
+                } else {
+                    host = _url_slice_bytes(ba, host_start, auth_end)
+                }
+            }
+        }
+    }
+
+    // 3. Parse path up to '?' or '#'.
+    int path_start = pos
+    while (pos < n) {
+        int b = bytearray_get(ba, pos)
+        if (b == 63 or b == 35) {
+            stop
+        }
+        pos += 1
+    }
+    if (pos > path_start) {
+        path = _url_slice_bytes(ba, path_start, pos)
+    }
+
+    // 4. Parse optional query starting with '?'.
+    if (pos < n and bytearray_get(ba, pos) == 63) {
+        pos += 1
+        int q_start = pos
+        while (pos < n and bytearray_get(ba, pos) != 35) {
+            pos += 1
+        }
+        raw_query = _url_slice_bytes(ba, q_start, pos)
+    }
+
+    // 5. Parse optional fragment starting with '#'.
+    if (pos < n and bytearray_get(ba, pos) == 35) {
+        pos += 1
+        fragment = _url_slice_bytes(ba, pos, n)
+    }
+
+    new Url parsed_u(
+        scheme: scheme,
+        userinfo: userinfo,
+        host: host,
+        port: port,
+        path: path,
+        raw_query: raw_query,
+        fragment: fragment
+    )
+    return (parsed_u, none)
+}
+
+// =========================================================================
+// RFC 3986 path normalization & reference resolution
+// =========================================================================
+
+fn url_normalize_path(str path) -> str {
+    int n = path.length()
+    if (n == 0) {
+        return ""
+    }
+    ptr ba = bytearray_new(n)
+    bytearray_append_str(ba, path)
+
+    bool is_abs = bytearray_get(ba, 0) == 47
+    bool trailing_slash = bytearray_get(ba, n - 1) == 47
+
+    list<str> segs = []
+    int i = 0
+    if (is_abs) {
+        i = 1
+    }
+    while (i < n) {
+        int start = i
+        while (i < n and bytearray_get(ba, i) != 47) {
+            i += 1
+        }
+        str seg = _url_slice_bytes(ba, start, i)
+        if (seg == ".") {
+            if (i >= n) {
+                trailing_slash = true
+            }
+        } else if (seg == "..") {
+            if (segs.length() > 0 and segs[segs.length() - 1] != "..") {
+                segs.pop()
+            } else if (not is_abs) {
+                segs.push("..")
+            }
+            if (i >= n) {
+                trailing_slash = true
+            }
+        } else if (seg.length() > 0) {
+            segs.push(seg)
+        }
+        i += 1
+    }
+
+    ptr sb = sb_new(n + 1)
+    if (is_abs) {
+        sb_append_byte(sb, 47)
+    }
+    int k = 0
+    while (k < segs.length()) {
+        if (k > 0) {
+            sb_append_byte(sb, 47)
+        }
+        sb_append(sb, segs[k])
+        k += 1
+    }
+    if (trailing_slash and segs.length() > 0) {
+        sb_append_byte(sb, 47)
+    }
+    return sb_to_str(sb)
+}
+
+fn _url_merge_paths(Url base, str rel_path) -> str {
+    bool base_has_auth = base.userinfo.length() > 0 or base.host.length() > 0 or base.port >= 0
+    if (base_has_auth and base.path.length() == 0) {
+        return "/" + rel_path
+    }
+    int bn = base.path.length()
+    if (bn == 0) {
+        return rel_path
+    }
+    ptr ba = bytearray_new(bn)
+    bytearray_append_str(ba, base.path)
+    int last_slash = -1
+    int i = bn - 1
+    while (i >= 0) {
+        if (bytearray_get(ba, i) == 47) {
+            last_slash = i
+            stop
+        }
+        i -= 1
+    }
+    if (last_slash < 0) {
+        return rel_path
+    }
+    return _url_slice_bytes(ba, 0, last_slash + 1) + rel_path
+}
+
+fn url_join(str base_url, str rel) -> (str, error) {
+    Url base = _url_empty()
+    error berr = none
+    base, berr = parse_url(base_url)
+    if (berr != none) {
+        return ("", berr)
+    }
+
+    Url r = _url_empty()
+    error rerr = none
+    r, rerr = parse_url(rel)
+    if (rerr != none) {
+        return ("", rerr)
+    }
+
+    str t_scheme = ""
+    str t_userinfo = ""
+    str t_host = ""
+    int t_port = -1
+    str t_path = ""
+    str t_query = ""
+    str t_frag = r.fragment
+
+    if (r.scheme.length() > 0) {
+        t_scheme = r.scheme
+        t_userinfo = r.userinfo
+        t_host = r.host
+        t_port = r.port
+        t_path = url_normalize_path(r.path)
+        t_query = r.raw_query
+    } else {
+        t_scheme = base.scheme
+        bool r_has_auth = r.userinfo.length() > 0 or r.host.length() > 0 or r.port >= 0
+        if (r_has_auth) {
+            t_userinfo = r.userinfo
+            t_host = r.host
+            t_port = r.port
+            t_path = url_normalize_path(r.path)
+            t_query = r.raw_query
+        } else {
+            t_userinfo = base.userinfo
+            t_host = base.host
+            t_port = base.port
+            if (r.path.length() == 0) {
+                t_path = base.path
+                if (r.raw_query.length() > 0) {
+                    t_query = r.raw_query
+                } else {
+                    t_query = base.raw_query
+                }
+            } else {
+                if (r.path.slice(0, 1) == "/") {
+                    t_path = url_normalize_path(r.path)
+                } else {
+                    t_path = url_normalize_path(_url_merge_paths(base, r.path))
+                }
+                t_query = r.raw_query
+            }
+        }
+    }
+
+    new Url target_u(
+        scheme: t_scheme,
+        userinfo: t_userinfo,
+        host: t_host,
+        port: t_port,
+        path: t_path,
+        raw_query: t_query,
+        fragment: t_frag
+    )
+    return (target_u.to_str(), none)
+}
+
+// =========================================================================
+// SNlang-Native Parallel Batch Parsing (`nursery` 4-worker pool)
+// =========================================================================
+
+// Parallel batch URL parsing preserving exact input order (empty Url on error).
+fn parse_url_batch(list<str> raw_urls) -> list<Url> {
+    int n = raw_urls.length()
+    if (n == 0) {
+        return []
+    }
+    if (n < 8) {
+        list<Url> seq = []
+        int i = 0
+        while (i < n) {
+            Url u = _url_empty()
+            error err = none
+            u, err = parse_url(raw_urls[i])
+            if (err != none) {
+                seq.push(_url_empty())
+            } else {
+                seq.push(u)
+            }
+            i += 1
+        }
+        return seq
+    }
+
+    int workers = 4
+    if (workers > n) {
+        workers = n
+    }
+    list<list<Url>> buckets = []
+    int bi = 0
+    while (bi < workers) {
+        buckets.push([])
+        bi += 1
+    }
+
+    lock mu
+    nursery {
+        int w = 0
+        while (w < workers) {
+            int idx = w
+            int lo = (idx * n) / workers
+            int hi = ((idx + 1) * n) / workers
+            spawn {
+                list<Url> local = []
+                int i = lo
+                while (i < hi) {
+                    Url u = _url_empty()
+                    error err = none
+                    u, err = parse_url(raw_urls[i])
+                    if (err != none) {
+                        local.push(_url_empty())
+                    } else {
+                        local.push(u)
+                    }
+                    i += 1
+                }
+                lock(mu) {
+                    buckets[idx] = local
+                }
+            }
+            w += 1
+        }
+    }
+
+    list<Url> out = []
+    int b = 0
+    while (b < workers) {
+        list<Url> part = buckets[b]
+        int j = 0
+        while (j < part.length()) {
+            out.push(part[j])
+            j += 1
+        }
+        b += 1
+    }
+    return out
+}

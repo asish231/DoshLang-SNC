@@ -88,6 +88,8 @@ enum {
        the defense-in-depth backstop). */
     KIND_MORTON = 10,
     KIND_HILBERT = 11,
+    KIND_MORTON3 = 12,
+    KIND_HILBERT3 = 13,
     KIND_USER = 100
 };
 
@@ -391,6 +393,21 @@ void sn_rt_init(int argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
     sn_lane_poison_on(); /* DIFF-6: resolve poison mode before any task starts */
+    {
+        void *stack_lo = NULL;
+        void *stack_hi = (void *)&argc;
+#if defined(__linux__) && !defined(_WIN32)
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            size_t sz = 0;
+            if (pthread_attr_getstack(&attr, &stack_lo, &sz) == 0 && stack_lo && sz > 0) {
+                stack_hi = (void *)((char *)stack_lo + sz);
+            }
+            pthread_attr_destroy(&attr);
+        }
+#endif
+        sn_gc_register_thread(stack_lo, stack_hi);
+    }
 
 #ifdef _WIN32
     if (!g_rt_ready) {
@@ -412,6 +429,7 @@ void sn_rt_init(int argc, char **argv) {
 }
 
 void sn_panic(void *msg);
+void sn_well_trap(void *well_id, void *reason);
 /* Wave 15 (Impl-T): Salt ε's degraded contract assertion. */
 void sn_contract_assert(int64_t ok, const char *msg);
 void *sn_error_new(void *msg);
@@ -428,6 +446,7 @@ static void *xmalloc(size_t n) {
 void sn_retain(void *p) {
     if (!p) return;
     Obj *o = (Obj *)p;
+    if (o->rc < 0) return; /* immortal .rodata object (e.g. Str literal) */
     o->rc++;
 }
 
@@ -575,7 +594,13 @@ typedef struct SnPool {
 /*  scan never races with a mutator.                                       */
 /* --------------------------------------------------------------------- */
 
-typedef struct Clos Clos; /* defined with the closure runtime below */
+typedef struct Clos {
+    int64_t rc;
+    int64_t kind;
+    void *fn;
+    void *env;
+    int64_t env_slots;
+} Clos;
 
 /* Every GC-managed allocation, as {ptr, size, marked}. */
 typedef struct GcObj {
@@ -633,36 +658,240 @@ static void gc_unlock(void) { pthread_mutex_unlock(&g_gc_mu); }
 static GcStackRange g_gc_threads[GC_MAX_THREADS];
 static int64_t g_gc_nthreads;
 
-static int gc_index_of(const void *p) {
-    /* Linear scan: the heap is small enough that this beats a hash table
-       for the object counts SNlang programs actually reach. */
-    for (int64_t i = 0; i < g_gc_count; i++) {
-        if (g_gc_objs[i].p == p) return (int)i;
+/* O(1) open-addressed pointer hash table (ptr -> index in g_gc_objs[])
+ * and per-thread allocation tracking batch buffer to eliminate global
+ * g_gc_mu contention across nursery/spawn workers. */
+typedef struct GcHtSlot {
+    void *p;
+    int64_t idx;
+} GcHtSlot;
+
+#define GC_HT_TOMB ((void *)(uintptr_t)1)
+static GcHtSlot *g_gc_ht = NULL;
+static int64_t g_gc_ht_cap = 0;
+static int64_t g_gc_ht_used = 0;
+
+static inline uint64_t gc_ptr_hash(const void *p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x >>= 4;
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x;
+}
+
+static void gc_ht_rebuild(int64_t new_cap) {
+    if (new_cap < 2048) new_cap = 2048;
+    GcHtSlot *nt = (GcHtSlot *)calloc((size_t)new_cap, sizeof(GcHtSlot));
+    if (!nt) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
     }
-    return -1;
+    uint64_t mask = (uint64_t)(new_cap - 1);
+    for (int64_t i = 0; i < g_gc_count; i++) {
+        void *p = g_gc_objs[i].p;
+        uint64_t h = gc_ptr_hash(p) & mask;
+        while (nt[h].p != NULL) {
+            h = (h + 1) & mask;
+        }
+        nt[h].p = p;
+        nt[h].idx = i;
+    }
+    free(g_gc_ht);
+    g_gc_ht = nt;
+    g_gc_ht_cap = new_cap;
+    g_gc_ht_used = g_gc_count;
+}
+
+static void gc_ht_ensure_cap(int64_t extra) {
+    if (g_gc_ht_cap == 0 || (g_gc_ht_used + extra) * 10 >= g_gc_ht_cap * 6) {
+        int64_t ncap = g_gc_ht_cap ? g_gc_ht_cap : 2048;
+        int64_t need = g_gc_count + extra;
+        while (ncap < 2048 || need * 10 >= ncap * 5) {
+            ncap *= 2;
+        }
+        gc_ht_rebuild(ncap);
+    }
+}
+
+static inline void gc_ht_insert(void *p, int64_t idx) {
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    int64_t first_tomb = -1;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) {
+            if (first_tomb >= 0) {
+                g_gc_ht[first_tomb].p = p;
+                g_gc_ht[first_tomb].idx = idx;
+            } else {
+                g_gc_ht[h].p = p;
+                g_gc_ht[h].idx = idx;
+                g_gc_ht_used++;
+            }
+            return;
+        }
+        if (cur == p) {
+            g_gc_ht[h].idx = idx;
+            return;
+        }
+        if (cur == GC_HT_TOMB && first_tomb < 0) {
+            first_tomb = (int64_t)h;
+        }
+        h = (h + 1) & mask;
+    }
+}
+
+static inline void gc_ht_remove(const void *p) {
+    if (g_gc_ht_cap == 0) return;
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) return;
+        if (cur == p) {
+            g_gc_ht[h].p = GC_HT_TOMB;
+            g_gc_ht[h].idx = -1;
+            return;
+        }
+        h = (h + 1) & mask;
+    }
+}
+
+static inline void gc_ht_update(const void *p, int64_t new_idx) {
+    if (g_gc_ht_cap == 0) return;
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) return;
+        if (cur == p) {
+            g_gc_ht[h].idx = new_idx;
+            return;
+        }
+        h = (h + 1) & mask;
+    }
+}
+
+static inline int gc_index_of(const void *p) {
+    if (!p || p == GC_HT_TOMB || g_gc_ht_cap == 0) return -1;
+    uint64_t mask = (uint64_t)(g_gc_ht_cap - 1);
+    uint64_t h = gc_ptr_hash(p) & mask;
+    for (;;) {
+        void *cur = g_gc_ht[h].p;
+        if (cur == NULL) return -1;
+        if (cur == p) return (int)g_gc_ht[h].idx;
+        h = (h + 1) & mask;
+    }
+}
+
+/* Thread-local pending-track buffer: absorbs short-lived temporaries
+ * completely lock-free and batches surviving allocations 128 at a time. */
+#define GC_TL_CAP 128
+typedef struct GcTlEntry {
+    void *p;
+    int64_t size;
+} GcTlEntry;
+
+typedef struct GcTlBuf {
+    GcTlEntry entries[GC_TL_CAP];
+    int64_t count;
+} GcTlBuf;
+
+static SN_TLS GcTlBuf t_gc_buf;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static void gc_tl_flush_locked(void) {
+    int64_t n = t_gc_buf.count;
+    if (n <= 0) return;
+    if (g_gc_count + n > g_gc_cap) {
+        int64_t ncap = g_gc_cap ? g_gc_cap * 2 : 1024;
+        while (ncap < g_gc_count + n) ncap *= 2;
+        g_gc_objs = (GcObj *)realloc(g_gc_objs, (size_t)ncap * sizeof(GcObj));
+        g_gc_cap = ncap;
+    }
+    gc_ht_ensure_cap(n);
+    for (int64_t i = 0; i < n; i++) {
+        void *p = t_gc_buf.entries[i].p;
+        int64_t idx = g_gc_count++;
+        g_gc_objs[idx].p = p;
+        g_gc_objs[idx].size = t_gc_buf.entries[i].size;
+        g_gc_objs[idx].marked = 0;
+        gc_ht_insert(p, idx);
+    }
+    t_gc_buf.count = 0;
+}
+
+static inline void gc_tl_flush(void) {
+    if (t_gc_buf.count > 0) {
+        gc_lock();
+        gc_tl_flush_locked();
+        gc_unlock();
+    }
+}
+
+static inline int64_t gc_alloc_since_inc(void) {
+#ifdef _WIN32
+    return (int64_t)InterlockedIncrement64((volatile LONG64 *)&g_gc_alloc_since);
+#else
+    return __atomic_add_fetch(&g_gc_alloc_since, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline int64_t gc_alloc_since_load(void) {
+#ifdef _WIN32
+    return (int64_t)InterlockedCompareExchange64((volatile LONG64 *)&g_gc_alloc_since, 0, 0);
+#else
+    return __atomic_load_n(&g_gc_alloc_since, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline void gc_alloc_since_reset(void) {
+#ifdef _WIN32
+    InterlockedExchange64((volatile LONG64 *)&g_gc_alloc_since, 0);
+#else
+    __atomic_store_n(&g_gc_alloc_since, 0, __ATOMIC_RELAXED);
+#endif
 }
 
 static void gc_track(void *p, int64_t size) {
     if (!p) return;
-    gc_lock();
-    if (g_gc_count == g_gc_cap) {
-        int64_t ncap = g_gc_cap ? g_gc_cap * 2 : 1024;
-        g_gc_objs = (GcObj *)realloc(g_gc_objs, (size_t)ncap * sizeof(GcObj));
-        g_gc_cap = ncap;
+    if (t_gc_buf.count >= GC_TL_CAP) {
+        gc_tl_flush();
     }
-    g_gc_objs[g_gc_count].p = p;
-    g_gc_objs[g_gc_count].size = size;
-    g_gc_objs[g_gc_count].marked = 0;
-    g_gc_count++;
-    gc_unlock();
+    int64_t c = t_gc_buf.count++;
+    t_gc_buf.entries[c].p = p;
+    t_gc_buf.entries[c].size = size;
 }
 
 static void gc_untrack(void *p) {
+    if (!p) return;
+    /* Fast path: LIFO scan of this thread's unflushed tracking buffer (lock-free). */
+    for (int64_t k = t_gc_buf.count - 1; k >= 0; k--) {
+        if (t_gc_buf.entries[k].p == p) {
+            int64_t last = --t_gc_buf.count;
+            if (k < last) {
+                t_gc_buf.entries[k] = t_gc_buf.entries[last];
+            }
+            return;
+        }
+    }
     gc_lock();
     int i = gc_index_of(p);
     if (i >= 0) {
-        g_gc_objs[i] = g_gc_objs[g_gc_count - 1];
-        g_gc_count--;
+        gc_ht_remove(p);
+        int64_t last = g_gc_count - 1;
+        if (i < last) {
+            g_gc_objs[i] = g_gc_objs[last];
+            gc_ht_update(g_gc_objs[i].p, i);
+        }
+        g_gc_count = last;
     }
     gc_unlock();
 }
@@ -676,7 +905,7 @@ void sn_gc_collect(void);
    sn_gc_poll() instead (loop back edges, scheduler idle, reactor idle). */
 static void gc_alloc(void *p, int64_t size) {
     gc_track(p, size);
-    g_gc_alloc_since++;
+    gc_alloc_since_inc();
 }
 
 /* Exact stack bounds for the calling thread, or 0 if unavailable. */
@@ -747,6 +976,16 @@ static void gc_mark(void *p) {
         List *l = (List *)p;
         if (l->elem_kind == 1) {
             for (int64_t i = 0; i < l->len; i++) gc_mark((void *)(intptr_t)l->items[i]);
+        } else if (l->elem_kind < 0) {
+            int64_t nslots = (-l->elem_kind) / 8;
+            for (int64_t i = 0; i < l->len; i++) {
+                int64_t *rec = (int64_t *)(intptr_t)l->items[i];
+                if (rec) {
+                    for (int64_t s = 0; s < nslots; s++) {
+                        gc_mark((void *)(intptr_t)rec[s]);
+                    }
+                }
+            }
         }
         break;
     }
@@ -803,7 +1042,12 @@ static void gc_mark(void *p) {
     }
     case KIND_CLOS: {
         Clos *c = (Clos *)p;
-        /* fn and env are raw code/raw env, not traced. */
+        if (c->env && c->env_slots > 0) {
+            int64_t *slots = (int64_t *)c->env;
+            for (int64_t i = 0; i < c->env_slots; i++) {
+                gc_mark((void *)(intptr_t)slots[i]);
+            }
+        }
         break;
     }
     case KIND_BYTEARRAY:
@@ -824,7 +1068,7 @@ static void gc_mark(void *p) {
         break;
     }
     default:
-        if (o->kind >= KIND_USER) {
+        if ((uint64_t)o->kind >= (uint64_t)KIND_USER) {
             /* Blueprint instance: header is [rc, kind, vptr], then fields.
                Any field that points at a tracked object keeps it alive. */
             int64_t *slots = (int64_t *)p;
@@ -851,13 +1095,17 @@ static void gc_mark(void *p) {
 #  define SN_NO_ASAN
 #endif
 static SN_NO_ASAN void gc_scan_range(void *lo, void *hi) {
-    uintptr_t *p = (uintptr_t *)lo;
-    uintptr_t *end = (uintptr_t *)hi;
-    if (p > end) {
-        uintptr_t *t = p;
-        p = end;
-        end = t;
+    uintptr_t a = (uintptr_t)lo;
+    uintptr_t b = (uintptr_t)hi;
+    if (a > b) {
+        uintptr_t t = a;
+        a = b;
+        b = t;
     }
+    a = (a + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
+    b = b & ~(sizeof(uintptr_t) - 1);
+    uintptr_t *p = (uintptr_t *)a;
+    uintptr_t *end = (uintptr_t *)b;
     for (; p < end; p++) {
         uintptr_t v = *p;
         if (v < 4096) continue;
@@ -918,12 +1166,9 @@ static void gc_free(void *p) {
         break;
     }
     case KIND_ERR: {
-        Err *e = (Err *)p;
-        /* the message is traced; freeing it here keeps refcounts honest */
-        if (e->msg) {
-            Obj *mo = (Obj *)e->msg;
-            mo->rc--;
-        }
+        /* e->msg is a GC-tracked Str swept on its own; never touch its header
+           in gc_free because it may already have been freed earlier in the
+           same sweep pass (corrupting the allocator freelist). */
         break;
     }
     case KIND_CHAN: {
@@ -972,10 +1217,17 @@ static void gc_free(void *p) {
     free(p);
 }
 
+static void gc_mark_dstack(void);
+
 /* Runs a full collection. Safe only when g_active_threads == 1. */
 void sn_gc_collect(void) {
     gc_lock();
-    if (g_gc_running || g_active_threads > 1 || g_gc_count == 0) {
+    if (g_gc_running || g_active_threads > 1) {
+        gc_unlock();
+        return;
+    }
+    gc_tl_flush_locked();
+    if (g_gc_count == 0) {
         gc_unlock();
         return;
     }
@@ -984,8 +1236,12 @@ void sn_gc_collect(void) {
     /* Roots for this thread: everything from the current stack pointer up to
        the thread's registered stack top. Locals of every live frame are
        inside that range. */
+#if defined(__GNUC__) || defined(__clang__)
+    void *sp = __builtin_frame_address(0);
+#else
     volatile char anchor = 0;
     void *sp = (void *)&anchor;
+#endif
     void *me = sn_thread_self();
     void *top = NULL;
     for (int64_t t = 0; t < g_gc_nthreads; t++) {
@@ -999,11 +1255,13 @@ void sn_gc_collect(void) {
     /* The collecting thread's own frames: a generous bounded window above the
        current stack pointer. Caller frames always sit at higher addresses, so
        this covers every live frame without walking off the stack. */
-    void *scan_hi = top ? top : (void *)((char *)sp + GC_SELF_SCAN);
-    gc_scan_range(sp, scan_hi);
+    if (top && (uintptr_t)top > (uintptr_t)sp) {
+        gc_scan_range(sp, top);
+    }
 
     int64_t i;
     for (i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
+    gc_mark_dstack();
     /* Other threads registered at creation time have exact bounds. This is
        only safe because the GC refuses to run while any mutator is active. */
     for (i = 0; i < g_gc_nthreads; i++) {
@@ -1024,6 +1282,16 @@ void sn_gc_collect(void) {
         }
     }
     g_gc_count = w;
+    if (g_gc_ht_cap > 0) {
+        if (w == 0) {
+            memset(g_gc_ht, 0, (size_t)g_gc_ht_cap * sizeof(GcHtSlot));
+            g_gc_ht_used = 0;
+        } else {
+            int64_t ncap = 2048;
+            while (w * 10 >= ncap * 5) ncap *= 2;
+            gc_ht_rebuild(ncap);
+        }
+    }
 
     g_gc_running = 0;
     gc_unlock();
@@ -1051,11 +1319,33 @@ void sn_gc_collect_roots(void) {
         gc_unlock();
         return;
     }
+    gc_tl_flush_locked();
     g_gc_running = 1;
+#if defined(__GNUC__) || defined(__clang__)
+    void *sp = __builtin_frame_address(0);
+#else
+    volatile char anchor = 0;
+    void *sp = (void *)&anchor;
+#endif
+    void *me = sn_thread_self();
+    void *top = NULL;
+    for (int64_t t = 0; t < g_gc_nthreads; t++) {
+        if (g_gc_threads[t].owner == me) {
+            top = g_gc_threads[t].hi;
+            break;
+        }
+    }
     for (int64_t i = 0; i < g_gc_count; i++) g_gc_objs[i].marked = 0;
+    if (top && (uintptr_t)top > (uintptr_t)sp) {
+        gc_scan_range(sp, top);
+    }
     for (int64_t i = 0; i < g_gc_nroots; i++) gc_mark(g_gc_roots[i]);
-    /* The compiler-supplied roots are authoritative; no stack scan is needed,
-       and avoiding one keeps the collector from walking off the stack. */
+    gc_mark_dstack();
+    for (int64_t i = 0; i < g_gc_nthreads; i++) {
+        if (g_gc_threads[i].owner != me) {
+            gc_scan_range(g_gc_threads[i].lo, g_gc_threads[i].hi);
+        }
+    }
     for (int64_t i = 0; i < n; i++) gc_mark(roots[i]);
 
     int64_t w = 0;
@@ -1069,6 +1359,16 @@ void sn_gc_collect_roots(void) {
         }
     }
     g_gc_count = w;
+    if (g_gc_ht_cap > 0) {
+        if (w == 0) {
+            memset(g_gc_ht, 0, (size_t)g_gc_ht_cap * sizeof(GcHtSlot));
+            g_gc_ht_used = 0;
+        } else {
+            int64_t ncap = 2048;
+            while (w * 10 >= ncap * 5) ncap *= 2;
+            gc_ht_rebuild(ncap);
+        }
+    }
     g_gc_running = 0;
     gc_unlock();
 }
@@ -1076,14 +1376,20 @@ void sn_gc_collect_roots(void) {
 /* Called from a safe point: no object is half-built, and every live value is
    either in a stack slot or reachable from a root. */
 void sn_gc_poll(void) {
-    if (g_gc_alloc_since >= g_gc_threshold) {
-        g_gc_alloc_since = 0;
+    if (gc_alloc_since_load() >= g_gc_threshold) {
+        gc_alloc_since_reset();
         sn_gc_collect();
     }
 }
 
 /* Diagnostics for tests and the debugger. */
-int64_t sn_gc_object_count(void) { return g_gc_count; }
+int64_t sn_gc_object_count(void) {
+    gc_lock();
+    gc_tl_flush_locked();
+    int64_t n = g_gc_count;
+    gc_unlock();
+    return n;
+}
 void sn_gc_set_threshold(int64_t n) { g_gc_threshold = n > 0 ? n : 4096; }
 void sn_gc_enter(void) {
     gc_lock();
@@ -1092,6 +1398,7 @@ void sn_gc_enter(void) {
 }
 void sn_gc_leave(void) {
     gc_lock();
+    gc_tl_flush_locked();
     g_active_threads--;
     void *owner = sn_thread_self();
     for (int64_t i = 0; i < g_gc_nthreads; i++) {
@@ -1115,6 +1422,7 @@ void sn_release(void *p) {
        store rejections are the primary line. Wave 16 (Impl-U): the
        tape joins the no-op — the chronicle header is lane-backed
        (the hilbert precedent) and dies at the lane's rewind. */
+    if (o->rc < 0) return; /* immortal .rodata object (e.g. Str literal) */
     if (o->kind == KIND_MORTON || o->kind == KIND_HILBERT || o->kind == KIND_TAPE) return;
     o->rc--;
     if (o->rc > 0) return;
@@ -1516,6 +1824,7 @@ void *sn_str_concat(void *a, void *b) {
     memcpy(st->data, sn_str_cstr(a), (size_t)la);
     memcpy(st->data + la, sn_str_cstr(b), (size_t)lb);
     st->data[la + lb] = 0;
+    gc_alloc(st, (int64_t)(sizeof(Str) + (size_t)(la + lb) + 1));
     return st;
 }
 
@@ -1544,10 +1853,14 @@ int64_t sn_enum_eq(void *a, void *b) {
     int64_t *sa = (int64_t *)a;
     int64_t *sb = (int64_t *)b;
     if (sa[2] != sb[2]) return 0;
+    gc_lock();
+    gc_tl_flush_locked();
     int idx_a = gc_index_of(a);
     int idx_b = gc_index_of(b);
-    if (idx_a < 0 || idx_b < 0) return 0;
-    if (g_gc_objs[idx_a].size != g_gc_objs[idx_b].size) return 0;
+    if (idx_a < 0 || idx_b < 0 || g_gc_objs[idx_a].size != g_gc_objs[idx_b].size) {
+        gc_unlock();
+        return 0;
+    }
     int64_t nslots = g_gc_objs[idx_a].size / 8;
     for (int64_t i = 3; i < nslots; i++) {
         if (sa[i] != sb[i]) {
@@ -1560,9 +1873,11 @@ int64_t sn_enum_eq(void *a, void *b) {
                     if (sn_str_eq((void *)ha, (void *)hb)) continue;
                 }
             }
+            gc_unlock();
             return 0;
         }
     }
+    gc_unlock();
     return 1;
 }
 
@@ -1721,8 +2036,20 @@ void sn_printn_none(void) { printf("none"); }
    list remain valid across arbitrary .push() calls (Goose / SN-Strata invariant). */
 #define SN_LIST_SLAB_BYTES (256ULL * 1024ULL * 1024ULL)
 static uint8_t *g_list_slab_base = NULL;
-static uint8_t *g_list_slab_top = NULL;
 static uint8_t *g_list_slab_limit = NULL;
+#ifndef _WIN32
+static pthread_once_t g_list_slab_once = PTHREAD_ONCE_INIT;
+static size_t g_list_slab_off = 0;
+
+static void list_slab_init(void) {
+    uint8_t *mem = (uint8_t *)mmap(NULL, (size_t)SN_LIST_SLAB_BYTES,
+                                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem != MAP_FAILED) {
+        g_list_slab_limit = mem + SN_LIST_SLAB_BYTES;
+        __atomic_store_n(&g_list_slab_base, mem, __ATOMIC_RELEASE);
+    }
+}
+#endif
 
 static int64_t *list_alloc_backing(size_t initial_cap) {
     /* Each list gets a 512 KB virtual-address window (65,536 elements) from the
@@ -1732,28 +2059,31 @@ static int64_t *list_alloc_backing(size_t initial_cap) {
     size_t window_elems = 65536;
     size_t window_bytes = window_elems * sizeof(int64_t);
 #ifndef _WIN32
-    if (!g_list_slab_base) {
-        uint8_t *mem = (uint8_t *)mmap(NULL, (size_t)SN_LIST_SLAB_BYTES,
-                                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (mem != MAP_FAILED) {
-            g_list_slab_base = mem;
-            g_list_slab_top = mem;
-            g_list_slab_limit = mem + SN_LIST_SLAB_BYTES;
+    pthread_once(&g_list_slab_once, list_slab_init);
+    uint8_t *base = __atomic_load_n(&g_list_slab_base, __ATOMIC_ACQUIRE);
+    if (base) {
+        size_t off = __atomic_load_n(&g_list_slab_off, __ATOMIC_RELAXED);
+        if (off + window_bytes <= (size_t)SN_LIST_SLAB_BYTES) {
+            off = __atomic_fetch_add(&g_list_slab_off, window_bytes, __ATOMIC_RELAXED);
+            if (off + window_bytes <= (size_t)SN_LIST_SLAB_BYTES) {
+                return (int64_t *)(base + off);
+            }
         }
-    }
-    if (g_list_slab_top && g_list_slab_top + window_bytes <= g_list_slab_limit) {
-        int64_t *p = (int64_t *)g_list_slab_top;
-        g_list_slab_top += window_bytes;
-        return p;
     }
 #endif
     return (int64_t *)xmalloc(sizeof(int64_t) * initial_cap);
 }
 
 static int list_is_slab_backed(List *l) {
-    if (!g_list_slab_base || !l || !l->items) return 0;
+    if (!l || !l->items) return 0;
+#ifndef _WIN32
+    uint8_t *base = __atomic_load_n(&g_list_slab_base, __ATOMIC_ACQUIRE);
+#else
+    uint8_t *base = g_list_slab_base;
+#endif
+    if (!base) return 0;
     uint8_t *p = (uint8_t *)l->items;
-    return p >= g_list_slab_base && p < g_list_slab_limit;
+    return p >= base && p < g_list_slab_limit;
 }
 
 /* SWARM RABBIT HOLE — Wave 12 (Impl-Q): the lane-aware items pool —
@@ -3468,6 +3798,38 @@ void sn_wave_stream_free(void *stream) {
     free(st);
 }
 
+static void wave_drain_push_a(int64_t sender, int64_t seq, int64_t a, int64_t b, void *out) {
+    (void)sender; (void)seq; (void)b;
+    sn_list_push_i64(out, a);
+}
+
+static void wave_drain_push_b(int64_t sender, int64_t seq, int64_t a, int64_t b, void *out) {
+    (void)sender; (void)seq; (void)a;
+    sn_list_push_i64(out, b);
+}
+
+int64_t sn_wave_stream_len(void *stream) {
+    SnWaveStream *st = (SnWaveStream *)stream;
+    if (!st) return 0;
+    int64_t total = 0;
+    for (int64_t t = 0; t < st->ntiles; t++) {
+        total += st->tiles[t].len;
+    }
+    return total;
+}
+
+void *sn_wave_stream_drain_a(void *stream) {
+    void *lst = sn_list_new(0);
+    sn_wave_stream_drain(stream, wave_drain_push_a, lst);
+    return lst;
+}
+
+void *sn_wave_stream_drain_b(void *stream) {
+    void *lst = sn_list_new(0);
+    sn_wave_stream_drain(stream, wave_drain_push_b, lst);
+    return lst;
+}
+
 void sn_wave_tile_range(int64_t tid, int64_t ntiles, int64_t total,
                         int64_t *out_lo, int64_t *out_hi) {
     if (ntiles <= 0 || total <= 0 || tid < 0 || tid >= ntiles) {
@@ -3555,7 +3917,12 @@ static void *sn_bytearray_new_fwd(int64_t cap) {
 static int g_sfc_dispatch = -1; /* -1 unresolved, 0 software, 1 BMI2 */
 
 static int sn_sfc_bmi2_ready(void) {
+#ifndef _WIN32
+    int cached = __atomic_load_n(&g_sfc_dispatch, __ATOMIC_RELAXED);
+    if (cached >= 0) return cached;
+#else
     if (g_sfc_dispatch >= 0) return g_sfc_dispatch;
+#endif
     int bmi2 = 0;
 #if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
     int cpuInfo[4] = {0};
@@ -3579,7 +3946,11 @@ static int sn_sfc_bmi2_ready(void) {
             }
         }
     }
+#ifndef _WIN32
+    __atomic_store_n(&g_sfc_dispatch, bmi2, __ATOMIC_RELAXED);
+#else
     g_sfc_dispatch = bmi2;
+#endif
     return bmi2;
 }
 
@@ -4704,6 +5075,776 @@ int64_t sn_hilbert_box_next(void *p, int64_t x0, int64_t y0, int64_t x1,
         exit(1);
     }
     return sn_hilbert_box_advance(h, x0, y0, x1, y1, kmax, idx + 1);
+}
+
+/* ===================================================================== */
+/*  Track #3: 3D Morton, nD Hilbert (Hamilton/Skilling), & 3D Hilbert    */
+/*  with Lawder-King Theta(k) 3D BIGMIN + Unordered Rebuild-Epoch        */
+/* ===================================================================== */
+
+#define SN_SFC_3D_MASK 0x1249249249249249ULL
+
+static uint64_t sn_sfc_part1by2_soft(uint64_t x) {
+    x &= 0x1fffffULL; /* 21 bits -> 63-bit signed-safe code */
+    x = (x | (x << 32)) & 0x001f00000000ffffULL;
+    x = (x | (x << 16)) & 0x001f0000ff0000ffULL;
+    x = (x | (x <<  8)) & 0x100f00f00f00f00fULL;
+    x = (x | (x <<  4)) & 0x10c30c30c30c30c3ULL;
+    x = (x | (x <<  2)) & 0x1249249249249249ULL;
+    return x;
+}
+
+static uint64_t sn_sfc_compact1by2_soft(uint64_t x) {
+    x &= 0x1249249249249249ULL;
+    x = (x | (x >>  2)) & 0x10c30c30c30c30c3ULL;
+    x = (x | (x >>  4)) & 0x100f00f00f00f00fULL;
+    x = (x | (x >>  8)) & 0x001f0000ff0000ffULL;
+    x = (x | (x >> 16)) & 0x001f00000000ffffULL;
+    x = (x | (x >> 32)) & 0x00000000001fffffULL;
+    return x;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("bmi2")))
+#endif
+static uint64_t sn_morton3_interleave_bmi2(uint64_t x, uint64_t y, uint64_t z) {
+    return _pdep_u64(x, SN_SFC_3D_MASK)
+         | _pdep_u64(y, SN_SFC_3D_MASK << 1)
+         | _pdep_u64(z, SN_SFC_3D_MASK << 2);
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("bmi2")))
+#endif
+static void sn_morton3_deinterleave_bmi2(uint64_t m, uint64_t *x, uint64_t *y, uint64_t *z) {
+    *x = _pext_u64(m, SN_SFC_3D_MASK);
+    *y = _pext_u64(m, SN_SFC_3D_MASK << 1);
+    *z = _pext_u64(m, SN_SFC_3D_MASK << 2);
+}
+#endif
+
+static uint64_t sn_morton3_interleave(uint64_t x, uint64_t y, uint64_t z) {
+    if (sn_sfc_bmi2_ready()) {
+#if defined(__x86_64__) || defined(_M_X64)
+        return sn_morton3_interleave_bmi2(x, y, z);
+#endif
+    }
+    return sn_sfc_part1by2_soft(x)
+         | (sn_sfc_part1by2_soft(y) << 1)
+         | (sn_sfc_part1by2_soft(z) << 2);
+}
+
+static void sn_morton3_deinterleave(uint64_t m, uint64_t *x, uint64_t *y, uint64_t *z) {
+    if (sn_sfc_bmi2_ready()) {
+#if defined(__x86_64__) || defined(_M_X64)
+        sn_morton3_deinterleave_bmi2(m, x, y, z);
+        return;
+#endif
+    }
+    *x = sn_sfc_compact1by2_soft(m);
+    *y = sn_sfc_compact1by2_soft(m >> 1);
+    *z = sn_sfc_compact1by2_soft(m >> 2);
+}
+
+int64_t sn_morton3_index(int64_t x, int64_t y, int64_t z) {
+    if (x < 0 || y < 0 || z < 0 || x >= (1ll << 21) || y >= (1ll << 21) || z >= (1ll << 21)) {
+        fprintf(stderr, "runtime error: morton3_index(%lld, %lld, %lld) out of range [0, 2^21) [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z);
+        exit(1);
+    }
+    return (int64_t)sn_morton3_interleave((uint64_t)x, (uint64_t)y, (uint64_t)z);
+}
+
+int64_t sn_morton3_x(int64_t c) {
+    uint64_t x, y, z;
+    sn_morton3_deinterleave((uint64_t)c, &x, &y, &z);
+    return (int64_t)x;
+}
+
+int64_t sn_morton3_y(int64_t c) {
+    uint64_t x, y, z;
+    sn_morton3_deinterleave((uint64_t)c, &x, &y, &z);
+    return (int64_t)y;
+}
+
+int64_t sn_morton3_z(int64_t c) {
+    uint64_t x, y, z;
+    sn_morton3_deinterleave((uint64_t)c, &x, &y, &z);
+    return (int64_t)z;
+}
+
+typedef struct SnMorton3 {
+    int64_t rc;
+    int64_t kind; /* KIND_MORTON3 */
+    int64_t d1, d2, d3;
+    int64_t pad_side;
+    int64_t len;         /* pad_side^3 */
+    int64_t logical_len; /* d1 * d2 * d3 */
+    int64_t data[];
+} SnMorton3;
+
+static SnMorton3 *sn_morton3_of(void *p, const char *op) {
+    SnMorton3 *m = (SnMorton3 *)p;
+    if (!m || m->kind != KIND_MORTON3) {
+        fprintf(stderr, "runtime error: %s expects a morton3 grid [E-SFC]\n", op);
+        exit(1);
+    }
+    return m;
+}
+
+void *sn_morton3_new(int64_t d1, int64_t d2, int64_t d3) {
+    if (d1 <= 0 || d2 <= 0 || d3 <= 0) {
+        fprintf(stderr, "runtime error: morton3_new dims [%lld, %lld, %lld] must be > 0 [E-SFC]\n",
+                (long long)d1, (long long)d2, (long long)d3);
+        exit(1);
+    }
+    int64_t mx = d1 > d2 ? d1 : d2;
+    if (d3 > mx) mx = d3;
+    int64_t pad = 1;
+    while (pad < mx) {
+        if (pad > (1ll << 20)) {
+            fprintf(stderr, "runtime error: morton3_new dim %lld exceeds 2^21 [E-SFC]\n", (long long)mx);
+            exit(1);
+        }
+        pad <<= 1;
+    }
+    if (pad > 256) {
+        /* pad^3 * 8 <= 256MB => pad <= 322, power of 2 => pad <= 256 (128MB) */
+        fprintf(stderr, "runtime error: morton3_new padded side %lld exceeds 256 MB lane cap [E-SFC]\n", (long long)pad);
+        exit(1);
+    }
+    int64_t len = pad * pad * pad;
+    int64_t bytes = (int64_t)sizeof(SnMorton3) + len * (int64_t)sizeof(int64_t);
+    SnMorton3 *m = (SnMorton3 *)sn_lane_alloc_fwd(0, bytes);
+    m->rc = 1;
+    m->kind = KIND_MORTON3;
+    m->d1 = d1;
+    m->d2 = d2;
+    m->d3 = d3;
+    m->pad_side = pad;
+    m->len = len;
+    m->logical_len = d1 * d2 * d3;
+    memset(m->data, 0, (size_t)len * sizeof(int64_t));
+    return m;
+}
+
+int64_t sn_morton3_get(void *p, int64_t x, int64_t y, int64_t z) {
+    SnMorton3 *m = sn_morton3_of(p, "morton3_get");
+    if (x < 0 || x >= m->d1 || y < 0 || y >= m->d2 || z < 0 || z >= m->d3) {
+        fprintf(stderr, "runtime error: morton3_get(%lld, %lld, %lld) out of bounds [%lld, %lld, %lld] [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z,
+                (long long)m->d1, (long long)m->d2, (long long)m->d3);
+        exit(1);
+    }
+    return m->data[sn_morton3_interleave((uint64_t)x, (uint64_t)y, (uint64_t)z)];
+}
+
+void sn_morton3_set(void *p, int64_t x, int64_t y, int64_t z, int64_t v) {
+    SnMorton3 *m = sn_morton3_of(p, "morton3_set");
+    if (x < 0 || x >= m->d1 || y < 0 || y >= m->d2 || z < 0 || z >= m->d3) {
+        fprintf(stderr, "runtime error: morton3_set(%lld, %lld, %lld) out of bounds [%lld, %lld, %lld] [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z,
+                (long long)m->d1, (long long)m->d2, (long long)m->d3);
+        exit(1);
+    }
+    m->data[sn_morton3_interleave((uint64_t)x, (uint64_t)y, (uint64_t)z)] = v;
+}
+
+int64_t sn_morton3_len(void *p) { return sn_morton3_of(p, "morton3_len")->len; }
+int64_t sn_morton3_logical_len(void *p) { return sn_morton3_of(p, "morton3_logical_len")->logical_len; }
+
+int64_t sn_morton3_scan_get(void *p, int64_t k) {
+    SnMorton3 *m = sn_morton3_of(p, "morton3_scan_get");
+    if (k < 0 || k >= m->len) {
+        fprintf(stderr, "runtime error: morton3_scan_get(%lld) out of range [0, %lld) [E-SFC]\n",
+                (long long)k, (long long)m->len);
+        exit(1);
+    }
+    return m->data[k];
+}
+
+/* ---- Hamilton (2008) exact nD Hilbert recurrence (n in [2, 8]) ---- */
+
+static inline uint32_t sn_hilb_ror(uint32_t x, uint32_t s, uint32_t n) {
+    uint32_t mask = (1u << n) - 1u;
+    s %= n;
+    return ((x >> s) | (x << (n - s))) & mask;
+}
+
+static inline uint32_t sn_hilb_rol(uint32_t x, uint32_t s, uint32_t n) {
+    uint32_t mask = (1u << n) - 1u;
+    s %= n;
+    return ((x << s) | (x >> (n - s))) & mask;
+}
+
+static inline uint32_t sn_hilb_gc(uint32_t w) { return w ^ (w >> 1); }
+
+static inline uint32_t sn_hilb_gc_inv(uint32_t g, uint32_t n) {
+    uint32_t w = g;
+    for (uint32_t sh = 1; sh < n; sh <<= 1) w ^= (w >> sh);
+    return w;
+}
+
+static inline uint32_t sn_hilb_tsb(uint32_t x) {
+    uint32_t c = 0;
+    while ((x & 1u) != 0u) { c++; x >>= 1; }
+    return c;
+}
+
+static inline uint32_t sn_hilb_sub_e(uint32_t w) {
+    if (w == 0u) return 0u;
+    return sn_hilb_gc(2u * ((w - 1u) / 2u));
+}
+
+static inline uint32_t sn_hilb_sub_d(uint32_t w, uint32_t n) {
+    if (w == 0u) return 0u;
+    if ((w & 1u) == 0u) return sn_hilb_tsb(w - 1u) % n;
+    return sn_hilb_tsb(w) % n;
+}
+
+int64_t sn_hilbert_nd_code(void *coords_list, int64_t k) {
+    int64_t n = sn_list_len(coords_list);
+    if (n < 2 || n > 8 || k < 1 || n * k > 62) {
+        fprintf(stderr, "runtime error: hilbert_nd_code invalid dims=%lld k=%lld (require 2<=n<=8, n*k<=62) [E-SFC]\n",
+                (long long)n, (long long)k);
+        exit(1);
+    }
+    uint64_t coords[8];
+    int64_t side = 1ll << k;
+    for (int64_t dim = 0; dim < n; dim++) {
+        int64_t c = sn_list_get_i64(coords_list, dim);
+        if (c < 0 || c >= side) {
+            fprintf(stderr, "runtime error: hilbert_nd_code coord[%lld]=%lld out of [0, %lld) [E-SFC]\n",
+                    (long long)dim, (long long)c, (long long)side);
+            exit(1);
+        }
+        coords[dim] = (uint64_t)c;
+    }
+    uint32_t un = (uint32_t)n;
+    uint32_t e = 0, d = 0;
+    uint64_t h = 0;
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t l = 0;
+        for (uint32_t dim = 0; dim < un; dim++) {
+            l |= (uint32_t)(((coords[dim] >> i) & 1ULL) << dim);
+        }
+        uint32_t t = sn_hilb_ror(l ^ e, d + 1u, un);
+        uint32_t w = sn_hilb_gc_inv(t, un);
+        h = (h << un) | (uint64_t)w;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, un);
+        d = (d + sn_hilb_sub_d(w, un) + 1u) % un;
+    }
+    return (int64_t)h;
+}
+
+void *sn_hilbert_nd_decode(int64_t code, int64_t dims, int64_t k) {
+    if (dims < 2 || dims > 8 || k < 1 || dims * k > 62) {
+        fprintf(stderr, "runtime error: hilbert_nd_decode invalid dims=%lld k=%lld (require 2<=n<=8, n*k<=62) [E-SFC]\n",
+                (long long)dims, (long long)k);
+        exit(1);
+    }
+    int64_t max_code = (1ll << (dims * k)) - 1;
+    if (code < 0 || code > max_code) {
+        fprintf(stderr, "runtime error: hilbert_nd_decode code=%lld out of [0, %lld] [E-SFC]\n",
+                (long long)code, (long long)max_code);
+        exit(1);
+    }
+    uint32_t un = (uint32_t)dims;
+    uint32_t mask = (1u << un) - 1u;
+    uint32_t e = 0, d = 0;
+    int64_t coords[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t w = (uint32_t)(((uint64_t)code >> (i * dims)) & mask);
+        uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, un) ^ e;
+        for (uint32_t dim = 0; dim < un; dim++) {
+            coords[dim] |= ((int64_t)((l >> dim) & 1u)) << i;
+        }
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, un);
+        d = (d + sn_hilb_sub_d(w, un) + 1u) % un;
+    }
+    void *lst = sn_list_new(0);
+    for (int64_t dim = 0; dim < dims; dim++) {
+        sn_list_push_i64(lst, coords[dim]);
+    }
+    return lst;
+}
+
+/* ---- 3D Hilbert (k in [1, 20], 60-bit code space) ---- */
+
+static void sn_hilbert3_check_k(int64_t k, const char *op) {
+    if (k < 1 || k > 20) {
+        fprintf(stderr, "runtime error: %s order k=%lld out of range [1, 20] [E-SFC]\n", op, (long long)k);
+        exit(1);
+    }
+}
+
+int64_t sn_hilbert3_code(int64_t x, int64_t y, int64_t z, int64_t k) {
+    sn_hilbert3_check_k(k, "hilbert3_code");
+    int64_t side = 1ll << k;
+    if (x < 0 || x >= side || y < 0 || y >= side || z < 0 || z >= side) {
+        fprintf(stderr, "runtime error: hilbert3_code(%lld,%lld,%lld) out of [0, %lld) [E-SFC]\n",
+                (long long)x, (long long)y, (long long)z, (long long)side);
+        exit(1);
+    }
+    uint32_t e = 0, d = 0;
+    uint64_t h = 0;
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t l = (uint32_t)(((x >> i) & 1ll) | (((y >> i) & 1ll) << 1) | (((z >> i) & 1ll) << 2));
+        uint32_t t = sn_hilb_ror(l ^ e, d + 1u, 3u);
+        uint32_t w = sn_hilb_gc_inv(t, 3u);
+        h = (h << 3) | (uint64_t)w;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+        d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+    }
+    return (int64_t)h;
+}
+
+static void sn_hilbert3_decode_xyz(int64_t c, int64_t k, int64_t *ox, int64_t *oy, int64_t *oz) {
+    sn_hilbert3_check_k(k, "hilbert3_decode");
+    uint32_t e = 0, d = 0;
+    int64_t x = 0, y = 0, z = 0;
+    for (int64_t i = k - 1; i >= 0; i--) {
+        uint32_t w = (uint32_t)(((uint64_t)c >> (3 * i)) & 7ULL);
+        uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+        x |= ((int64_t)(l & 1u)) << i;
+        y |= ((int64_t)((l >> 1) & 1u)) << i;
+        z |= ((int64_t)((l >> 2) & 1u)) << i;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+        d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+    }
+    *ox = x; *oy = y; *oz = z;
+}
+
+int64_t sn_hilbert3_dx(int64_t c, int64_t k) { int64_t x, y, z; sn_hilbert3_decode_xyz(c, k, &x, &y, &z); return x; }
+int64_t sn_hilbert3_dy(int64_t c, int64_t k) { int64_t x, y, z; sn_hilbert3_decode_xyz(c, k, &x, &y, &z); return y; }
+int64_t sn_hilbert3_dz(int64_t c, int64_t k) { int64_t x, y, z; sn_hilbert3_decode_xyz(c, k, &x, &y, &z); return z; }
+
+/* ---- 3D Lawder-King Theta(k) BIGMIN & Exact 3D Box Range ---- */
+
+static inline int sn_hilb3_box_hits(int64_t ox, int64_t oy, int64_t oz, int64_t half,
+                                    int64_t x0, int64_t y0, int64_t z0,
+                                    int64_t x1, int64_t y1, int64_t z1) {
+    return ox <= x1 && ox + half - 1 >= x0
+        && oy <= y1 && oy + half - 1 >= y0
+        && oz <= z1 && oz + half - 1 >= z0;
+}
+
+static int64_t sn_hilb3_min_in_sub(int bit, int64_t ox, int64_t oy, int64_t oz,
+                                   uint32_t e, uint32_t d, int64_t prefix,
+                                   int64_t x0, int64_t y0, int64_t z0,
+                                   int64_t x1, int64_t y1, int64_t z1) {
+    for (int b = bit; b >= 0; b--) {
+        int64_t half = 1ll << b;
+        for (uint32_t w = 0; w < 8u; w++) {
+            uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+            int64_t sx = ox + (int64_t)(l & 1u) * half;
+            int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+            int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+            if (sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+                prefix |= ((int64_t)w << (3 * b));
+                ox = sx; oy = sy; oz = sz;
+                e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+                d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+                break;
+            }
+        }
+    }
+    return prefix;
+}
+
+static int64_t sn_hilb3_max_in_box(int64_t k,
+                                   int64_t x0, int64_t y0, int64_t z0,
+                                   int64_t x1, int64_t y1, int64_t z1) {
+    int64_t ox = 0, oy = 0, oz = 0, prefix = 0;
+    uint32_t e = 0, d = 0;
+    for (int b = (int)k - 1; b >= 0; b--) {
+        int64_t half = 1ll << b;
+        for (int wi = 7; wi >= 0; wi--) {
+            uint32_t w = (uint32_t)wi;
+            uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+            int64_t sx = ox + (int64_t)(l & 1u) * half;
+            int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+            int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+            if (sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+                prefix |= ((int64_t)w << (3 * b));
+                ox = sx; oy = sy; oz = sz;
+                e ^= sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+                d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+                break;
+            }
+        }
+    }
+    return prefix;
+}
+
+static int64_t sn_hilbert3_bigmin(int64_t k,
+                                  int64_t x0, int64_t y0, int64_t z0,
+                                  int64_t x1, int64_t y1, int64_t z1,
+                                  int64_t target) {
+    int64_t max_code = (1ll << (3 * k)) - 1;
+    if (target < 0) target = 0;
+    if (target > max_code) return -1;
+
+    int64_t ox = 0, oy = 0, oz = 0, prefix = 0;
+    uint32_t e = 0, d = 0;
+
+    int has_fb = 0;
+    int fb_bit = 0;
+    uint32_t fb_e = 0, fb_d = 0;
+    int64_t fb_ox = 0, fb_oy = 0, fb_oz = 0, fb_prefix = 0;
+
+    for (int b = (int)k - 1; b >= 0; b--) {
+        int64_t half = 1ll << b;
+        uint32_t tw = (uint32_t)(((uint64_t)target >> (3 * b)) & 7ULL);
+
+        for (uint32_t w = tw + 1u; w < 8u; w++) {
+            uint32_t l = sn_hilb_rol(sn_hilb_gc(w), d + 1u, 3u) ^ e;
+            int64_t sx = ox + (int64_t)(l & 1u) * half;
+            int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+            int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+            if (sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+                has_fb = 1;
+                fb_bit = b - 1;
+                fb_ox = sx; fb_oy = sy; fb_oz = sz;
+                fb_e = e ^ sn_hilb_rol(sn_hilb_sub_e(w), d + 1u, 3u);
+                fb_d = (d + sn_hilb_sub_d(w, 3u) + 1u) % 3u;
+                fb_prefix = prefix | ((int64_t)w << (3 * b));
+                break;
+            }
+        }
+
+        uint32_t l = sn_hilb_rol(sn_hilb_gc(tw), d + 1u, 3u) ^ e;
+        int64_t sx = ox + (int64_t)(l & 1u) * half;
+        int64_t sy = oy + (int64_t)((l >> 1) & 1u) * half;
+        int64_t sz = oz + (int64_t)((l >> 2) & 1u) * half;
+        if (!sn_hilb3_box_hits(sx, sy, sz, half, x0, y0, z0, x1, y1, z1)) {
+            if (!has_fb) return -1;
+            return sn_hilb3_min_in_sub(fb_bit, fb_ox, fb_oy, fb_oz, fb_e, fb_d, fb_prefix,
+                                       x0, y0, z0, x1, y1, z1);
+        }
+        prefix |= ((int64_t)tw << (3 * b));
+        ox = sx; oy = sy; oz = sz;
+        e ^= sn_hilb_rol(sn_hilb_sub_e(tw), d + 1u, 3u);
+        d = (d + sn_hilb_sub_d(tw, 3u) + 1u) % 3u;
+    }
+    return prefix;
+}
+
+typedef struct SnHilbert3 {
+    int64_t rc;
+    int64_t kind; /* KIND_HILBERT3 */
+    int64_t k;
+    int64_t len;
+    int64_t cap;
+    int64_t *keys;
+    int64_t *xs;
+    int64_t *ys;
+    int64_t *zs;
+    int64_t *vals;
+    int64_t *ords;
+    int64_t dirty;
+    int64_t epoch;
+    int64_t next_ord;
+    int64_t cx0, cy0, cz0, cx1, cy1, cz1, ckmin, ckmax;
+    int64_t ccached;
+} SnHilbert3;
+
+static SnHilbert3 *sn_hilbert3_of(void *p, const char *op) {
+    SnHilbert3 *h = (SnHilbert3 *)p;
+    if (!h || h->kind != KIND_HILBERT3) {
+        fprintf(stderr, "runtime error: %s expects a hilbert3 map [E-SFC]\n", op);
+        exit(1);
+    }
+    return h;
+}
+
+static void sn_hilbert3_grow(SnHilbert3 *h) {
+    int64_t ncap = h->cap == 0 ? 16 : h->cap * 2;
+    int64_t *nk = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *nx = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *ny = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *nz = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *nv = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    int64_t *no = (int64_t *)sn_lane_alloc_fwd(0, ncap * (int64_t)sizeof(int64_t));
+    if (h->len > 0) {
+        memcpy(nk, h->keys, (size_t)h->len * sizeof(int64_t));
+        memcpy(nx, h->xs,   (size_t)h->len * sizeof(int64_t));
+        memcpy(ny, h->ys,   (size_t)h->len * sizeof(int64_t));
+        memcpy(nz, h->zs,   (size_t)h->len * sizeof(int64_t));
+        memcpy(nv, h->vals, (size_t)h->len * sizeof(int64_t));
+        memcpy(no, h->ords, (size_t)h->len * sizeof(int64_t));
+    }
+    h->keys = nk; h->xs = nx; h->ys = ny; h->zs = nz; h->vals = nv; h->ords = no;
+    h->cap = ncap;
+}
+
+void *sn_hilbert3_new(int64_t k) {
+    sn_hilbert3_check_k(k, "hilbert3_new");
+    SnHilbert3 *h = (SnHilbert3 *)sn_lane_alloc_fwd(0, (int64_t)sizeof(SnHilbert3));
+    memset(h, 0, sizeof(SnHilbert3));
+    h->rc = 1;
+    h->kind = KIND_HILBERT3;
+    h->k = k;
+    return h;
+}
+
+static inline void sn_hilbert3_swap(SnHilbert3 *h, int64_t i, int64_t j) {
+    int64_t t;
+    t = h->keys[i]; h->keys[i] = h->keys[j]; h->keys[j] = t;
+    t = h->xs[i];   h->xs[i]   = h->xs[j];   h->xs[j]   = t;
+    t = h->ys[i];   h->ys[i]   = h->ys[j];   h->ys[j]   = t;
+    t = h->zs[i];   h->zs[i]   = h->zs[j];   h->zs[j]   = t;
+    t = h->vals[i]; h->vals[i] = h->vals[j]; h->vals[j] = t;
+    t = h->ords[i]; h->ords[i] = h->ords[j]; h->ords[j] = t;
+}
+
+static inline int sn_hilbert3_lt(SnHilbert3 *h, int64_t i, int64_t j) {
+    if (h->keys[i] != h->keys[j]) return h->keys[i] < h->keys[j];
+    return h->ords[i] < h->ords[j];
+}
+
+static void sn_hilbert3_sift(SnHilbert3 *h, int64_t start, int64_t end) {
+    int64_t root = start;
+    while (2 * root + 1 < end) {
+        int64_t child = 2 * root + 1;
+        int64_t sw = root;
+        if (sn_hilbert3_lt(h, sw, child)) sw = child;
+        if (child + 1 < end && sn_hilbert3_lt(h, sw, child + 1)) sw = child + 1;
+        if (sw == root) return;
+        sn_hilbert3_swap(h, root, sw);
+        root = sw;
+    }
+}
+
+int64_t sn_hilbert3_rebuild(void *p) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_rebuild");
+    if (!h->dirty) return h->epoch;
+    int64_t n = h->len;
+    if (n > 1) {
+        for (int64_t i = n / 2 - 1; i >= 0; i--) sn_hilbert3_sift(h, i, n);
+        for (int64_t end = n - 1; end > 0; end--) {
+            sn_hilbert3_swap(h, 0, end);
+            sn_hilbert3_sift(h, 0, end);
+        }
+        /* Compact duplicates, keeping latest ord (retraction/update) */
+        int64_t out = 0;
+        for (int64_t i = 0; i < n; i++) {
+            if (out > 0 && h->keys[i] == h->keys[out - 1]) {
+                h->xs[out - 1]   = h->xs[i];
+                h->ys[out - 1]   = h->ys[i];
+                h->zs[out - 1]   = h->zs[i];
+                h->vals[out - 1] = h->vals[i];
+                h->ords[out - 1] = h->ords[i];
+            } else {
+                if (out != i) {
+                    h->keys[out] = h->keys[i];
+                    h->xs[out]   = h->xs[i];
+                    h->ys[out]   = h->ys[i];
+                    h->zs[out]   = h->zs[i];
+                    h->vals[out] = h->vals[i];
+                    h->ords[out] = h->ords[i];
+                }
+                out++;
+            }
+        }
+        h->len = out;
+    }
+    h->dirty = 0;
+    h->ccached = 0;
+    h->epoch++;
+    return h->epoch;
+}
+
+static inline void sn_hilbert3_ensure_sorted(SnHilbert3 *h) {
+    if (h->dirty) sn_hilbert3_rebuild(h);
+}
+
+void sn_hilbert3_insert(void *p, int64_t x, int64_t y, int64_t z, int64_t v) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_insert");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    if (h->len > 0) {
+        int64_t prev = h->keys[h->len - 1];
+        if (key == prev) {
+            fprintf(stderr, "runtime error: hilbert3_insert duplicate key %lld [E-SFC-DUP]\n", (long long)key);
+            exit(1);
+        }
+        if (key < prev) {
+            fprintf(stderr, "runtime error: hilbert3_insert out-of-order key %lld < %lld [E-SFC-ORDER]\n",
+                    (long long)key, (long long)prev);
+            exit(1);
+        }
+    }
+    if (h->len == h->cap) sn_hilbert3_grow(h);
+    int64_t i = h->len++;
+    h->keys[i] = key; h->xs[i] = x; h->ys[i] = y; h->zs[i] = z; h->vals[i] = v;
+    h->ords[i] = h->next_ord++;
+    h->ccached = 0;
+}
+
+void sn_hilbert3_insert_unordered(void *p, int64_t x, int64_t y, int64_t z, int64_t v) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_insert_unordered");
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    if (h->len > 0 && key <= h->keys[h->len - 1]) h->dirty = 1;
+    if (h->len == h->cap) sn_hilbert3_grow(h);
+    int64_t i = h->len++;
+    h->keys[i] = key; h->xs[i] = x; h->ys[i] = y; h->zs[i] = z; h->vals[i] = v;
+    h->ords[i] = h->next_ord++;
+    h->ccached = 0;
+}
+
+int64_t sn_hilbert3_is_dirty(void *p) { return sn_hilbert3_of(p, "hilbert3_is_dirty")->dirty; }
+int64_t sn_hilbert3_epoch(void *p)    { return sn_hilbert3_of(p, "hilbert3_epoch")->epoch; }
+
+static int64_t sn_hilbert3_lower_bound(SnHilbert3 *h, int64_t key) {
+    int64_t lo = 0, hi = h->len;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (h->keys[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int64_t sn_hilbert3_lower_bound_from(SnHilbert3 *h, int64_t lo, int64_t key) {
+    int64_t n = h->len;
+    if (lo >= n || h->keys[lo] >= key) return lo;
+    int64_t step = 1, hi = lo + step;
+    while (hi < n && h->keys[hi] < key) {
+        lo = hi; step <<= 1; hi = lo + step;
+    }
+    if (hi > n) hi = n;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (h->keys[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+int64_t sn_hilbert3_has(void *p, int64_t x, int64_t y, int64_t z) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_has");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t side = 1ll << h->k;
+    if (x < 0 || x >= side || y < 0 || y >= side || z < 0 || z >= side) return 0;
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    int64_t idx = sn_hilbert3_lower_bound(h, key);
+    return (idx < h->len && h->keys[idx] == key) ? 1 : 0;
+}
+
+int64_t sn_hilbert3_get(void *p, int64_t x, int64_t y, int64_t z) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_get");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t key = sn_hilbert3_code(x, y, z, h->k);
+    int64_t idx = sn_hilbert3_lower_bound(h, key);
+    if (idx >= h->len || h->keys[idx] != key) {
+        fprintf(stderr, "runtime error: hilbert3_get(%lld,%lld,%lld) absent [E-SFC-KEYX]\n",
+                (long long)x, (long long)y, (long long)z);
+        exit(1);
+    }
+    return h->vals[idx];
+}
+
+int64_t sn_hilbert3_len(void *p) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_len");
+    sn_hilbert3_ensure_sorted(h);
+    return h->len;
+}
+
+static void sn_hilbert3_check_idx(SnHilbert3 *h, int64_t idx, const char *op) {
+    if (idx < 0 || idx >= h->len) {
+        fprintf(stderr, "runtime error: %s(%lld) out of [0, %lld) [E-SFC]\n", op, (long long)idx, (long long)h->len);
+        exit(1);
+    }
+}
+
+int64_t sn_hilbert3_entry_key(void *p, int64_t idx) { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_key"); sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_key"); return h->keys[idx]; }
+int64_t sn_hilbert3_entry_x(void *p, int64_t idx)   { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_x");   sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_x");   return h->xs[idx]; }
+int64_t sn_hilbert3_entry_y(void *p, int64_t idx)   { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_y");   sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_y");   return h->ys[idx]; }
+int64_t sn_hilbert3_entry_z(void *p, int64_t idx)   { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_z");   sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_z");   return h->zs[idx]; }
+int64_t sn_hilbert3_entry_val(void *p, int64_t idx) { SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_entry_val"); sn_hilbert3_ensure_sorted(h); sn_hilbert3_check_idx(h, idx, "hilbert3_entry_val"); return h->vals[idx]; }
+
+static int sn_hilbert3_box_range(SnHilbert3 *h,
+                                 int64_t x0, int64_t y0, int64_t z0,
+                                 int64_t x1, int64_t y1, int64_t z1,
+                                 int64_t *kmin, int64_t *kmax) {
+    int64_t side = 1ll << h->k;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (z0 < 0) z0 = 0;
+    if (x1 > side - 1) x1 = side - 1;
+    if (y1 > side - 1) y1 = side - 1;
+    if (z1 > side - 1) z1 = side - 1;
+    if (x0 > x1 || y0 > y1 || z0 > z1) return 0;
+    *kmin = sn_hilb3_min_in_sub((int)h->k - 1, 0, 0, 0, 0u, 0u, 0, x0, y0, z0, x1, y1, z1);
+    *kmax = sn_hilb3_max_in_box(h->k, x0, y0, z0, x1, y1, z1);
+    return 1;
+}
+
+static int64_t sn_hilbert3_box_advance(SnHilbert3 *h,
+                                       int64_t x0, int64_t y0, int64_t z0,
+                                       int64_t x1, int64_t y1, int64_t z1,
+                                       int64_t kmax, int64_t idx) {
+    int64_t side = 1ll << h->k;
+    int64_t cx0 = x0 < 0 ? 0 : x0;
+    int64_t cy0 = y0 < 0 ? 0 : y0;
+    int64_t cz0 = z0 < 0 ? 0 : z0;
+    int64_t cx1 = x1 > side - 1 ? side - 1 : x1;
+    int64_t cy1 = y1 > side - 1 ? side - 1 : y1;
+    int64_t cz1 = z1 > side - 1 ? side - 1 : z1;
+    if (cx0 > cx1 || cy0 > cy1 || cz0 > cz1) return -1;
+
+    while (idx < h->len && h->keys[idx] <= kmax) {
+        if (h->xs[idx] >= cx0 && h->xs[idx] <= cx1
+            && h->ys[idx] >= cy0 && h->ys[idx] <= cy1
+            && h->zs[idx] >= cz0 && h->zs[idx] <= cz1) {
+            return idx;
+        }
+        int64_t next_k = sn_hilbert3_bigmin(h->k, cx0, cy0, cz0, cx1, cy1, cz1,
+                                            h->keys[idx] + 1);
+        if (next_k < 0 || next_k > kmax) return -1;
+        idx = sn_hilbert3_lower_bound_from(h, idx + 1, next_k);
+    }
+    return -1;
+}
+
+int64_t sn_hilbert3_box_first(void *p, int64_t x0, int64_t y0, int64_t z0,
+                              int64_t x1, int64_t y1, int64_t z1) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_box_first");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t kmin, kmax;
+    if (!sn_hilbert3_box_range(h, x0, y0, z0, x1, y1, z1, &kmin, &kmax)) return -1;
+    if (h->len == 0) return -1;
+    h->cx0 = x0; h->cy0 = y0; h->cz0 = z0;
+    h->cx1 = x1; h->cy1 = y1; h->cz1 = z1;
+    h->ckmin = kmin; h->ckmax = kmax;
+    h->ccached = 1;
+    return sn_hilbert3_box_advance(h, x0, y0, z0, x1, y1, z1, kmax,
+                                   sn_hilbert3_lower_bound(h, kmin));
+}
+
+int64_t sn_hilbert3_box_next(void *p, int64_t x0, int64_t y0, int64_t z0,
+                             int64_t x1, int64_t y1, int64_t z1, int64_t idx) {
+    SnHilbert3 *h = sn_hilbert3_of(p, "hilbert3_box_next");
+    sn_hilbert3_ensure_sorted(h);
+    int64_t kmax;
+    if (h->ccached && h->cx0 == x0 && h->cy0 == y0 && h->cz0 == z0
+        && h->cx1 == x1 && h->cy1 == y1 && h->cz1 == z1) {
+        kmax = h->ckmax;
+    } else {
+        int64_t kmin;
+        if (!sn_hilbert3_box_range(h, x0, y0, z0, x1, y1, z1, &kmin, &kmax)) return -1;
+        h->cx0 = x0; h->cy0 = y0; h->cz0 = z0;
+        h->cx1 = x1; h->cy1 = y1; h->cz1 = z1;
+        h->ckmin = kmin; h->ckmax = kmax;
+        h->ccached = 1;
+    }
+    if (idx < 0 || idx >= h->len) {
+        fprintf(stderr, "runtime error: hilbert3_box_next position %lld out of [0, %lld) [E-SFC]\n",
+                (long long)idx, (long long)h->len);
+        exit(1);
+    }
+    return sn_hilbert3_box_advance(h, x0, y0, z0, x1, y1, z1, kmax, idx + 1);
 }
 
 
@@ -6631,6 +7772,13 @@ void sn_panic(void *msg) {
     exit(1);
 }
 
+void sn_well_trap(void *well_id, void *reason) {
+    fprintf(stderr, "runtime error: well trap '%s': %s [E9001]\n",
+            sn_str_cstr(well_id), sn_str_cstr(reason));
+    fflush(stderr);
+    exit(73);
+}
+
 /* SWARM RABBIT HOLE — Wave 15 (Impl-T, Cohort Delta): Salt ε — the
  * numeric contract layer's degraded runtime assertion (the boundary
  * rule's fail-fast; the E-LKIND/E-SFC convention: fprintf + exit(1)).
@@ -6867,6 +8015,7 @@ void *sn_chan_new(void) {
 void sn_chan_notify(void);
 
 int64_t sn_chan_send(void *p, int64_t v) {
+    gc_tl_flush();
     Chan *c = (Chan *)p;
     if (!c) return 0;
 #ifdef _WIN32
@@ -6984,6 +8133,7 @@ void sn_lock_acq(void *p) {
 }
 
 void sn_lock_rel(void *p) {
+    gc_tl_flush();
     Lock *l = (Lock *)p;
 #ifdef _WIN32
     LeaveCriticalSection(&l->mu);
@@ -7456,6 +8606,7 @@ static void *spawn_tramp(void *p) {
 }
 
 void sn_spawn(void (*fn)(void *), void *arg) {
+    gc_tl_flush();
     SpawnJob *j = (SpawnJob *)xmalloc(sizeof(SpawnJob));
     j->fn = fn;
     j->arg = arg;
@@ -7513,7 +8664,7 @@ void sn_cov_hit(int64_t slot) {
         if (!g_cov) return;
     }
     if (slot < 0 || (size_t)slot >= SN_COV_SLOTS) return;
-    g_cov[slot]++;
+    __atomic_fetch_add(&g_cov[slot], 1, __ATOMIC_RELAXED);
     size_t end = (size_t)slot + 1;
     if (end > g_cov_used) g_cov_used = end;
 }
@@ -7553,21 +8704,19 @@ void sn_rt_shutdown(int64_t exit_code) {
     cov_dump();
 }
 
-typedef struct Clos {
-    int64_t rc;
-    int64_t kind;
-    void *fn;
-    void *env;
-} Clos;
-
-void *sn_clos_new(void *fn, void *env) {
+void *sn_clos_new_env(void *fn, void *env, int64_t env_slots) {
     Clos *c = (Clos *)xmalloc(sizeof(Clos));
     c->rc = 1;
     c->kind = KIND_CLOS;
     gc_track(c, (int64_t)sizeof(Clos));
     c->fn = fn;
     c->env = env;
+    c->env_slots = env_slots;
     return c;
+}
+
+void *sn_clos_new(void *fn, void *env) {
+    return sn_clos_new_env(fn, env, 0);
 }
 
 void *sn_clos_fn(void *p) { return p ? ((Clos *)p)->fn : NULL; }
@@ -7601,6 +8750,13 @@ typedef struct {
 
 static SN_TLS SnDeferStack *sn_dstack = NULL;
 
+static void gc_mark_dstack(void) {
+    if (!sn_dstack) return;
+    for (int64_t i = 0; i < sn_dstack->len; i++) {
+        gc_mark(sn_dstack->items[i].clos);
+    }
+}
+
 int64_t sn_defer_mark(void) {
     return sn_dstack ? sn_dstack->len : 0;
 }
@@ -7633,8 +8789,8 @@ void sn_defer_unwind(int64_t mark, int64_t is_err) {
     }
 }
 
-/* JSON: [rc, kind, tag, ival, pval] */
-enum { J_NULL = 0, J_BOOL = 1, J_INT = 2, J_STR = 3, J_ARR = 4, J_OBJ = 5 };
+/* JSON: [rc, kind, tag, ival/fval_bits, pval] */
+enum { J_NULL = 0, J_BOOL = 1, J_INT = 2, J_STR = 3, J_ARR = 4, J_OBJ = 5, J_FLOAT = 6 };
 
 static void *json_new(int64_t tag, int64_t ival, void *pval) {
     int64_t *j = (int64_t *)xmalloc(sizeof(int64_t) * 5);
@@ -7643,11 +8799,25 @@ static void *json_new(int64_t tag, int64_t ival, void *pval) {
     j[2] = tag;
     j[3] = ival;
     j[4] = (int64_t)(intptr_t)pval;
+    gc_alloc(j, (int64_t)(sizeof(int64_t) * 5));
     return j;
+}
+
+static void *json_new_float(double d) {
+    int64_t bits = 0;
+    memcpy(&bits, &d, sizeof(bits));
+    return json_new(J_FLOAT, bits, NULL);
 }
 
 static int64_t json_tag(void *p) { return p ? ((int64_t *)p)[2] : J_NULL; }
 static int64_t json_ival(void *p) { return p ? ((int64_t *)p)[3] : 0; }
+static double json_fval(void *p) {
+    if (!p) return 0.0;
+    int64_t bits = ((int64_t *)p)[3];
+    double d = 0.0;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
 static void *json_pval(void *p) {
     return p ? (void *)(intptr_t)((int64_t *)p)[4] : NULL;
 }
@@ -7723,7 +8893,9 @@ static void *jparse_string(JParse *p) {
 }
 
 static void *jparse_number(JParse *p) {
+    size_t start = p->i;
     int neg = 0;
+    int is_float = 0;
     if (p->i < p->n && p->s[p->i] == '-') {
         neg = 1;
         p->i++;
@@ -7738,8 +8910,34 @@ static void *jparse_number(JParse *p) {
         p->i++;
     }
     if (p->i < p->n && p->s[p->i] == '.') {
+        is_float = 1;
         p->i++;
+        if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') {
+            p->err = "invalid fraction in number";
+            return NULL;
+        }
         while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
+    }
+    if (p->i < p->n && (p->s[p->i] == 'e' || p->s[p->i] == 'E')) {
+        is_float = 1;
+        p->i++;
+        if (p->i < p->n && (p->s[p->i] == '+' || p->s[p->i] == '-')) p->i++;
+        if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') {
+            p->err = "invalid exponent in number";
+            return NULL;
+        }
+        while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
+    }
+    if (is_float) {
+        size_t len = p->i - start;
+        char stack_buf[128];
+        char *buf = len < sizeof(stack_buf) ? stack_buf : (char *)xmalloc(len + 1);
+        memcpy(buf, p->s + start, len);
+        buf[len] = 0;
+        char *endp = NULL;
+        double d = strtod(buf, &endp);
+        if (buf != stack_buf) free(buf);
+        return json_new_float(d);
     }
     if (neg) v = -v;
     return json_new(J_INT, v, NULL);
@@ -7878,6 +9076,22 @@ static void json_encode_into(void *p, char **buf, size_t *n, size_t *cap) {
     } else if (tag == J_INT) {
         snprintf(tmp, sizeof(tmp), "%" PRId64, json_ival(p));
         jappend(buf, n, cap, tmp, strlen(tmp));
+    } else if (tag == J_FLOAT) {
+        double d = json_fval(p);
+        if (d != d || (d - d) != 0.0) {
+            jappend(buf, n, cap, "null", 4);
+        } else {
+            snprintf(tmp, sizeof(tmp), "%.17g", d);
+            if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) {
+                size_t tl = strlen(tmp);
+                if (tl + 2 < sizeof(tmp)) {
+                    tmp[tl] = '.';
+                    tmp[tl + 1] = '0';
+                    tmp[tl + 2] = 0;
+                }
+            }
+            jappend(buf, n, cap, tmp, strlen(tmp));
+        }
     } else if (tag == J_STR) {
         const char *s = sn_str_cstr(json_pval(p));
         jappend(buf, n, cap, "\"", 1);
@@ -7919,6 +9133,7 @@ void *sn_json_object(void) { return json_new(J_OBJ, 0, sn_map_new(1, 1)); }
 void *sn_json_array(void) { return json_new(J_ARR, 0, sn_list_new(1)); }
 void *sn_json_string(void *s) { sn_retain(s); return json_new(J_STR, 0, s); }
 void *sn_json_int(int64_t v) { return json_new(J_INT, v, NULL); }
+void *sn_json_float(double v) { return json_new_float(v); }
 void *sn_json_bool(int64_t v) { return json_new(J_BOOL, v != 0, NULL); }
 void *sn_json_null(void) { return json_new(J_NULL, 0, NULL); }
 
@@ -7951,15 +9166,27 @@ void *sn_json_as_str(void *p) {
     return sn_json_encode(p);
 }
 
-int64_t sn_json_as_int(void *p) { return json_tag(p) == J_INT ? json_ival(p) : 0; }
+int64_t sn_json_as_int(void *p) {
+    if (json_tag(p) == J_INT) return json_ival(p);
+    if (json_tag(p) == J_FLOAT) return (int64_t)json_fval(p);
+    return 0;
+}
+double sn_json_as_float(void *p) {
+    if (json_tag(p) == J_FLOAT) return json_fval(p);
+    if (json_tag(p) == J_INT) return (double)json_ival(p);
+    return 0.0;
+}
 int64_t sn_json_as_bool(void *p) {
     if (json_tag(p) == J_BOOL) return json_ival(p);
     if (json_tag(p) == J_INT) return json_ival(p) != 0;
+    if (json_tag(p) == J_FLOAT) return json_fval(p) != 0.0;
     return 0;
 }
 int64_t sn_json_is_null(void *p) { return !p || json_tag(p) == J_NULL; }
 int64_t sn_json_is_object(void *p) { return json_tag(p) == J_OBJ; }
 int64_t sn_json_is_list(void *p) { return json_tag(p) == J_ARR; }
+int64_t sn_json_is_int(void *p) { return json_tag(p) == J_INT; }
+int64_t sn_json_is_float(void *p) { return json_tag(p) == J_FLOAT; }
 int64_t sn_json_len(void *p) {
     if (json_tag(p) == J_ARR) return sn_list_len(json_pval(p));
     if (json_tag(p) == J_OBJ) return sn_map_len(json_pval(p));
@@ -10009,8 +11236,7 @@ void sn_sha256(const void *data, int64_t len, unsigned char out[32]) {
     uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
     const unsigned char *p = (const unsigned char *)data;
-    int64_t total = len + 1;
-    int64_t padded = ((total + 8) / 64 + 1) * 64;
+    int64_t padded = ((len + 9 + 63) / 64) * 64;
     unsigned char *msg = (unsigned char *)xmalloc((size_t)padded);
     memcpy(msg, p, (size_t)len);
     msg[len] = 0x80;
@@ -10078,8 +11304,7 @@ static const int MD5_R[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12
 void sn_md5(const void *data, int64_t len, unsigned char out[16]) {
     uint32_t h[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
     const unsigned char *p = (const unsigned char *)data;
-    int64_t total = len + 1;
-    int64_t padded = ((total + 8) / 64 + 1) * 64;
+    int64_t padded = ((len + 9 + 63) / 64) * 64;
     unsigned char *msg = (unsigned char *)xmalloc((size_t)padded);
     memcpy(msg, p, (size_t)len);
     msg[len] = 0x80;
@@ -10226,37 +11451,45 @@ void sn_hmac_sha256(const void *key, int64_t keylen, const void *msg, int64_t ms
 
 /* ---- CRC-32 (IEEE) ---- */
 
-int64_t sn_crc32(const void *data, int64_t len) {
-    static uint32_t table[256];
-    static int init = 0;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        init = 1;
+static uint32_t g_crc32_table[256];
+#ifndef _WIN32
+static pthread_once_t g_crc32_once = PTHREAD_ONCE_INIT;
+#else
+static volatile long g_crc32_inited = 0;
+#endif
+
+static void sn_crc32_init_table(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        g_crc32_table[i] = c;
     }
+}
+
+static inline void sn_crc32_ensure_table(void) {
+#ifndef _WIN32
+    pthread_once(&g_crc32_once, sn_crc32_init_table);
+#else
+    if (!g_crc32_inited) {
+        sn_crc32_init_table();
+        g_crc32_inited = 1;
+    }
+#endif
+}
+
+int64_t sn_crc32(const void *data, int64_t len) {
+    sn_crc32_ensure_table();
     const unsigned char *p = (const unsigned char *)data;
     uint32_t crc = 0xffffffffu;
-    for (int64_t i = 0; i < len; i++) crc = table[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
+    for (int64_t i = 0; i < len; i++) crc = g_crc32_table[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
     return (int64_t)(crc ^ 0xffffffffu);
 }
 
 int64_t sn_crc32_update(int64_t crc, const void *data, int64_t len) {
-    static uint32_t table[256];
-    static int init = 0;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        init = 1;
-    }
+    sn_crc32_ensure_table();
     const unsigned char *p = (const unsigned char *)data;
     uint32_t c = (uint32_t)crc ^ 0xffffffffu;
-    for (int64_t i = 0; i < len; i++) c = table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    for (int64_t i = 0; i < len; i++) c = g_crc32_table[(c ^ p[i]) & 0xff] ^ (c >> 8);
     return (int64_t)(c ^ 0xffffffffu);
 }
 
@@ -10906,6 +12139,7 @@ static int sn_go_try_run_one(void) { return 0; }
 #endif /* POSIX pool internals */
 
 void sn_go_spawn(void (*fn)(void *), void *arg) {
+    gc_tl_flush();
 #ifndef _WIN32
     go_pool_init();
     __atomic_fetch_add(&g_go_pending, 1, __ATOMIC_RELAXED);
@@ -11626,3 +12860,666 @@ int64_t sn_rf_consume_val1(void) {
     return v;
 }
 
+
+
+/* ============================================================================
+ * Layer-0 Native Core Compute Engine (Hong-Kung / GotoBLAS FP64 GEMM,
+ * SIMD Fast Walsh-Hadamard Transform, and Exact Radix-2 NTT Convolution)
+ * ============================================================================ */
+
+static int g_sn_simd_level = -1; /* 0=scalar, 1=avx2+fma, 2=avx512f+fma */
+
+static int sn_detect_simd_level(void) {
+    int lvl = __atomic_load_n(&g_sn_simd_level, __ATOMIC_ACQUIRE);
+    if (lvl >= 0) return lvl;
+    lvl = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) {
+        lvl = 2;
+    } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        lvl = 1;
+    }
+#endif
+    __atomic_store_n(&g_sn_simd_level, lvl, __ATOMIC_RELEASE);
+    return lvl;
+}
+
+static void sn_pack_a_panel(const double *A, double *Ap, int64_t m_len, int64_t k_len, int64_t lda, int64_t mr) {
+    for (int64_t i = 0; i < m_len; i += mr) {
+        int64_t ib = (i + mr <= m_len) ? mr : (m_len - i);
+        double *dst = Ap + i * k_len;
+        for (int64_t p = 0; p < k_len; p++) {
+            for (int64_t r = 0; r < ib; r++) {
+                dst[p * mr + r] = A[(i + r) * lda + p];
+            }
+            for (int64_t r = ib; r < mr; r++) {
+                dst[p * mr + r] = 0.0;
+            }
+        }
+    }
+}
+
+static void sn_pack_b_panel(const double *B, double *Bp, int64_t k_len, int64_t n_len, int64_t ldb, int64_t nr) {
+    for (int64_t j = 0; j < n_len; j += nr) {
+        int64_t jb = (j + nr <= n_len) ? nr : (n_len - j);
+        double *dst = Bp + j * k_len;
+        for (int64_t p = 0; p < k_len; p++) {
+            const double *src = B + p * ldb + j;
+            for (int64_t c = 0; c < jb; c++) {
+                dst[p * nr + c] = src[c];
+            }
+            for (int64_t c = jb; c < nr; c++) {
+                dst[p * nr + c] = 0.0;
+            }
+        }
+    }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((__target__("avx512f,fma")))
+static void sn_ukernel_f64_8x16_avx512(const double *Ap, const double *Bp, double *C, int64_t ldc, int64_t k_len, int64_t ib, int64_t jb) {
+    __m512d c00 = _mm512_setzero_pd(), c01 = _mm512_setzero_pd();
+    __m512d c10 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
+    __m512d c20 = _mm512_setzero_pd(), c21 = _mm512_setzero_pd();
+    __m512d c30 = _mm512_setzero_pd(), c31 = _mm512_setzero_pd();
+    __m512d c40 = _mm512_setzero_pd(), c41 = _mm512_setzero_pd();
+    __m512d c50 = _mm512_setzero_pd(), c51 = _mm512_setzero_pd();
+    __m512d c60 = _mm512_setzero_pd(), c61 = _mm512_setzero_pd();
+    __m512d c70 = _mm512_setzero_pd(), c71 = _mm512_setzero_pd();
+
+    for (int64_t p = 0; p < k_len; p++) {
+        __m512d b0 = _mm512_loadu_pd(Bp + p * 16);
+        __m512d b1 = _mm512_loadu_pd(Bp + p * 16 + 8);
+        const double *ap = Ap + p * 8;
+        __m512d a;
+        a = _mm512_set1_pd(ap[0]); c00 = _mm512_fmadd_pd(a, b0, c00); c01 = _mm512_fmadd_pd(a, b1, c01);
+        a = _mm512_set1_pd(ap[1]); c10 = _mm512_fmadd_pd(a, b0, c10); c11 = _mm512_fmadd_pd(a, b1, c11);
+        a = _mm512_set1_pd(ap[2]); c20 = _mm512_fmadd_pd(a, b0, c20); c21 = _mm512_fmadd_pd(a, b1, c21);
+        a = _mm512_set1_pd(ap[3]); c30 = _mm512_fmadd_pd(a, b0, c30); c31 = _mm512_fmadd_pd(a, b1, c31);
+        a = _mm512_set1_pd(ap[4]); c40 = _mm512_fmadd_pd(a, b0, c40); c41 = _mm512_fmadd_pd(a, b1, c41);
+        a = _mm512_set1_pd(ap[5]); c50 = _mm512_fmadd_pd(a, b0, c50); c51 = _mm512_fmadd_pd(a, b1, c51);
+        a = _mm512_set1_pd(ap[6]); c60 = _mm512_fmadd_pd(a, b0, c60); c61 = _mm512_fmadd_pd(a, b1, c61);
+        a = _mm512_set1_pd(ap[7]); c70 = _mm512_fmadd_pd(a, b0, c70); c71 = _mm512_fmadd_pd(a, b1, c71);
+    }
+
+    if (ib == 8 && jb == 16) {
+        _mm512_storeu_pd(C + 0 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 0 * ldc),     c00));
+        _mm512_storeu_pd(C + 0 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 0 * ldc + 8), c01));
+        _mm512_storeu_pd(C + 1 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 1 * ldc),     c10));
+        _mm512_storeu_pd(C + 1 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 1 * ldc + 8), c11));
+        _mm512_storeu_pd(C + 2 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 2 * ldc),     c20));
+        _mm512_storeu_pd(C + 2 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 2 * ldc + 8), c21));
+        _mm512_storeu_pd(C + 3 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 3 * ldc),     c30));
+        _mm512_storeu_pd(C + 3 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 3 * ldc + 8), c31));
+        _mm512_storeu_pd(C + 4 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 4 * ldc),     c40));
+        _mm512_storeu_pd(C + 4 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 4 * ldc + 8), c41));
+        _mm512_storeu_pd(C + 5 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 5 * ldc),     c50));
+        _mm512_storeu_pd(C + 5 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 5 * ldc + 8), c51));
+        _mm512_storeu_pd(C + 6 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 6 * ldc),     c60));
+        _mm512_storeu_pd(C + 6 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 6 * ldc + 8), c61));
+        _mm512_storeu_pd(C + 7 * ldc,     _mm512_add_pd(_mm512_loadu_pd(C + 7 * ldc),     c70));
+        _mm512_storeu_pd(C + 7 * ldc + 8, _mm512_add_pd(_mm512_loadu_pd(C + 7 * ldc + 8), c71));
+    } else {
+        double tmp[8 * 16];
+        _mm512_storeu_pd(tmp + 0 * 16, c00); _mm512_storeu_pd(tmp + 0 * 16 + 8, c01);
+        _mm512_storeu_pd(tmp + 1 * 16, c10); _mm512_storeu_pd(tmp + 1 * 16 + 8, c11);
+        _mm512_storeu_pd(tmp + 2 * 16, c20); _mm512_storeu_pd(tmp + 2 * 16 + 8, c21);
+        _mm512_storeu_pd(tmp + 3 * 16, c30); _mm512_storeu_pd(tmp + 3 * 16 + 8, c31);
+        _mm512_storeu_pd(tmp + 4 * 16, c40); _mm512_storeu_pd(tmp + 4 * 16 + 8, c41);
+        _mm512_storeu_pd(tmp + 5 * 16, c50); _mm512_storeu_pd(tmp + 5 * 16 + 8, c51);
+        _mm512_storeu_pd(tmp + 6 * 16, c60); _mm512_storeu_pd(tmp + 6 * 16 + 8, c61);
+        _mm512_storeu_pd(tmp + 7 * 16, c70); _mm512_storeu_pd(tmp + 7 * 16 + 8, c71);
+        for (int64_t r = 0; r < ib; r++) {
+            for (int64_t c = 0; c < jb; c++) {
+                C[r * ldc + c] += tmp[r * 16 + c];
+            }
+        }
+    }
+}
+
+__attribute__((__target__("avx2,fma")))
+static void sn_ukernel_f64_6x8_avx2(const double *Ap, const double *Bp, double *C, int64_t ldc, int64_t k_len, int64_t ib, int64_t jb) {
+    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd();
+    __m256d c10 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd();
+    __m256d c20 = _mm256_setzero_pd(), c21 = _mm256_setzero_pd();
+    __m256d c30 = _mm256_setzero_pd(), c31 = _mm256_setzero_pd();
+    __m256d c40 = _mm256_setzero_pd(), c41 = _mm256_setzero_pd();
+    __m256d c50 = _mm256_setzero_pd(), c51 = _mm256_setzero_pd();
+
+    for (int64_t p = 0; p < k_len; p++) {
+        __m256d b0 = _mm256_loadu_pd(Bp + p * 8);
+        __m256d b1 = _mm256_loadu_pd(Bp + p * 8 + 4);
+        const double *ap = Ap + p * 6;
+        __m256d a;
+        a = _mm256_set1_pd(ap[0]); c00 = _mm256_fmadd_pd(a, b0, c00); c01 = _mm256_fmadd_pd(a, b1, c01);
+        a = _mm256_set1_pd(ap[1]); c10 = _mm256_fmadd_pd(a, b0, c10); c11 = _mm256_fmadd_pd(a, b1, c11);
+        a = _mm256_set1_pd(ap[2]); c20 = _mm256_fmadd_pd(a, b0, c20); c21 = _mm256_fmadd_pd(a, b1, c21);
+        a = _mm256_set1_pd(ap[3]); c30 = _mm256_fmadd_pd(a, b0, c30); c31 = _mm256_fmadd_pd(a, b1, c31);
+        a = _mm256_set1_pd(ap[4]); c40 = _mm256_fmadd_pd(a, b0, c40); c41 = _mm256_fmadd_pd(a, b1, c41);
+        a = _mm256_set1_pd(ap[5]); c50 = _mm256_fmadd_pd(a, b0, c50); c51 = _mm256_fmadd_pd(a, b1, c51);
+    }
+
+    if (ib == 6 && jb == 8) {
+        _mm256_storeu_pd(C + 0 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 0 * ldc),     c00));
+        _mm256_storeu_pd(C + 0 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 0 * ldc + 4), c01));
+        _mm256_storeu_pd(C + 1 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 1 * ldc),     c10));
+        _mm256_storeu_pd(C + 1 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 1 * ldc + 4), c11));
+        _mm256_storeu_pd(C + 2 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 2 * ldc),     c20));
+        _mm256_storeu_pd(C + 2 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 2 * ldc + 4), c21));
+        _mm256_storeu_pd(C + 3 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 3 * ldc),     c30));
+        _mm256_storeu_pd(C + 3 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 3 * ldc + 4), c31));
+        _mm256_storeu_pd(C + 4 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 4 * ldc),     c40));
+        _mm256_storeu_pd(C + 4 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 4 * ldc + 4), c41));
+        _mm256_storeu_pd(C + 5 * ldc,     _mm256_add_pd(_mm256_loadu_pd(C + 5 * ldc),     c50));
+        _mm256_storeu_pd(C + 5 * ldc + 4, _mm256_add_pd(_mm256_loadu_pd(C + 5 * ldc + 4), c51));
+    } else {
+        double tmp[6 * 8];
+        _mm256_storeu_pd(tmp + 0 * 8, c00); _mm256_storeu_pd(tmp + 0 * 8 + 4, c01);
+        _mm256_storeu_pd(tmp + 1 * 8, c10); _mm256_storeu_pd(tmp + 1 * 8 + 4, c11);
+        _mm256_storeu_pd(tmp + 2 * 8, c20); _mm256_storeu_pd(tmp + 2 * 8 + 4, c21);
+        _mm256_storeu_pd(tmp + 3 * 8, c30); _mm256_storeu_pd(tmp + 3 * 8 + 4, c31);
+        _mm256_storeu_pd(tmp + 4 * 8, c40); _mm256_storeu_pd(tmp + 4 * 8 + 4, c41);
+        _mm256_storeu_pd(tmp + 5 * 8, c50); _mm256_storeu_pd(tmp + 5 * 8 + 4, c51);
+        for (int64_t r = 0; r < ib; r++) {
+            for (int64_t c = 0; c < jb; c++) {
+                C[r * ldc + c] += tmp[r * 8 + c];
+            }
+        }
+    }
+}
+
+__attribute__((__target__("avx512f")))
+static void sn_fwht_f64_avx512(double *x, int64_t n) {
+    for (int64_t h = 1; h < n; h <<= 1) {
+        if (h >= 8) {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j += 8) {
+                    __m512d u = _mm512_loadu_pd(x + i + j);
+                    __m512d v = _mm512_loadu_pd(x + i + j + h);
+                    _mm512_storeu_pd(x + i + j,     _mm512_add_pd(u, v));
+                    _mm512_storeu_pd(x + i + j + h, _mm512_sub_pd(u, v));
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j++) {
+                    double u = x[i + j];
+                    double v = x[i + j + h];
+                    x[i + j] = u + v;
+                    x[i + j + h] = u - v;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((__target__("avx2")))
+static void sn_fwht_f64_avx2(double *x, int64_t n) {
+    for (int64_t h = 1; h < n; h <<= 1) {
+        if (h >= 4) {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j += 4) {
+                    __m256d u = _mm256_loadu_pd(x + i + j);
+                    __m256d v = _mm256_loadu_pd(x + i + j + h);
+                    _mm256_storeu_pd(x + i + j,     _mm256_add_pd(u, v));
+                    _mm256_storeu_pd(x + i + j + h, _mm256_sub_pd(u, v));
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < n; i += (h << 1)) {
+                for (int64_t j = 0; j < h; j++) {
+                    double u = x[i + j];
+                    double v = x[i + j + h];
+                    x[i + j] = u + v;
+                    x[i + j + h] = u - v;
+                }
+            }
+        }
+    }
+}
+#endif
+
+void sn_gemm_f64(void *pa, void *pb, void *pc, int64_t m, int64_t k, int64_t n) {
+    if (!pa || !pb || !pc || m <= 0 || k <= 0 || n <= 0) return;
+    const double *A = (const double *)pa;
+    const double *B = (const double *)pb;
+    double *C = (double *)pc;
+    memset(C, 0, (size_t)m * (size_t)n * sizeof(double));
+
+    int lvl = sn_detect_simd_level();
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (lvl >= 1 && m >= 8 && n >= 8 && k >= 8) {
+        int64_t mr = (lvl == 2) ? 8 : 6;
+        int64_t nr = (lvl == 2) ? 16 : 8;
+        int64_t MC = (lvl == 2) ? 96 : 72;
+        int64_t KC = 256;
+        int64_t NC = 256;
+        double *Ap = (double *)malloc((size_t)(MC + mr) * (size_t)KC * sizeof(double));
+        double *Bp = (double *)malloc((size_t)(NC + nr) * (size_t)KC * sizeof(double));
+        if (Ap && Bp) {
+            for (int64_t jc = 0; jc < n; jc += NC) {
+                int64_t nc = (jc + NC <= n) ? NC : (n - jc);
+                for (int64_t pc_i = 0; pc_i < k; pc_i += KC) {
+                    int64_t kc = (pc_i + KC <= k) ? KC : (k - pc_i);
+                    sn_pack_b_panel(B + pc_i * n + jc, Bp, kc, nc, n, nr);
+                    for (int64_t ic = 0; ic < m; ic += MC) {
+                        int64_t mc = (ic + MC <= m) ? MC : (m - ic);
+                        sn_pack_a_panel(A + ic * k + pc_i, Ap, mc, kc, k, mr);
+                        for (int64_t jr = 0; jr < nc; jr += nr) {
+                            int64_t jb = (jr + nr <= nc) ? nr : (nc - jr);
+                            for (int64_t ir = 0; ir < mc; ir += mr) {
+                                int64_t ib = (ir + mr <= mc) ? mr : (mc - ir);
+                                if (lvl == 2) {
+                                    sn_ukernel_f64_8x16_avx512(
+                                        Ap + ir * kc, Bp + jr * kc,
+                                        C + (ic + ir) * n + (jc + jr), n, kc, ib, jb);
+                                } else {
+                                    sn_ukernel_f64_6x8_avx2(
+                                        Ap + ir * kc, Bp + jr * kc,
+                                        C + (ic + ir) * n + (jc + jr), n, kc, ib, jb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            free(Ap);
+            free(Bp);
+            return;
+        }
+        if (Ap) free(Ap);
+        if (Bp) free(Bp);
+    }
+#endif
+    /* Portable cache-blocked ikj fallback */
+    const int64_t BS = 32;
+    for (int64_t ii = 0; ii < m; ii += BS) {
+        int64_t i_end = (ii + BS < m) ? (ii + BS) : m;
+        for (int64_t kk = 0; kk < k; kk += BS) {
+            int64_t k_end = (kk + BS < k) ? (kk + BS) : k;
+            for (int64_t jj = 0; jj < n; jj += BS) {
+                int64_t j_end = (jj + BS < n) ? (jj + BS) : n;
+                for (int64_t i = ii; i < i_end; i++) {
+                    double *ci = C + i * n;
+                    const double *ai = A + i * k;
+                    for (int64_t p = kk; p < k_end; p++) {
+                        double aip = ai[p];
+                        const double *bp = B + p * n;
+                        for (int64_t j = jj; j < j_end; j++) {
+                            ci[j] += aip * bp[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void sn_fwht_f64(void *px, int64_t n) {
+    if (!px || n <= 1 || (n & (n - 1)) != 0) return;
+    double *x = (double *)px;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    int lvl = sn_detect_simd_level();
+    if (lvl == 2) { sn_fwht_f64_avx512(x, n); return; }
+    if (lvl == 1) { sn_fwht_f64_avx2(x, n); return; }
+#endif
+    for (int64_t h = 1; h < n; h <<= 1) {
+        for (int64_t i = 0; i < n; i += (h << 1)) {
+            for (int64_t j = 0; j < h; j++) {
+                double u = x[i + j];
+                double v = x[i + j + h];
+                x[i + j] = u + v;
+                x[i + j + h] = u - v;
+            }
+        }
+    }
+}
+
+
+/* ============================================================================
+ * Layer-0 T-MAC Packed Ternary LUT Kernel (AVX-512BW / AVX2 / Scalar)
+ * Zero hardware FP multiplications in the inner loop: 2-trit nibble-pair LUTs
+ * via vpshufb (4 weights per byte, 32x smaller than FP64, 16x smaller than FP32).
+ * ============================================================================ */
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static int g_sn_has_avx512bw = -1;
+static int sn_detect_avx512bw(void) {
+    int v = __atomic_load_n(&g_sn_has_avx512bw, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    v = (__builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) ? 1 : 0;
+    __atomic_store_n(&g_sn_has_avx512bw, v, __ATOMIC_RELEASE);
+    return v;
+}
+#endif
+
+/* Pack row-major int8_t weights w_i8[m * k] in {-1, 0, +1} (k % 4 == 0) into
+ * 32-row-tiled T-MAC nibble pairs: ((m + 31) / 32) * 32 * (k / 4) bytes.
+ * For each 32-row tile i0 and k-group g in [0 .. k/4 - 1], stores 32 bytes:
+ *   lo nibble = (w[4g]+1)*3 + (w[4g+1]+1) in [0..8]
+ *   hi nibble = (w[4g+2]+1)*3 + (w[4g+3]+1) in [0..8]
+ */
+void sn_tmac_pack_ternary(void *pw_i8, void *pw_packed, int64_t m, int64_t k) {
+    if (!pw_i8 || !pw_packed || m <= 0 || k <= 0 || (k & 3) != 0) return;
+    const int8_t *W = (const int8_t *)pw_i8;
+    uint8_t *Wp = (uint8_t *)pw_packed;
+    int64_t g4 = k >> 2;
+    for (int64_t i0 = 0; i0 < m; i0 += 32) {
+        int64_t tile_idx = i0 >> 5;
+        uint8_t *tile = Wp + (size_t)tile_idx * (size_t)g4 * 32;
+        for (int64_t g = 0; g < g4; g++) {
+            uint8_t *dst = tile + (size_t)g * 32;
+            for (int64_t r = 0; r < 32; r++) {
+                int64_t row = i0 + r;
+                if (row < m) {
+                    const int8_t *w = W + (size_t)row * (size_t)k + (size_t)(g << 2);
+                    int w0 = (w[0] > 0) ? 1 : ((w[0] < 0) ? -1 : 0);
+                    int w1 = (w[1] > 0) ? 1 : ((w[1] < 0) ? -1 : 0);
+                    int w2 = (w[2] > 0) ? 1 : ((w[2] < 0) ? -1 : 0);
+                    int w3 = (w[3] > 0) ? 1 : ((w[3] < 0) ? -1 : 0);
+                    uint8_t lo = (uint8_t)((w0 + 1) * 3 + (w1 + 1));
+                    uint8_t hi = (uint8_t)((w2 + 1) * 3 + (w3 + 1));
+                    dst[r] = (uint8_t)((hi << 4) | lo);
+                } else {
+                    /* (0, 0) -> idx 4 for both nibbles */
+                    dst[r] = (uint8_t)((4u << 4) | 4u);
+                }
+            }
+        }
+    }
+}
+
+static void sn_tmac_build_lut_block(const int8_t *xq, int64_t g4_count, int8_t *lut_lo, int8_t *lut_hi) {
+    for (int64_t g = 0; g < g4_count; g++) {
+        int a0 = (int)xq[g * 4 + 0];
+        int a1 = (int)xq[g * 4 + 1];
+        int a2 = (int)xq[g * 4 + 2];
+        int a3 = (int)xq[g * 4 + 3];
+        int8_t *l0 = lut_lo + (size_t)g * 16;
+        int8_t *l1 = lut_hi + (size_t)g * 16;
+        l0[0] = (int8_t)(-a0 - a1); l1[0] = (int8_t)(-a2 - a3);
+        l0[1] = (int8_t)(-a0);      l1[1] = (int8_t)(-a2);
+        l0[2] = (int8_t)(-a0 + a1); l1[2] = (int8_t)(-a2 + a3);
+        l0[3] = (int8_t)(-a1);      l1[3] = (int8_t)(-a3);
+        l0[4] = 0;                  l1[4] = 0;
+        l0[5] = (int8_t)(a1);       l1[5] = (int8_t)(a3);
+        l0[6] = (int8_t)(a0 - a1);  l1[6] = (int8_t)(a2 - a3);
+        l0[7] = (int8_t)(a0);       l1[7] = (int8_t)(a2);
+        l0[8] = (int8_t)(a0 + a1);  l1[8] = (int8_t)(a2 + a3);
+        for (int z = 9; z < 16; z++) { l0[z] = 0; l1[z] = 0; }
+    }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((__target__("avx512bw,avx512vl")))
+static void sn_tmac_tile_avx512bw(
+    const uint8_t *tile, int64_t g_start, int64_t g_end,
+    const int8_t *lut_lo, const int8_t *lut_hi, int32_t *acc32
+) {
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    __m512i sum32_lo = _mm512_loadu_si512((const void *)(acc32 + 0));
+    __m512i sum32_hi = _mm512_loadu_si512((const void *)(acc32 + 16));
+
+    int64_t g = g_start;
+    while (g < g_end) {
+        int64_t chunk_end = g + 64;
+        if (chunk_end > g_end) chunk_end = g_end;
+
+        __m512i acc16_lo = _mm512_setzero_si512(); /* two 16xi16 halves for rows 0..15 */
+        __m512i acc16_hi = _mm512_setzero_si512(); /* two 16xi16 halves for rows 16..31 */
+
+        for (; g + 1 < chunk_end; g += 2) {
+            /* Broadcast lut[g] into low 256b and lut[g+1] into high 256b */
+            __m256i t0a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_lo + (size_t)(g - g_start) * 16)));
+            __m256i t0b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_lo + (size_t)(g + 1 - g_start) * 16)));
+            __m512i t0 = _mm512_inserti64x4(_mm512_castsi256_si512(t0a), t0b, 1);
+
+            __m256i t1a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_hi + (size_t)(g - g_start) * 16)));
+            __m256i t1b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_hi + (size_t)(g + 1 - g_start) * 16)));
+            __m512i t1 = _mm512_inserti64x4(_mm512_castsi256_si512(t1a), t1b, 1);
+
+            /* 64 contiguous bytes: bytes 0..31 = rows 0..31 for group g; bytes 32..63 = rows 0..31 for group g+1 */
+            __m512i packed = _mm512_loadu_si512((const void *)(tile + (size_t)g * 32));
+            __m512i idx_lo = _mm512_and_si512(packed, mask0f);
+            __m512i idx_hi = _mm512_and_si512(_mm512_srli_epi16(packed, 4), mask0f);
+
+            __m512i v0 = _mm512_shuffle_epi8(t0, idx_lo);
+            __m512i v1 = _mm512_shuffle_epi8(t1, idx_hi);
+
+            /* Extract 16-byte row halves: low128 of lane0 (rows 0..15, g) and lane1 (rows 0..15, g+1) */
+            __m256i v0_g0 = _mm512_castsi512_si256(v0);
+            __m256i v0_g1 = _mm512_extracti64x4_epi64(v0, 1);
+            __m256i v1_g0 = _mm512_castsi512_si256(v1);
+            __m256i v1_g1 = _mm512_extracti64x4_epi64(v1, 1);
+
+            __m256i r0_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_castsi256_si128(v0_g0)), _mm256_castsi256_si128(v0_g1), 1);
+            __m256i r1_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_castsi256_si128(v1_g0)), _mm256_castsi256_si128(v1_g1), 1);
+            __m256i r0_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_extracti128_si256(v0_g0, 1)), _mm256_extracti128_si256(v0_g1, 1), 1);
+            __m256i r1_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_extracti128_si256(v1_g0, 1)), _mm256_extracti128_si256(v1_g1, 1), 1);
+
+            acc16_lo = _mm512_add_epi16(acc16_lo, _mm512_add_epi16(_mm512_cvtepi8_epi16(r0_lo), _mm512_cvtepi8_epi16(r1_lo)));
+            acc16_hi = _mm512_add_epi16(acc16_hi, _mm512_add_epi16(_mm512_cvtepi8_epi16(r0_hi), _mm512_cvtepi8_epi16(r1_hi)));
+        }
+
+        /* Fold 512b acc16 (g_even + g_odd halves) into 32-bit accumulators */
+        __m256i a_lo_0 = _mm512_castsi512_si256(acc16_lo);
+        __m256i a_lo_1 = _mm512_extracti64x4_epi64(acc16_lo, 1);
+        __m256i a_hi_0 = _mm512_castsi512_si256(acc16_hi);
+        __m256i a_hi_1 = _mm512_extracti64x4_epi64(acc16_hi, 1);
+
+        sum32_lo = _mm512_add_epi32(sum32_lo, _mm512_add_epi32(_mm512_cvtepi16_epi32(a_lo_0), _mm512_cvtepi16_epi32(a_lo_1)));
+        sum32_hi = _mm512_add_epi32(sum32_hi, _mm512_add_epi32(_mm512_cvtepi16_epi32(a_hi_0), _mm512_cvtepi16_epi32(a_hi_1)));
+
+        /* Tail odd group if chunk_end - g == 1 */
+        if (g < chunk_end) {
+            const uint8_t *p = tile + (size_t)g * 32;
+            const int8_t *l0 = lut_lo + (size_t)(g - g_start) * 16;
+            const int8_t *l1 = lut_hi + (size_t)(g - g_start) * 16;
+            int32_t tmp_lo[16], tmp_hi[16];
+            _mm512_storeu_si512((void *)tmp_lo, sum32_lo);
+            _mm512_storeu_si512((void *)tmp_hi, sum32_hi);
+            for (int r = 0; r < 16; r++) {
+                tmp_lo[r] += (int32_t)l0[p[r] & 0x0F] + (int32_t)l1[p[r] >> 4];
+                tmp_hi[r] += (int32_t)l0[p[r + 16] & 0x0F] + (int32_t)l1[p[r + 16] >> 4];
+            }
+            sum32_lo = _mm512_loadu_si512((const void *)tmp_lo);
+            sum32_hi = _mm512_loadu_si512((const void *)tmp_hi);
+            g++;
+        }
+    }
+    _mm512_storeu_si512((void *)(acc32 + 0), sum32_lo);
+    _mm512_storeu_si512((void *)(acc32 + 16), sum32_hi);
+}
+
+__attribute__((__target__("avx2")))
+static void sn_tmac_tile_avx2(
+    const uint8_t *tile, int64_t g_start, int64_t g_end,
+    const int8_t *lut_lo, const int8_t *lut_hi, int32_t *acc32
+) {
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    int64_t g = g_start;
+    while (g < g_end) {
+        int64_t chunk_end = g + 64;
+        if (chunk_end > g_end) chunk_end = g_end;
+        __m256i acc_lo = _mm256_setzero_si256();
+        __m256i acc_hi = _mm256_setzero_si256();
+        for (; g < chunk_end; g++) {
+            __m256i t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_lo + (size_t)(g - g_start) * 16)));
+            __m256i t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lut_hi + (size_t)(g - g_start) * 16)));
+            __m256i packed = _mm256_loadu_si256((const __m256i *)(tile + (size_t)g * 32));
+            __m256i idx_lo = _mm256_and_si256(packed, mask0f);
+            __m256i idx_hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0f);
+            __m256i v0 = _mm256_shuffle_epi8(t0, idx_lo);
+            __m256i v1 = _mm256_shuffle_epi8(t1, idx_hi);
+            acc_lo = _mm256_add_epi16(acc_lo, _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(_mm256_castsi256_si128(v0)),
+                _mm256_cvtepi8_epi16(_mm256_castsi256_si128(v1))));
+            acc_hi = _mm256_add_epi16(acc_hi, _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(_mm256_extracti128_si256(v0, 1)),
+                _mm256_cvtepi8_epi16(_mm256_extracti128_si256(v1, 1))));
+        }
+        int16_t tmp0[16], tmp1[16];
+        _mm256_storeu_si256((__m256i *)tmp0, acc_lo);
+        _mm256_storeu_si256((__m256i *)tmp1, acc_hi);
+        for (int r = 0; r < 16; r++) {
+            acc32[r] += (int32_t)tmp0[r];
+            acc32[r + 16] += (int32_t)tmp1[r];
+        }
+    }
+}
+#endif
+
+static void sn_tmac_tile_scalar(
+    const uint8_t *tile, int64_t g_start, int64_t g_end,
+    const int8_t *lut_lo, const int8_t *lut_hi, int32_t *acc32
+) {
+    for (int64_t g = g_start; g < g_end; g++) {
+        const uint8_t *p = tile + (size_t)g * 32;
+        const int8_t *l0 = lut_lo + (size_t)(g - g_start) * 16;
+        const int8_t *l1 = lut_hi + (size_t)(g - g_start) * 16;
+        for (int r = 0; r < 32; r++) {
+            acc32[r] += (int32_t)l0[p[r] & 0x0F] + (int32_t)l1[p[r] >> 4];
+        }
+    }
+}
+
+/* Zero-alloc, zero-FP-multiply packed ternary GEMV: y[0..m-1] = scale * W_packed * x[0..k-1] */
+void sn_tmac_gemv_f64(void *pw_packed, void *px, void *py, int64_t m, int64_t k, double scale) {
+    if (!pw_packed || !px || !py || m <= 0 || k <= 0 || (k & 3) != 0) return;
+    const uint8_t *Wp = (const uint8_t *)pw_packed;
+    const double *x = (const double *)px;
+    double *y = (double *)py;
+
+    int64_t g4_total = k >> 2;
+    for (int64_t i = 0; i < m; i++) y[i] = 0.0;
+
+    /* Zero-heap stack buffers: process K in blocks of up to 4096 elements (1024 g4 groups = 36 KiB stack) */
+    enum { K_BLK_MAX = 4096, G4_BLK_MAX = 1024 };
+    int8_t xq[K_BLK_MAX];
+    int8_t lut_lo[G4_BLK_MAX * 16];
+    int8_t lut_hi[G4_BLK_MAX * 16];
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    int has_512bw = sn_detect_avx512bw();
+    int simd_lvl = sn_detect_simd_level();
+#endif
+
+    for (int64_t k0 = 0; k0 < k; k0 += K_BLK_MAX) {
+        int64_t k_len = k - k0;
+        if (k_len > K_BLK_MAX) k_len = K_BLK_MAX;
+        int64_t g_start = k0 >> 2;
+        int64_t g_count = k_len >> 2;
+        int64_t g_end = g_start + g_count;
+
+        double max_abs = 0.0;
+        for (int64_t j = 0; j < k_len; j++) {
+            double v = x[k0 + j];
+            if (v < 0.0) v = -v;
+            if (v > max_abs) max_abs = v;
+        }
+        if (max_abs < 1e-30) continue;
+        double x_scale = max_abs / 60.0;
+        double inv_scale = 60.0 / max_abs;
+        for (int64_t j = 0; j < k_len; j++) {
+            double scaled_v = x[k0 + j] * inv_scale;
+            long q = (long)(scaled_v >= 0.0 ? (scaled_v + 0.5) : (scaled_v - 0.5));
+            if (q > 60) q = 60;
+            if (q < -60) q = -60;
+            xq[j] = (int8_t)q;
+        }
+
+        sn_tmac_build_lut_block(xq, g_count, lut_lo, lut_hi);
+        double out_scale = x_scale * scale;
+
+        for (int64_t i0 = 0; i0 < m; i0 += 32) {
+            int32_t acc32[32];
+            memset(acc32, 0, sizeof(acc32));
+            const uint8_t *tile = Wp + (size_t)(i0 >> 5) * (size_t)g4_total * 32;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+            if (has_512bw) {
+                sn_tmac_tile_avx512bw(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+            } else if (simd_lvl >= 1) {
+                sn_tmac_tile_avx2(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+            } else {
+                sn_tmac_tile_scalar(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+            }
+#else
+            sn_tmac_tile_scalar(tile, g_start, g_end, lut_lo, lut_hi, acc32);
+#endif
+            int64_t r_lim = m - i0;
+            if (r_lim > 32) r_lim = 32;
+            for (int64_t r = 0; r < r_lim; r++) {
+                y[i0 + r] += (double)acc32[r] * out_scale;
+            }
+        }
+    }
+}
+
+static int64_t sn_ntt_mod_pow(int64_t base, int64_t exp, int64_t mod) {
+    int64_t res = 1;
+    base %= mod;
+    if (base < 0) base += mod;
+    while (exp > 0) {
+        if (exp & 1) res = (int64_t)(((__int128)res * base) % mod);
+        base = (int64_t)(((__int128)base * base) % mod);
+        exp >>= 1;
+    }
+    return res;
+}
+
+static void sn_ntt_transform(int64_t *a, int64_t n, int64_t p, int64_t g, int invert) {
+    for (int64_t i = 1, j = 0; i < n; i++) {
+        int64_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            int64_t tmp = a[i]; a[i] = a[j]; a[j] = tmp;
+        }
+    }
+    for (int64_t len = 2; len <= n; len <<= 1) {
+        int64_t wlen = sn_ntt_mod_pow(g, (p - 1) / len, p);
+        if (invert) wlen = sn_ntt_mod_pow(wlen, p - 2, p);
+        int64_t half = len >> 1;
+        for (int64_t i = 0; i < n; i += len) {
+            int64_t w = 1;
+            for (int64_t j = 0; j < half; j++) {
+                int64_t u = a[i + j];
+                int64_t v = (int64_t)(((__int128)a[i + j + half] * w) % p);
+                int64_t s = u + v; if (s >= p) s -= p;
+                int64_t d = u - v; if (d < 0) d += p;
+                a[i + j] = s;
+                a[i + j + half] = d;
+                w = (int64_t)(((__int128)w * wlen) % p);
+            }
+        }
+    }
+    if (invert) {
+        int64_t n_inv = sn_ntt_mod_pow(n, p - 2, p);
+        for (int64_t i = 0; i < n; i++) {
+            a[i] = (int64_t)(((__int128)a[i] * n_inv) % p);
+        }
+    }
+}
+
+void sn_ntt_conv_i64(void *pa, void *pb, void *pout, int64_t n, int64_t p, int64_t g) {
+    if (!pa || !pb || !pout || n <= 0 || (n & (n - 1)) != 0 || p <= 2) return;
+    int64_t *fa = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *fb = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    if (!fa || !fb) { if (fa) free(fa); if (fb) free(fb); return; }
+    const int64_t *A = (const int64_t *)pa;
+    const int64_t *B = (const int64_t *)pb;
+    int64_t *O = (int64_t *)pout;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t av = A[i] % p; if (av < 0) av += p; fa[i] = av;
+        int64_t bv = B[i] % p; if (bv < 0) bv += p; fb[i] = bv;
+    }
+    sn_ntt_transform(fa, n, p, g, 0);
+    sn_ntt_transform(fb, n, p, g, 0);
+    for (int64_t i = 0; i < n; i++) {
+        fa[i] = (int64_t)(((__int128)fa[i] * fb[i]) % p);
+    }
+    sn_ntt_transform(fa, n, p, g, 1);
+    memcpy(O, fa, (size_t)n * sizeof(int64_t));
+    free(fa);
+    free(fb);
+}

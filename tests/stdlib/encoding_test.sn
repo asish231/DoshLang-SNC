@@ -1,0 +1,94 @@
+use std.test
+use std.encoding
+
+fn main() {
+    // 1. Hex (lower, upper, bytearray overloads)
+    assert_eq_str(hex_encode("SNlang"), "534e6c616e67")
+    assert_eq_str(hex_encode_upper("SNlang"), "534E6C616E67")
+
+    str hd = ""
+    error herr = none
+    hd, herr = hex_decode("534e6c616e67")
+    assert_ok(herr)
+    assert_eq_str(hd, "SNlang")
+
+    ptr hba = bytearray_new(0)
+    hba, herr = hex_decode_bytes("DEADBEEF")
+    assert_ok(herr)
+    assert_eq_int(bytearray_len(hba), 4)
+    assert_eq_str(hex_encode_bytes(hba), "deadbeef")
+
+    str bad_h = ""
+    error bad_herr = none
+    bad_h, bad_herr = hex_decode("abc")
+    assert_err(bad_herr)
+
+    // 2. Base64 RFC 4648 §4 test vectors + bytearray overloads
+    assert_eq_str(base64_encode(""), "")
+    assert_eq_str(base64_encode("f"), "Zg==")
+    assert_eq_str(base64_encode("fo"), "Zm8=")
+    assert_eq_str(base64_encode("foo"), "Zm9v")
+    assert_eq_str(base64_encode("foobar"), "Zm9vYmFy")
+
+    str b64 = ""
+    error b64e = none
+    b64, b64e = base64_decode("Zm9vYmFy")
+    assert_ok(b64e)
+    assert_eq_str(b64, "foobar")
+
+    ptr b64ba = bytearray_new(0)
+    b64ba, b64e = base64_decode_bytes("Zm9v")
+    assert_ok(b64e)
+    assert_eq_str(base64_encode_bytes(b64ba), "Zm9v")
+
+    b64, b64e = base64_decode("bad")
+    assert_err(b64e)
+
+    // 3. Base64URL RFC 4648 §5 (unpadded JWT-style + '-'/'_' alphabet)
+    str b64url = base64url_encode("subjects?_d=1")
+    assert_false(b64url.contains("="))
+    assert_false(b64url.contains("+"))
+    assert_false(b64url.contains("/"))
+    str u64_dec = ""
+    u64_dec, b64e = base64url_decode(b64url)
+    assert_ok(b64e)
+    assert_eq_str(u64_dec, "subjects?_d=1")
+
+    // 4. Base32 RFC 4648 §6 test vectors
+    assert_eq_str(base32_encode(""), "")
+    assert_eq_str(base32_encode("f"), "MY======")
+    assert_eq_str(base32_encode("fo"), "MZXQ====")
+    assert_eq_str(base32_encode("foo"), "MZXW6===")
+    assert_eq_str(base32_encode("foob"), "MZXW6YQ=")
+    assert_eq_str(base32_encode("fooba"), "MZXW6YTB")
+    assert_eq_str(base32_encode("foobar"), "MZXW6YTBOI======")
+
+    str b32 = ""
+    error b32e = none
+    b32, b32e = base32_decode("MZXW6YTBOI======")
+    assert_ok(b32e)
+    assert_eq_str(b32, "foobar")
+    b32, b32e = base32_decode("mzxw6")
+    assert_ok(b32e)
+    assert_eq_str(b32, "foo")
+    b32, b32e = base32_decode("INVALID!1")
+    assert_err(b32e)
+
+    // 5. URL percent-encoding
+    assert_eq_str(url_encode("hello world&a=1"), "hello%20world%26a%3D1")
+    str ud = ""
+    error ue = none
+    ud, ue = url_decode("hello%20world%26a%3D1")
+    assert_ok(ue)
+    assert_eq_str(ud, "hello world&a=1")
+    ud, ue = url_decode("a+b%21")
+    assert_ok(ue)
+    assert_eq_str(ud, "a b!")
+    ud, ue = url_decode("broken%2")
+    assert_err(ue)
+
+    // 6. HTML escape/unescape
+    str esc = html_escape("<div class=\"a\">Tom & 'Jerry'</div>")
+    assert_eq_str(esc, "&lt;div class=&quot;a&quot;&gt;Tom &amp; &#39;Jerry&#39;&lt;/div&gt;")
+    assert_eq_str(html_unescape(esc), "<div class=\"a\">Tom & 'Jerry'</div>")
+}

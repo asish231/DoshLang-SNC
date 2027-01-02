@@ -1,0 +1,110 @@
+use uuid.uuid
+use std.test
+
+fn is_rfc4122_variant(str u) -> bool {
+    str ch = u.slice(19, 20)
+    return ch == "8" or ch == "9" or ch == "a" or ch == "b"
+}
+
+fn main() {
+    // 1. Nil UUID
+    str nil_u = uuid_nil()
+    assert_eq_str(nil_u, "00000000-0000-0000-0000-000000000000")
+    assert_true(uuid_is_valid(nil_u))
+    assert_eq_int(uuid_version(nil_u), 0)
+
+    // 2. Deterministic v4 from seed
+    str s1 = uuid_v4_from_seed(42)
+    str s2 = uuid_v4_from_seed(42)
+    str s3 = uuid_v4_from_seed(99)
+    assert_eq_str(s1, s2)
+    assert_neq_str(s1, s3)
+    assert_true(uuid_is_valid(s1))
+    assert_eq_int(uuid_version(s1), 4)
+    assert_true(is_rfc4122_variant(s1))
+    assert_true(uuid_is_valid(s3))
+    assert_eq_int(uuid_version(s3), 4)
+    assert_true(is_rfc4122_variant(s3))
+
+    // 3. Seed 0 edge case
+    str s0 = uuid_v4_from_seed(0)
+    assert_true(uuid_is_valid(s0))
+    assert_eq_int(uuid_version(s0), 4)
+    assert_true(is_rfc4122_variant(s0))
+
+    // 4. uuid_v4() validity, version, variant, and consecutive uniqueness
+    str v1 = uuid_v4()
+    str v2 = uuid_v4()
+    str v3 = uuid_v4()
+    assert_true(uuid_is_valid(v1))
+    assert_true(uuid_is_valid(v2))
+    assert_true(uuid_is_valid(v3))
+    assert_eq_int(uuid_version(v1), 4)
+    assert_eq_int(uuid_version(v2), 4)
+    assert_eq_int(uuid_version(v3), 4)
+    assert_true(is_rfc4122_variant(v1))
+    assert_true(is_rfc4122_variant(v2))
+    assert_true(is_rfc4122_variant(v3))
+    assert_neq_str(v1, v2)
+    assert_neq_str(v2, v3)
+    assert_neq_str(v1, v3)
+
+    // 5. uuid_v5() determinism, version 5, variant, and distinctness
+    str ns_dns = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+    str ns_url = "6ba7b811-9dad-11d1-80b4-00c04fd430c8"
+    str d1 = uuid_v5(ns_dns, "example.com")
+    str d2 = uuid_v5(ns_dns, "example.com")
+    str d3 = uuid_v5(ns_dns, "EXAMPLE.COM")
+    str d4 = uuid_v5(ns_url, "example.com")
+    str d5 = uuid_v5("6BA7B8109DAD11D180B400C04FD430C8", "example.com")
+    assert_true(uuid_is_valid(d1))
+    assert_eq_int(uuid_version(d1), 5)
+    assert_true(is_rfc4122_variant(d1))
+    assert_eq_str(d1, d2)
+    assert_eq_str(d1, d5)
+    assert_neq_str(d1, d3)
+    assert_neq_str(d1, d4)
+    assert_eq_str(uuid_v5(ns_dns, "python.org"), "886313e1-3b8a-5372-9b90-0c9aee199e5d")
+
+    // 6. uuid_is_valid() positive and negative cases
+    assert_true(uuid_is_valid("550e8400-e29b-41d4-a716-446655440000"))
+    assert_true(uuid_is_valid("550E8400-E29B-41D4-A716-446655440000"))
+    assert_false(uuid_is_valid(""))
+    assert_false(uuid_is_valid("550e8400e29b41d4a716446655440000"))
+    assert_false(uuid_is_valid("550e8400-e29b-41d4-a716-44665544000"))
+    assert_false(uuid_is_valid("550e8400-e29b-41d4-a716-4466554400000"))
+    assert_false(uuid_is_valid("550e8400_e29b-41d4-a716-446655440000"))
+    assert_false(uuid_is_valid("550e8400-e29b-41d4-a716-44665544000g"))
+    assert_eq_int(uuid_version("not-a-uuid"), -1)
+    assert_eq_int(uuid_version("550e8400-e29b-11d4-a716-446655440000"), 1)
+    assert_eq_int(uuid_version("550e8400-e29b-f1d4-a716-446655440000"), 15)
+
+    // 7. uuid_normalize()
+    str n1, error e1 = uuid_normalize("550E8400-E29B-41D4-A716-446655440000")
+    assert_ok(e1)
+    assert_eq_str(n1, "550e8400-e29b-41d4-a716-446655440000")
+
+    str n2, error e2 = uuid_normalize("550E8400E29B41D4A716446655440000")
+    assert_ok(e2)
+    assert_eq_str(n2, "550e8400-e29b-41d4-a716-446655440000")
+
+    str n3, error e3 = uuid_normalize("550e8400e29b41d4a716446655440000")
+    assert_ok(e3)
+    assert_eq_str(n3, "550e8400-e29b-41d4-a716-446655440000")
+
+    str n4, error e4 = uuid_normalize("550e8400-e29b-41d4-a716-446655440000")
+    assert_ok(e4)
+    assert_eq_str(n4, "550e8400-e29b-41d4-a716-446655440000")
+
+    str bad1, error eb1 = uuid_normalize("too-short")
+    assert_err(eb1)
+    assert_eq_str(bad1, "")
+
+    str bad2, error eb2 = uuid_normalize("550e8400e29b41d4a71644665544000z")
+    assert_err(eb2)
+    assert_eq_str(bad2, "")
+
+    str bad3, error eb3 = uuid_normalize("550e8400_e29b-41d4-a716-446655440000")
+    assert_err(eb3)
+    assert_eq_str(bad3, "")
+}

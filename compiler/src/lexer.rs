@@ -214,7 +214,10 @@ impl<'a> Lexer<'a> {
             b'"' => self.lex_string(start),
             b'0'..=b'9' => self.lex_number(start),
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => Ok(self.lex_ident(start)),
-            _ => Err(self.err(start, format!("unexpected character '{}'", b as char))),
+            _ => {
+                let ch = self.src[start..].chars().next().unwrap_or(b as char);
+                Err(self.err(start, format!("unexpected character '{ch}'")))
+            }
         }
     }
 
@@ -277,6 +280,37 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             let scale = (self.pos - frac_start) as u32;
+            // Scientific notation float literal: e.g. 1.5e-4, 2.0E+3 (optional trailing f/F)
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+            {
+                let exp_pos = self.pos;
+                let mut p = exp_pos + 1;
+                if p < self.bytes.len() && (self.bytes[p] == b'+' || self.bytes[p] == b'-') {
+                    p += 1;
+                }
+                if p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
+                    while p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                    let text = &self.src[start..p];
+                    let val: f64 = text
+                        .parse()
+                        .map_err(|_| self.err(start, "float literal out of range"))?;
+                    if !val.is_finite() {
+                        return Err(self.err(start, "float literal out of range"));
+                    }
+                    self.pos = p;
+                    if self.pos < self.bytes.len()
+                        && (self.bytes[self.pos] == b'f' || self.bytes[self.pos] == b'F')
+                    {
+                        self.pos += 1;
+                    }
+                    let mut tok = self.mk(TokenKind::FloatLit, start, self.pos, text);
+                    tok.float_val = val;
+                    return Ok(tok);
+                }
+            }
             // Float literal: trailing 'f' / 'F' => e.g. 3.14f . Otherwise dec.
             if self.pos < self.bytes.len()
                 && (self.bytes[self.pos] == b'f' || self.bytes[self.pos] == b'F')
@@ -299,6 +333,36 @@ impl<'a> Lexer<'a> {
             tok.int = scaled;
             tok.scale = scale;
             return Ok(tok);
+        }
+        // Scientific notation with integer mantissa: e.g. 1e6, 1e-4, 2E+3
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
+            let mut p = self.pos + 1;
+            if p < self.bytes.len() && (self.bytes[p] == b'+' || self.bytes[p] == b'-') {
+                p += 1;
+            }
+            if p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
+                while p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+                let text = &self.src[start..p];
+                let val: f64 = text
+                    .parse()
+                    .map_err(|_| self.err(start, "float literal out of range"))?;
+                if !val.is_finite() {
+                    return Err(self.err(start, "float literal out of range"));
+                }
+                self.pos = p;
+                if self.pos < self.bytes.len()
+                    && (self.bytes[self.pos] == b'f' || self.bytes[self.pos] == b'F')
+                {
+                    self.pos += 1;
+                }
+                let mut tok = self.mk(TokenKind::FloatLit, start, self.pos, text);
+                tok.float_val = val;
+                return Ok(tok);
+            }
         }
         let text = &self.src[start..self.pos];
         let val: i64 = text
